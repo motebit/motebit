@@ -477,3 +477,38 @@ describe("an aborted adapter mid-step", () => {
     expect(r.failures).toEqual([]);
   });
 });
+
+describe("the row is the step's relay, whatever else changes", () => {
+  it("a held step with a row keeps blocking its goal even when this device now has the capability", async () => {
+    // No task id: only the row says the step was delegated.
+    const { store } = await heldAtA("lost");
+    // A later engine on a device that now has the step's capability locally.
+    const engine = new PlanEngine(store, {
+      delegationAdapter: new Relay("relay-b.invalid", "complete"),
+      localCapabilities: ["stdio_mcp" as never],
+      enableReflection: false,
+      driverLocks: new PlanDriverLocks(),
+    });
+    await expect(engine.createPlan(GOAL, MOTE, { goalPrompt: "again" }, deps)).rejects.toThrow(
+      DelegationUndeterminedError,
+    );
+  });
+
+  it("a Pending step whose row names another relay is never submitted through this adapter", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    store.recordStepRelay({
+      step_id: "s1",
+      pin_key: "relay-a.invalid",
+      public_key: null,
+      recorded_at: 1,
+    });
+    const b = new Relay("relay-b.invalid", "complete");
+    const engine = engineOn(store, b);
+
+    const chunks = await collect(engine.executePlan(PLAN, deps));
+
+    expect(b.submits).toEqual([]);
+    expect(chunks.map((c) => c.type)).toContain("plan_undetermined");
+    expect(engine.getStepRelay("s1")?.pin_key).toBe("relay-a.invalid");
+  });
+});

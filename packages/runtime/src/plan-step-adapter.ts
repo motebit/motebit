@@ -109,7 +109,8 @@ interface Slot {
   readonly listeners: Set<FrameListener>;
   /** The slot's subscription to the current transport's frames. */
   unsubscribe: (() => void) | null;
-  readonly adapter: StepDelegationAdapter;
+  /** Set once, right after the slot is made (the adapter's hooks read the slot). */
+  adapter: StepDelegationAdapter | null;
 }
 
 export interface PlanStepAdapterOwnerDeps {
@@ -133,6 +134,12 @@ export class PlanStepAdapterOwner {
   /** The adapter installed now, if the runtime owns it. */
   get installed(): StepDelegationAdapter | null {
     return this.slot?.adapter ?? null;
+  }
+
+  /** The slot's adapter; built before the slot is installed, so never null there. */
+  private static adapterOf(slot: Slot): StepDelegationAdapter {
+    if (slot.adapter == null) throw new Error("plan-step slot has no adapter");
+    return slot.adapter;
   }
 
   /** Called by `bindRelay` after the snapshot is stored. */
@@ -160,7 +167,7 @@ export class PlanStepAdapterOwner {
     if (identity == null) return;
     const slot = this.buildSocket(snapshot, identity, snapshot.planSteps);
     this.slot = slot;
-    this.deps.install(slot.adapter);
+    this.deps.install(PlanStepAdapterOwner.adapterOf(slot));
   }
 
   /** Called by `unbindRelay`. */
@@ -190,12 +197,8 @@ export class PlanStepAdapterOwner {
       relayIdentity: identity,
       signal: controller.signal,
       live,
-      relayFetch: (input, init) => {
-        try {
-          live();
-        } catch (err: unknown) {
-          return Promise.reject(err);
-        }
+      relayFetch: async (input, init) => {
+        live(); // throws once the binding has ended: nothing is sent
         return globalThis.fetch(input, init);
       },
       ...opts,
@@ -232,24 +235,28 @@ export class PlanStepAdapterOwner {
     const controller = new AbortController();
     const signal = controller.signal;
     const live = this.liveCheck(snapshot.generation, controller);
-    const listeners = new Set<FrameListener>();
-    // The slot is filled in below; every hook reads it at call time.
-    let slot!: Slot;
-    const adapter = new RelayDelegationAdapter({
+    // Every hook reads the slot (its current transport) at call time.
+    const slot: Slot = {
+      generation: snapshot.generation,
+      kind: "socket",
+      controller,
+      transport: null,
+      listeners: new Set<FrameListener>(),
+      unsubscribe: null,
+      adapter: null,
+    };
+    const listeners = slot.listeners;
+    slot.adapter = new RelayDelegationAdapter({
       syncUrl: () => live().syncUrl,
       motebitId: this.deps.motebitId,
       relayIdentity: identity,
       signal,
       authToken: async (audience: TokenAudience) => live().authToken(audience),
-      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
-        try {
-          live();
-        } catch (err: unknown) {
-          return Promise.reject(err);
-        }
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        live(); // throws once the binding has ended: nothing is sent
         const f = slot.transport?.fetch ?? globalThis.fetch;
         return f(input, init);
-      }) as typeof fetch,
+      },
       sendRaw: (data: string) => {
         if (signal.aborted) return;
         slot.transport?.sendRaw(data);
@@ -272,15 +279,6 @@ export class PlanStepAdapterOwner {
         slot.transport?.onDelegationFailure?.(step, attempt, error, failedAgentId);
       },
     });
-    slot = {
-      generation: snapshot.generation,
-      kind: "socket",
-      controller,
-      transport: null,
-      listeners,
-      unsubscribe: null,
-      adapter,
-    };
     this.swapTransport(slot, transport);
     return slot;
   }

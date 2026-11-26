@@ -110,11 +110,15 @@ interface Req {
   at: number;
 }
 
+function urlOf(input: RequestInfo | URL): string {
+  return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+}
+
 /** A fake relay: admits a task per POST and answers a task query as pending. */
 function fakeRelay(name: string, log: Req[]): typeof fetch {
   let n = 0;
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
+    const url = urlOf(input);
     const headers = (init?.headers ?? {}) as Record<string, string>;
     log.push({
       relay: name,
@@ -440,7 +444,7 @@ describe("createPollingDelegationAdapter (delegate --plan)", () => {
         const r = await relay(input, init);
         if ((init?.method ?? "GET") === "GET") {
           polls++;
-          const id = String(input).split("/").pop()!;
+          const id = urlOf(input).split("/").pop()!;
           // s1's task completes; s2's stays pending.
           if (id === "A-t1") return new Response(JSON.stringify({ receipt: receipt("A-t1") }));
         }
