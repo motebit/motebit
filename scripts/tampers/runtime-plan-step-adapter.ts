@@ -297,8 +297,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: '    if (isPlanStepRelayStore(store) && typeof store.startStepUnderRelay === "function") {',
-        to: '    if (isPlanStepRelayStore(store) && typeof store.startStepUnderRelay === "undefined") {',
+        from: "        store.startStepUnderRelay(stepId, running, {\n",
+        to: "        void ({\n",
       },
     ],
     pkg: "@motebit/planner",
@@ -709,7 +709,7 @@ const TAMPERS: TamperEntry[] = [
       {
         file: GATE,
         from: "        if (ts.isIdentifier(n) && forbiddenNames.has(n.text)) named = n.text;\n",
-        to: "        if (ts.isIdentifier(n) && forbiddenNames.has(n.text) && false) named = n.text;\n",
+        to: "        if (ts.isIdentifier(n) && forbiddenNames.has(`${n.text}_off`)) named = n.text;\n",
       },
     ],
     test: T_GATE,
