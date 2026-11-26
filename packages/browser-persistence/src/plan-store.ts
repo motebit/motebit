@@ -67,9 +67,18 @@ export class IdbPlanStore implements PlanStoreAdapter, PlanStepRelayStore {
 
   /**
    * A first submission's Running transition and its relay row in ONE
-   * IndexedDB transaction over both stores: a tab closed mid-write commits
-   * both or neither, never a Running step without its row (which would hold
-   * the step, and block its goal, forever). Insert-if-absent for the row.
+   * IndexedDB transaction over both stores, so IDB commits both or neither:
+   * it never holds a Running step without its row (which would hold the
+   * step, and block its goal, forever). Insert-if-absent for the row.
+   *
+   * Atomic between the two stores, NOT durable before the submit: both
+   * writes land in the in-memory cache synchronously, the engine's read-back
+   * reads that cache, and the transaction commits fire-and-forget — so the
+   * POST can leave before IDB commits. Cost: a tab that closes after the
+   * POST and before the commit reloads a Pending step with no row, whose
+   * paid task nothing here then knows of; a later run may submit it again
+   * (under the same idempotency key, which the relay dedupes only inside
+   * its window). Main has the same exposure.
    */
   startStepUnderRelay(
     stepId: string,
