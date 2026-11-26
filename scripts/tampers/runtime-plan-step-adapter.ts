@@ -23,12 +23,15 @@
  *   - CLI: the unbound-REPL and daemon/serve capabilities bindings, serve's
  *     call site, delegate --plan's 402 text;
  *   - the gate: A1 (identifiers, runtime-exported aliases), A3 (any key,
- *     the string spelled), A6, A7;
+ *     the string spelled, packages/ in scope), A6, A7, A8 (a PlanEngine's
+ *     setDelegationAdapter, by the file's own bindings);
  *   - cold-review fixes: a re-post that finds no adapter in the gap after
  *     settleHeldStep is held, never failed (engine and runtime sweeps); a
  *     first submission's Running write and its row commit together (the
  *     engine's atomic call and row-first fallback; IndexedDB, SQLite and
- *     Expo single transactions).
+ *     Expo single transactions); a row that cannot be written leaves the
+ *     step un-submitted and not Running (the fallback's read-back, the
+ *     submit's refusal).
  *
  * Not tampered, and why: the slot's listener clear and unsubscribe at
  * teardown, the adapter's loop-start abort check, its fetch refusal after
@@ -99,6 +102,8 @@ const EXPO = "apps/mobile/src/adapters/expo-sqlite.ts";
 const T_EXPO = "src/__tests__/expo-plan-step-relays.test.ts";
 const GATE4B =
   "check-runtime-single-relay-binding 4b: only the runtime builds a relay plan-step adapter";
+const GATE4B_R2 =
+  "check-runtime-single-relay-binding 4b r2: A3 covers packages/; A8 a PlanEngine's setDelegationAdapter";
 
 const MAY_POST_BEFORE =
   "          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n          const hadRow";
@@ -148,8 +153,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "            this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt);\n",
-        to: "            this.store.updateStep(step.step_id, running);\n",
+        from: "            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {\n",
+        to: "            this.store.updateStep(step.step_id, running);\n            if (Number.isNaN(0)) {\n",
       },
       {
         file: ENGINE,
@@ -166,8 +171,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "            this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt);\n",
-        to: "            this.store.updateStep(step.step_id, running);\n",
+        from: "            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {\n",
+        to: "            this.store.updateStep(step.step_id, running);\n            if (Number.isNaN(0)) {\n",
       },
     ],
     pkg: "@motebit/planner",
@@ -284,13 +289,39 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "    this.recordStepRelay(stepId, identity, at);\n    this.store.updateStep(stepId, running);\n",
+        from: "    this.recordStepRelay(stepId, identity, at);\n",
         to: "    this.store.updateStep(stepId, running);\n    this.recordStepRelay(stepId, identity, at);\n",
       },
     ],
     pkg: "@motebit/planner",
     test: T_TABLE,
     red: `${ORDER} a store without the atomic write gets the row FIRST, then the Running transition`,
+  },
+  {
+    name: "the fallback marks the step Running though its row was not written",
+    edits: [
+      {
+        file: ENGINE,
+        from: "    if (!this.rowNames(stepId, identity)) return false;\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${ORDER} a row that cannot be written: nothing is submitted, the step is not Running, and its plan is held, not failed`,
+  },
+  {
+    name: "the engine submits a step whose row could not be written",
+    edits: [
+      {
+        file: ENGINE,
+        from: "            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {\n",
+        to: "            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt) && false) {\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${ORDER} a row that cannot be written: nothing is submitted, the step is not Running, and its plan is held, not failed`,
   },
   {
     name: "the engine ignores the store's atomic write",
@@ -797,6 +828,45 @@ const TAMPERS: TamperEntry[] = [
     ],
     test: T_GATE,
     red: `${GATE4B} A7: invokeLocalTool with humanApproved and no approvedUnderRelay`,
+    only: true,
+  },
+  {
+    name: "gate A3 scans apps/ and services/ only (packages/ escapes)",
+    edits: [
+      {
+        file: GATE,
+        from: "const HAND_BUILT_DIRS = PRODUCT_DIRS;\n",
+        to: 'const HAND_BUILT_DIRS = ["apps/", "services/"];\n',
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B_R2} A3: a hand-built delegateStep object literal in packages/foo`,
+    only: true,
+  },
+  {
+    name: "gate A8 accepts a PlanEngine's setDelegationAdapter outside the runtime",
+    edits: [
+      {
+        file: GATE,
+        from: "        if (recv !== undefined && planEngineNames.has(recv)) {\n",
+        to: '        if (recv !== undefined && planEngineNames.has(recv) && recv === "") {\n',
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B_R2} A8: a planner PlanEngine's setDelegationAdapter called outside packages/runtime`,
+    only: true,
+  },
+  {
+    name: "gate A8 forgets the file's own PlanEngine bindings",
+    edits: [
+      {
+        file: GATE,
+        from: "      names.add(n.name.text);\n",
+        to: "      void n;\n",
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B_R2} A8: a planner PlanEngine's setDelegationAdapter called outside packages/runtime`,
     only: true,
   },
 ];
