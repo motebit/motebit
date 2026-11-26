@@ -1,4 +1,9 @@
 /**
+ * Moved from apps/cli/src/__tests__/delegate-http-adapter.test.ts with the
+ * adapter itself (design runtime-relay-binding 4b §3.4): the runtime builds
+ * it from the binding (`createPollingDelegationAdapter`), so each adapter
+ * here comes from a runtime bound to the fake relay.
+ *
  * #816 — `delegate --plan`'s HTTP-polling step adapter. A deadline that
  * passes while the relay still reports the task running (or cannot be
  * reached) says nothing about the task: the retry resubmits under the SAME
@@ -11,11 +16,30 @@ import { DeviceCapability, StepStatus } from "@motebit/sdk";
 import type { PlanStep, PlanId, MotebitId, SensitivityCleared } from "@motebit/sdk";
 import { PlanStatus } from "@motebit/sdk";
 import type { MotebitLoopDependencies } from "@motebit/ai-core";
-import { PlanEngine, InMemoryPlanStore } from "@motebit/planner";
-import {
-  createHttpPollingDelegationAdapter,
-  DelegationUndeterminedError,
-} from "../subcommands/delegate.js";
+import { PlanEngine, InMemoryPlanStore, DelegationUndeterminedError } from "@motebit/planner";
+import type { StepDelegationAdapter } from "@motebit/planner";
+import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "../index";
+import type { PollingPlanStepOptions } from "../index";
+
+/** A runtime bound to the fake relay builds the adapter (design 4b §3.4). */
+function createHttpPollingDelegationAdapter(
+  opts: { relayUrl: string; motebitId: string } & PollingPlanStepOptions,
+): StepDelegationAdapter {
+  const { relayUrl, motebitId, ...rest } = opts;
+  const runtime = new MotebitRuntime(
+    { motebitId, tickRateHz: 0 },
+    { storage: createInMemoryStorage(), renderer: new NullRenderer() },
+  );
+  runtime.bindRelay({
+    syncUrl: relayUrl,
+    authToken: async () => "",
+    tools: false,
+    invokeCapability: false,
+  });
+  const adapter = runtime.createPollingDelegationAdapter(rest);
+  if (adapter == null) throw new Error("no polling adapter for a bound relay");
+  return adapter;
+}
 
 const step: PlanStep = {
   step_id: "step-1",
@@ -82,8 +106,6 @@ function makeAdapter() {
   return createHttpPollingDelegationAdapter({
     relayUrl: "http://relay",
     motebitId: "me",
-    submitHeaders: {},
-    queryHeaders: async () => ({}),
     maxRetries: 1,
   });
 }
@@ -447,12 +469,17 @@ describe("#890 r4 T4: the http adapter re-posts a held step through the plan eng
       status: StepStatus.Running,
       started_at: Date.now(),
     });
+    // Submitted to this relay by this runtime: it has a step relay row (design 4b).
+    store.recordStepRelay({
+      step_id: "step-1",
+      pin_key: "http://relay",
+      public_key: null,
+      recorded_at: Date.now(),
+    });
     const engine = new PlanEngine(store, {
       delegationAdapter: createHttpPollingDelegationAdapter({
         relayUrl: "http://relay",
         motebitId: "me",
-        submitHeaders: {},
-        queryHeaders: async () => ({}),
         maxRetries: 1,
         pollIntervalMs: 1,
       }),

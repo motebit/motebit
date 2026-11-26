@@ -322,6 +322,8 @@ async function runTurnCase(
 }
 
 class FakeRelay implements StepDelegationAdapter {
+  /** The relay the harness's steps are submitted to (design 4b: every adapter reports one). */
+  readonly relayIdentity = { pinKey: "https://relay.invalid", publicKey: null };
   constructor(
     private readonly w: World,
     private readonly first: PlanOutcome,

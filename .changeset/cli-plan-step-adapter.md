@@ -1,0 +1,12 @@
+---
+"motebit": minor
+---
+
+Plan steps delegated by `motebit delegate --plan` go only to the relay that command is bound to, and the daemon, `serve` and a REPL with no delegation credential read worker capabilities from the configured relay again.
+
+- **`delegate --plan`** no longer builds its own HTTP-polling step adapter. It asks the runtime for one (`runtime.createPollingDelegationAdapter()`), built from the relay binding the command already makes. The adapter reads the relay URL and token from that binding on every request, mints a `task:submit` token for each submission (it used to mint one up front) and a `task:query` token for each poll, and sends every request through a fetch that refuses once the binding ends. A step it submits records that relay; a held step is never resubmitted or polled at another relay. `--sovereign` (still disabled) discovers through the bound relay; the runtime's sovereign factory no longer takes a URL. The 402 remedy text is unchanged (`planStep402Remedy`). A relay URL that cannot be pinned (for example one with `?`) cannot delegate plan steps, and the command says so and exits.
+- **The daemon (`motebit run`) and `motebit serve`** bind the configured relay with no delegation tool and no tap path, so the hardware-attestation capabilities read names it (it named no relay after the single-binding change). **A REPL with neither a device key nor an operator token for its relay** does the same. Stated cost: on these three paths, retrieving a delegation result (`/result`, including its acknowledgement) now reaches the configured relay instead of answering "not connected". No money or credential moves on that path, and the relay reached is the one configured.
+- **The daemon's plan-step adapter is removed.** It was never used: goals run on the scheduler's own plan engine, which has no adapter, so a goal step that needs a remote capability still fails "not available locally", as before.
+- **Held steps after upgrading:** a delegated step that was already held when you upgrade has no recorded relay, so it stays held and keeps blocking new plans for its goal, even if its relay is live. It is never polled or resubmitted. It resolves only when another device that recorded it settles it and the result syncs here; an owner action to abandon a held step is not part of this release. A goal whose step is held at a relay that is gone for good stays blocked for the same reason.
+
+The runtime half is in `runtime-plan-step-adapter-ignored.md`.
