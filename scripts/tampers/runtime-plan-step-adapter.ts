@@ -22,7 +22,13 @@
  *     session guard, Disconnect unbind and bump, and tools:false;
  *   - CLI: the unbound-REPL and daemon/serve capabilities bindings, serve's
  *     call site, delegate --plan's 402 text;
- *   - the gate: A1, A3, A6, A7.
+ *   - the gate: A1 (identifiers, runtime-exported aliases), A3 (any key,
+ *     the string spelled), A6, A7;
+ *   - cold-review fixes: a re-post that finds no adapter in the gap after
+ *     settleHeldStep is held, never failed (engine and runtime sweeps); a
+ *     first submission's Running write and its row commit together (the
+ *     engine's atomic call and row-first fallback; IndexedDB, SQLite and
+ *     Expo single transactions).
  *
  * Not tampered, and why: the slot's listener clear and unsubscribe at
  * teardown, the adapter's loop-start abort check, its fetch refusal after
@@ -84,6 +90,13 @@ const MOB4B = "mobile: the runtime's plan-step adapter follows the attempt's soc
 const SPA1 = "spatial: the relay binding follows the settings (design 4b)";
 const SPA2 = "spatial: a stale connect binds nothing";
 const SPA3 = "spatial: Disconnect leaves nothing bound";
+const GATE4B_F3 =
+  "check-runtime-single-relay-binding 4b F3: no alias, subclass or computed key escapes";
+const GAP = "the adapter vanishes in the gap after settleHeldStep says resubmit";
+const RT_GAP = "unbindRelay in the gap after settleHeldStep says resubmit (#890)";
+const ORDER = "the row and the Running transition are never split the wrong way (F4a)";
+const EXPO = "apps/mobile/src/adapters/expo-sqlite.ts";
+const T_EXPO = "src/__tests__/expo-plan-step-relays.test.ts";
 const GATE4B =
   "check-runtime-single-relay-binding 4b: only the runtime builds a relay plan-step adapter";
 
@@ -135,8 +148,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "            this.recordStepRelay(step.step_id, capturedIdentity, firstSubmittedAt);\n",
-        to: "",
+        from: "            this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt);\n",
+        to: "            this.store.updateStep(step.step_id, running);\n",
       },
       {
         file: ENGINE,
@@ -153,8 +166,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "            this.recordStepRelay(step.step_id, capturedIdentity, firstSubmittedAt);\n",
-        to: "",
+        from: "            this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt);\n",
+        to: "            this.store.updateStep(step.step_id, running);\n",
       },
     ],
     pkg: "@motebit/planner",
@@ -237,6 +250,99 @@ const TAMPERS: TamperEntry[] = [
     test: T_OWN,
     red: `${UNBIND} a rebind to B aborts A's adapter; B's failed task_result frame for A's task never reaches the A wait (no rotation, task id kept)`,
     rebuild: ["@motebit/planner"],
+  },
+
+  {
+    name: "a re-post that finds no adapter is failed (the goal opens to a second paid plan)",
+    edits: [
+      {
+        file: ENGINE,
+        from: "            !delegationAdapter &&\n            (step.status === StepStatus.Running || this.getStepRelay(step.step_id) != null)\n",
+        to: "            !delegationAdapter &&\n            false\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${GAP} at every microtask depth 0–119 the held step stays held (never Failed) and its goal stays blocked`,
+  },
+  {
+    name: "a re-post that finds no adapter is failed (runtime: unbindRelay in the gap)",
+    edits: [
+      {
+        file: ENGINE,
+        from: "            !delegationAdapter &&\n            (step.status === StepStatus.Running || this.getStepRelay(step.step_id) != null)\n",
+        to: "            !delegationAdapter &&\n            false\n",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${RT_GAP} at every microtask depth 0–119 the held step stays held (never Failed) and its goal stays blocked`,
+    rebuild: ["@motebit/planner"],
+  },
+  {
+    name: "the fallback writes the Running transition before the row",
+    edits: [
+      {
+        file: ENGINE,
+        from: "    this.recordStepRelay(stepId, identity, at);\n    this.store.updateStep(stepId, running);\n",
+        to: "    this.store.updateStep(stepId, running);\n    this.recordStepRelay(stepId, identity, at);\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${ORDER} a store without the atomic write gets the row FIRST, then the Running transition`,
+  },
+  {
+    name: "the engine ignores the store's atomic write",
+    edits: [
+      {
+        file: ENGINE,
+        from: '    if (isPlanStepRelayStore(store) && typeof store.startStepUnderRelay === "function") {',
+        to: '    if (isPlanStepRelayStore(store) && typeof store.startStepUnderRelay === "undefined") {',
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${ORDER} a store with startStepUnderRelay gets one write for both`,
+  },
+  {
+    name: "IndexedDB writes the Running transition and the row in two transactions",
+    edits: [
+      {
+        file: IDB,
+        from: '    const tx = this.db.transaction(["plan_steps", "plan_step_relays"], "readwrite");\n    if (writeRow) {\n      const req = tx.objectStore("plan_step_relays").add({ ...record });',
+        to: '    const tx = this.db.transaction(["plan_steps"], "readwrite");\n    if (writeRow) {\n      const req = this.db.transaction("plan_step_relays", "readwrite").objectStore("plan_step_relays").add({ ...record });',
+      },
+    ],
+    pkg: "@motebit/browser-persistence",
+    test: T_IDB,
+    red: "IdbPlanStore.startStepUnderRelay (F4a) writes the Running transition and the row in ONE transaction over both stores, and both survive a reload",
+  },
+  {
+    name: "SQLite's start write is not one transaction (the row survives a failed Running write)",
+    edits: [
+      {
+        file: SQLITE,
+        from: "    this.db.transaction(() => {\n      this.recordStepRelay(record);\n      this.updateStep(stepId, updates);\n    });\n",
+        to: "    this.recordStepRelay(record);\n    this.updateStep(stepId, updates);\n",
+      },
+    ],
+    pkg: "@motebit/persistence",
+    test: T_SQL,
+    red: "SqlitePlanStore.startStepUnderRelay (F4a) commits the Running transition and the row together, or neither",
+  },
+  {
+    name: "Expo's start write is not one transaction",
+    edits: [
+      {
+        file: EXPO,
+        from: '    this.db.execSync("BEGIN");\n    try {\n      this.recordStepRelay(record);\n      this.updateStep(stepId, updates);\n      this.db.execSync("COMMIT");\n    } catch (err: unknown) {\n      this.db.execSync("ROLLBACK");\n      throw err;\n    }\n',
+        to: "    this.recordStepRelay(record);\n    this.updateStep(stepId, updates);\n",
+      },
+    ],
+    pkg: "@motebit/mobile",
+    test: T_EXPO,
+    red: "ExpoPlanStore step relay table (mobile v31) startStepUnderRelay commits the Running transition and the row together, or neither",
   },
 
   // ── persistence ──
@@ -598,16 +704,60 @@ const TAMPERS: TamperEntry[] = [
 
   // ── the gate ──
   {
-    name: "gate A1 forgets adapter constructions",
+    name: "gate A1 forgets identifiers naming the adapter classes",
     edits: [
       {
         file: GATE,
-        from: "        if (cls != null) {\n          violations.push(",
-        to: "        if (cls != null && false) {\n          violations.push(",
+        from: "        if (ts.isIdentifier(n) && forbiddenNames.has(n.text)) named = n.text;\n",
+        to: "        if (ts.isIdentifier(n) && forbiddenNames.has(n.text) && false) named = n.text;\n",
       },
     ],
     test: T_GATE,
-    red: `${GATE4B} A1: a surface constructing RelayDelegationAdapter`,
+    red: `${GATE4B_F3} A1: a subclass of RelayDelegationAdapter`,
+    only: true,
+  },
+  {
+    name: "gate A1 forgets the aliases the runtime exports the classes under",
+    edits: [
+      {
+        file: GATE,
+        from: "        if (RELAY_ADAPTER_CLASSES.has(local)) names.set(el.name.text, local);\n",
+        to: "        if (RELAY_ADAPTER_CLASSES.has(local) && false) names.set(el.name.text, local);\n",
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B_F3} A1: an alias the runtime itself exports, used in a surface`,
+    only: true,
+  },
+  {
+    name: "gate A3 forgets the delegateStep key spelled as a string",
+    edits: [
+      {
+        file: GATE,
+        from: '        n.text === "delegateStep"\n',
+        to: '        n.text === "delegateStepRenamed"\n',
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B_F3} A3: the key through a constant`,
+    only: true,
+  },
+  {
+    name: "gate A3 reads only identifier keys (a computed key escapes)",
+    edits: [
+      {
+        file: GATE,
+        from: '        const member = members.find((m) => memberKeyOf(m.name) === "delegateStep");\n',
+        to: '        const member = members.find((m) => m.name != null && ts.isIdentifier(m.name) && m.name.text === "delegateStep");\n',
+      },
+      {
+        file: GATE,
+        from: '        n.text === "delegateStep"\n',
+        to: '        n.text === "delegateStepRenamed"\n',
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B_F3} A3: a computed ["delegateStep"] key`,
     only: true,
   },
   {
@@ -615,8 +765,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: GATE,
-        from: 'm.name.getText(sf) === "delegateStep")',
-        to: 'm.name.getText(sf) === "delegateStepRenamed")',
+        from: '        const member = members.find((m) => memberKeyOf(m.name) === "delegateStep");\n',
+        to: '        const member = members.find((m) => memberKeyOf(m.name) === "delegateStepRenamed");\n',
       },
     ],
     test: T_GATE,
