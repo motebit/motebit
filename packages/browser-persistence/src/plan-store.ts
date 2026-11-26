@@ -65,6 +65,32 @@ export class IdbPlanStore implements PlanStoreAdapter, PlanStepRelayStore {
     req.onerror = (e) => e.preventDefault();
   }
 
+  /**
+   * A first submission's Running transition and its relay row in ONE
+   * IndexedDB transaction over both stores: a tab closed mid-write commits
+   * both or neither, never a Running step without its row (which would hold
+   * the step, and block its goal, forever). Insert-if-absent for the row.
+   */
+  startStepUnderRelay(
+    stepId: string,
+    updates: Partial<PlanStep>,
+    record: PlanStepRelayRecord,
+  ): void {
+    const existing = this._steps.get(stepId);
+    if (!existing) return;
+    const updated = { ...existing, ...updates };
+    this._steps.set(stepId, updated);
+    const writeRow = !this._stepRelays.has(record.step_id);
+    if (writeRow) this._stepRelays.set(record.step_id, { ...record });
+    const tx = this.db.transaction(["plan_steps", "plan_step_relays"], "readwrite");
+    if (writeRow) {
+      const req = tx.objectStore("plan_step_relays").add({ ...record });
+      // An existing row in IDB stays as it is; the step update still commits.
+      req.onerror = (e) => e.preventDefault();
+    }
+    tx.objectStore("plan_steps").put({ ...updated });
+  }
+
   savePlan(plan: Plan): void {
     // A plan saved without a stamp (a sync import — the stamp is local)
     // keeps the stamp already on record; it is never erased.

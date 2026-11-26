@@ -1507,6 +1507,27 @@ export class ExpoPlanStore implements PlanStoreAdapter, PlanStepRelayStore {
       : null;
   }
 
+  /**
+   * A first submission's Running transition and its relay row in ONE
+   * transaction: an app killed mid-write commits both or neither, never a
+   * Running step without its row. Insert-if-absent for the row.
+   */
+  startStepUnderRelay(
+    stepId: string,
+    updates: Partial<PlanStep>,
+    record: PlanStepRelayRecord,
+  ): void {
+    this.db.execSync("BEGIN");
+    try {
+      this.recordStepRelay(record);
+      this.updateStep(stepId, updates);
+      this.db.execSync("COMMIT");
+    } catch (err: unknown) {
+      this.db.execSync("ROLLBACK");
+      throw err;
+    }
+  }
+
   /** Insert-if-absent: an existing row is never replaced with another relay. */
   recordStepRelay(record: PlanStepRelayRecord): void {
     this.db.runSync(

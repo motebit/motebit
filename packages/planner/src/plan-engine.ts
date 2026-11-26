@@ -223,6 +223,36 @@ export class PlanEngine {
     return sameStepRelay(stepRelayIdentityOf(row), identity);
   }
 
+  /**
+   * Write a first submission's Running transition and its relay row: in one
+   * write when the store offers it (`startStepUnderRelay`), else the row
+   * first and the Running transition second, so no ordering of a crash
+   * leaves a Running step without its row.
+   */
+  private startUnderRelay(
+    stepId: string,
+    running: Partial<PlanStep>,
+    identity: PlanStepRelayIdentity,
+    at: number,
+  ): void {
+    const store = this.store;
+    if (isPlanStepRelayStore(store) && typeof store.startStepUnderRelay === "function") {
+      try {
+        store.startStepUnderRelay(stepId, running, {
+          step_id: stepId,
+          pin_key: identity.pinKey,
+          public_key: identity.publicKey ?? null,
+          recorded_at: at,
+        });
+        return;
+      } catch {
+        // Fall back to the two ordered writes below.
+      }
+    }
+    this.recordStepRelay(stepId, identity, at);
+    this.store.updateStep(stepId, running);
+  }
+
   /** True when the step's recorded relay is the one `adapter` submits to. */
   private stepBoundTo(stepId: string, adapter: StepDelegationAdapter | undefined): boolean {
     const row = this.getStepRelay(stepId);
@@ -671,18 +701,24 @@ export class PlanEngine {
             step.status === StepStatus.Running && step.started_at != null
               ? step.started_at
               : startedAt;
-          this.store.updateStep(step.step_id, {
+          const running: Partial<PlanStep> = {
             status: StepStatus.Running,
             started_at: firstSubmittedAt,
             updated_at: startedAt,
-          });
-          // In the same synchronous block as the Running transition, before
-          // the step_started yield and before any submission: the row names
-          // the adapter captured above, never a second read of the config. A
-          // process that dies (or a consumer that stops) at the yield leaves
-          // a step that has its row. Only a first submission writes one.
+          };
+          // With the Running transition — atomically where the store can,
+          // else the row FIRST — before the step_started yield and before any
+          // submission: the row names the adapter captured above, never a
+          // second read of the config. A process that dies (or a consumer
+          // that stops) at the yield leaves a step that has its row, and one
+          // that dies between the two writes leaves a Pending step with its
+          // row (first-submitted later, once, under the same key) — never a
+          // Running step without one (held forever). Only a first submission
+          // writes a row.
           if (!hadRow && !isRepost && capturedIdentity != null) {
-            this.recordStepRelay(step.step_id, capturedIdentity, firstSubmittedAt);
+            this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt);
+          } else {
+            this.store.updateStep(step.step_id, running);
           }
           this.store.updatePlan(plan.plan_id, { current_step_index: i, updated_at: startedAt });
           const updatedStep = this.store.getStep(step.step_id)!;

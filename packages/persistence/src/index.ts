@@ -3167,6 +3167,7 @@ export class SqlitePlanStore {
   private stmtSavePlan: PreparedStatement;
   private stmtGetStepRelay: PreparedStatement;
   private stmtRecordStepRelay: PreparedStatement;
+  private readonly db: DatabaseDriver;
   private stmtGetPlan: PreparedStatement;
   private stmtGetPlanForGoal: PreparedStatement;
   private stmtListPlans: PreparedStatement;
@@ -3178,6 +3179,7 @@ export class SqlitePlanStore {
   private stmtListStepsSince: PreparedStatement;
 
   constructor(db: DatabaseDriver) {
+    this.db = db;
     // A plan saved without a stamp (a sync import — the stamp is local)
     // keeps the stamp already on record; it is never erased.
     this.stmtSavePlan = db.prepare(
@@ -3227,6 +3229,22 @@ export class SqlitePlanStore {
       public_key: row.public_key ?? null,
       recorded_at: row.recorded_at,
     };
+  }
+
+  /**
+   * A first submission's Running transition and its relay row in ONE
+   * transaction: a crash commits both or neither, never a Running step
+   * without its row. Insert-if-absent for the row.
+   */
+  startStepUnderRelay(
+    stepId: string,
+    updates: Partial<PlanStep>,
+    record: StoredPlanStepRelay,
+  ): void {
+    this.db.transaction(() => {
+      this.recordStepRelay(record);
+      this.updateStep(stepId, updates);
+    });
   }
 
   /** Insert-if-absent: an existing row is never replaced. */

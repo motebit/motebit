@@ -20,6 +20,8 @@
  * blocking new plans for its goal.
  */
 
+import type { PlanStep } from "@motebit/sdk";
+
 /** The relay a step was submitted to: its pin key and pinned public key. */
 export interface PlanStepRelayIdentity {
   readonly pinKey: string;
@@ -42,6 +44,17 @@ export interface PlanStepRelayRecord {
 export interface PlanStepRelayStore {
   getStepRelay(stepId: string): PlanStepRelayRecord | null;
   recordStepRelay(record: PlanStepRelayRecord): void;
+  /**
+   * Optional: apply a first submission's step update (its Running
+   * transition) and record its relay row (insert-if-absent) in ONE write, so
+   * no crash leaves a Running step without its row. A store without it gets
+   * the row written first, then the update (the engine's fallback).
+   */
+  startStepUnderRelay?(
+    stepId: string,
+    updates: Partial<PlanStep>,
+    record: PlanStepRelayRecord,
+  ): void;
 }
 
 export function isPlanStepRelayStore(store: unknown): store is PlanStepRelayStore {

@@ -550,3 +550,62 @@ describe("the adapter vanishes in the gap after settleHeldStep says resubmit", (
     );
   });
 });
+
+describe("the row and the Running transition are never split the wrong way (F4a)", () => {
+  it("a store without the atomic write gets the row FIRST, then the Running transition", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    const order: string[] = [];
+    const record = store.recordStepRelay.bind(store);
+    const update = store.updateStep.bind(store);
+    store.recordStepRelay = (r) => {
+      order.push(`row:${r.step_id}`);
+      record(r);
+    };
+    store.updateStep = (id, u) => {
+      if (u.status === StepStatus.Running) order.push(`running:${id}`);
+      update(id, u);
+    };
+    const engine = engineOn(store, new Relay("relay-a.invalid", "complete"));
+
+    await collect(engine.executePlan(PLAN, deps));
+
+    expect(order.slice(0, 2)).toEqual(["row:s1", "running:s1"]);
+  });
+
+  it("a store with startStepUnderRelay gets one write for both", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    const calls: Array<{ id: string; status: unknown; pin: string }> = [];
+    (store as unknown as { startStepUnderRelay: unknown }).startStepUnderRelay = (
+      id: string,
+      u: Partial<PlanStep>,
+      r: { pin_key: string; step_id: string; public_key: string | null; recorded_at: number },
+    ) => {
+      calls.push({ id, status: u.status, pin: r.pin_key });
+      store.recordStepRelay(r);
+      store.updateStep(id, u);
+    };
+    const engine = engineOn(store, new Relay("relay-a.invalid", "complete"));
+
+    await collect(engine.executePlan(PLAN, deps));
+
+    expect(calls).toEqual([{ id: "s1", status: StepStatus.Running, pin: "relay-a.invalid" }]);
+  });
+
+  it("a crash between the two writes leaves a Pending step with its row: first-submitted once, same key, same relay", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    store.recordStepRelay({
+      step_id: "s1",
+      pin_key: "relay-a.invalid",
+      public_key: null,
+      recorded_at: 1,
+    });
+    const a = new Relay("relay-a.invalid", "complete");
+    const engine = engineOn(store, a);
+
+    await collect(engine.executePlan(PLAN, deps));
+
+    expect(a.submits).toEqual([planStepIdempotencyKey({ plan_id: PLAN, step_id: "s1" }, 0)]);
+    expect(store.getStep("s1")!.status).toBe(StepStatus.Completed);
+    expect(engine.getStepRelay("s1")?.recorded_at).toBe(1); // never rewritten
+  });
+});
