@@ -202,7 +202,8 @@ export class PlanEngine {
       try {
         store.recordStepRelay(record);
       } catch {
-        // No row: the step fails closed if it is ever held.
+        // No row: `startUnderRelay` reads the row back and, finding none,
+        // neither marks the step Running nor submits it.
       }
       return;
     }
@@ -226,15 +227,19 @@ export class PlanEngine {
   /**
    * Write a first submission's Running transition and its relay row: in one
    * write when the store offers it (`startStepUnderRelay`), else the row
-   * first and the Running transition second, so no ordering of a crash
-   * leaves a Running step without its row.
+   * first and the Running transition second. Returns false, and writes no
+   * Running transition, when the row cannot be read back naming `identity`
+   * afterwards (both writes threw, or a store dropped the row): the caller
+   * then submits nothing. So neither a crash between the writes nor a
+   * failed row write leaves a submitted step without its row, and the
+   * fallback never writes a Running step without one.
    */
   private startUnderRelay(
     stepId: string,
     running: Partial<PlanStep>,
     identity: PlanStepRelayIdentity,
     at: number,
-  ): void {
+  ): boolean {
     const store = this.store;
     if (isPlanStepRelayStore(store) && typeof store.startStepUnderRelay === "function") {
       try {
@@ -244,13 +249,24 @@ export class PlanEngine {
           public_key: identity.publicKey ?? null,
           recorded_at: at,
         });
-        return;
+        return this.rowNames(stepId, identity);
       } catch {
         // Fall back to the two ordered writes below.
       }
     }
     this.recordStepRelay(stepId, identity, at);
+    // The row must be durable before the step goes Running: a Running step
+    // without its row is held forever, and the submit that follows would be
+    // a paid task nothing can settle (design 4b §2 "When the row is written").
+    if (!this.rowNames(stepId, identity)) return false;
     this.store.updateStep(stepId, running);
+    return true;
+  }
+
+  /** True when the step's row, read back from the store, names `identity`. */
+  private rowNames(stepId: string, identity: PlanStepRelayIdentity): boolean {
+    const row = this.getStepRelay(stepId);
+    return row != null && sameStepRelay(stepRelayIdentityOf(row), identity);
   }
 
   /** True when the step's recorded relay is the one `adapter` submits to. */
@@ -710,13 +726,32 @@ export class PlanEngine {
           // else the row FIRST — before the step_started yield and before any
           // submission: the row names the adapter captured above, never a
           // second read of the config. A process that dies (or a consumer
-          // that stops) at the yield leaves a step that has its row, and one
+          // that stops) at the yield leaves a step that has its row, one
           // that dies between the two writes leaves a Pending step with its
-          // row (first-submitted later, once, under the same key) — never a
-          // Running step without one (held forever). Only a first submission
-          // writes a row.
+          // row (first-submitted later, once, under the same key), and a row
+          // that cannot be written leaves a Pending step that was not
+          // submitted — never a Running step without one (held forever).
+          // Only a first submission writes a row.
           if (!hadRow && !isRepost && capturedIdentity != null) {
-            this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt);
+            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {
+              // The row could not be written durably (or read back), so the
+              // step is NOT submitted, and this engine does not mark it
+              // Running. It is HELD, not failed: it stays in its Active plan,
+              // which a runner resumes. Pending, the next run first-submits it
+              // once, under the same key, if the store then writes; Running
+              // (an atomic write that landed before its read-back failed), it
+              // has its row and blocks its goal like any held step. Failing it
+              // would end its plan and open the goal to a new plan while the
+              // store's state is uncertain, and would overwrite a Running
+              // step that `findUnresolvedDelegation` must block on (#890;
+              // design 4b §2).
+              yield this.undeterminedChunk(
+                plan,
+                step.step_id,
+                `Held: the relay could not be recorded for this delegated step, so it was not submitted (step "${step.description}")`,
+              );
+              return;
+            }
           } else {
             this.store.updateStep(step.step_id, running);
           }

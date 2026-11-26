@@ -608,4 +608,26 @@ describe("the row and the Running transition are never split the wrong way (F4a)
     expect(store.getStep("s1")!.status).toBe(StepStatus.Completed);
     expect(engine.getStepRelay("s1")?.recorded_at).toBe(1); // never rewritten
   });
+
+  it("a row that cannot be written: nothing is submitted, the step is not Running, and its plan is held, not failed", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    (store as unknown as { startStepUnderRelay: unknown }).startStepUnderRelay = () => {
+      throw new Error("disk full");
+    };
+    store.recordStepRelay = () => {
+      throw new Error("disk full");
+    };
+    const a = new Relay("relay-a.invalid", "complete");
+    const engine = engineOn(store, a);
+
+    const chunks = await collect(engine.executePlan(PLAN, deps));
+
+    expect(a.submits).toEqual([]); // zero POSTs
+    expect(store.getStep("s1")!.status).toBe(StepStatus.Pending);
+    expect(engine.getStepRelay("s1")).toBeNull();
+    expect(chunks.map((c) => c.type)).toContain("plan_undetermined");
+    expect(chunks.map((c) => c.type)).not.toContain("step_started");
+    // Held, not failed: the plan stays Active, so a runner resumes it.
+    expect(store.getPlan(PLAN)!.status).toBe(PlanStatus.Active);
+  });
 });
