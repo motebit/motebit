@@ -631,3 +631,78 @@ describe("the row and the Running transition are never split the wrong way (F4a)
     expect(store.getPlan(PLAN)!.status).toBe(PlanStatus.Active);
   });
 });
+
+describe("a Pending step held before its first submission keeps its goal blocked (4b F1)", () => {
+  function failingRows(store: InMemoryPlanStore): void {
+    store.recordStepRelay = () => {
+      throw new Error("disk full");
+    };
+  }
+
+  it("the row-write hold is durable: a fresh engine on the same store still blocks the goal", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    failingRows(store);
+    await collect(
+      engineOn(store, new Relay("relay-a.invalid", "complete")).executePlan(PLAN, deps),
+    );
+
+    // A restarted process: a new engine, nothing in memory.
+    const fresh = engineOn(store, new Relay("relay-a.invalid", "complete"));
+    expect(fresh.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
+    await expect(
+      fresh.createPlan(GOAL, MOTE, { goalPrompt: "again" }, deps),
+    ).rejects.toBeInstanceOf(DelegationUndeterminedError);
+  });
+
+  it("when the step cannot be marked either, this process still blocks the goal", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    failingRows(store);
+    const update = store.updateStep.bind(store);
+    store.updateStep = (id, u) => {
+      if (u.status === undefined && u.started_at != null) throw new Error("disk full");
+      update(id, u);
+    };
+    const engine = engineOn(store, new Relay("relay-a.invalid", "complete"));
+    await collect(engine.executePlan(PLAN, deps));
+
+    expect(store.getStep("s1")!.started_at).toBeNull();
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
+  });
+
+  it("a Pending step with a row (its Running write did not land) blocks the goal, then is submitted once on resume", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    store.recordStepRelay({
+      step_id: "s1",
+      pin_key: "relay-a.invalid",
+      public_key: null,
+      recorded_at: 1,
+    });
+    const a = new Relay("relay-a.invalid", "complete");
+    const engine = engineOn(store, a);
+
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
+    await collect(engine.resumePlan(PLAN, deps));
+    expect(a.submits).toEqual([planStepIdempotencyKey({ plan_id: PLAN, step_id: "s1" }, 0)]);
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)).toBeNull();
+  });
+
+  it("an unreadable row fails closed: a Pending delegated step is not submitted and blocks its goal", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    store.getStepRelay = () => {
+      throw new Error("io error");
+    };
+    const a = new Relay("relay-a.invalid", "complete");
+    const engine = engineOn(store, a);
+
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
+    await collect(engine.executePlan(PLAN, deps));
+    expect(a.submits).toEqual([]);
+    expect(store.getStep("s1")!.status).toBe(StepStatus.Pending);
+  });
+
+  it("an Active plan with no held step does not block its goal (regression guard)", () => {
+    const store = planStore([mkStep("s1", 0)]);
+    const engine = engineOn(store, new Relay("relay-a.invalid", "complete"));
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)).toBeNull();
+  });
+});

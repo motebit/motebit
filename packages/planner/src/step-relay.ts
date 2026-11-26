@@ -47,8 +47,11 @@ export interface PlanStepRelayStore {
   /**
    * Optional: apply a first submission's step update (its Running
    * transition) and record its relay row (insert-if-absent) in ONE write, so
-   * no crash leaves a Running step without its row. A store without it gets
-   * the row written first, then the update (the engine's fallback).
+   * the store never holds a Running step without its row. That is atomicity,
+   * not durability before the submit: a store that commits asynchronously
+   * (IndexedDB) can lose both writes after the POST has left. A store
+   * without it gets the row written first, then the update (the engine's
+   * fallback).
    */
   startStepUnderRelay?(
     stepId: string,

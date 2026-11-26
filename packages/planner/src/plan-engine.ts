@@ -161,6 +161,9 @@ export interface PlanEngineConfig {
   resubmitWindowMs?: number;
 }
 
+/** A step relay row the store could not read (`PlanEngine.readStepRelay`). */
+const UNREADABLE_ROW: unique symbol = Symbol("unreadable step relay row");
+
 export class PlanEngine {
   private _isExecuting = false;
   private _timeline: ExecutionTimelineEntry[] = [];
@@ -175,18 +178,65 @@ export class PlanEngine {
    */
   private readonly _stepRelays = new Map<string, PlanStepRelayRecord>();
 
-  /** The relay a step was submitted to, or null (fail-closed on a read error). */
+  /**
+   * Steps this engine held before their first submission because their
+   * relay row could not be written (`holdUnsubmitted`). The durable signal
+   * is the step's `started_at` on a Pending step; this set is the
+   * in-process fallback for a store that cannot write that either.
+   */
+  private readonly _heldUnsubmitted = new Set<string>();
+
+  /**
+   * The relay a step was submitted to, or null. A read error also reads as
+   * null here (the owner's view); every check that decides a submission or
+   * a goal's block reads `readStepRelay`, where a read error fails closed.
+   */
   getStepRelay(stepId: string): PlanStepRelayRecord | null {
+    const r = this.readStepRelay(stepId);
+    return r === UNREADABLE_ROW ? null : r;
+  }
+
+  /**
+   * The step's row, null when it has none, or `UNREADABLE_ROW` when the
+   * store threw. Fail-closed: an unreadable row counts as a row that names
+   * no relay — it blocks the step's goal and matches no adapter.
+   */
+  private readStepRelay(stepId: string): PlanStepRelayRecord | null | typeof UNREADABLE_ROW {
     const store = this.store;
     if (isPlanStepRelayStore(store)) {
       try {
         return store.getStepRelay(stepId);
       } catch {
-        return null;
+        return UNREADABLE_ROW;
       }
     }
     const r = this._stepRelays.get(stepId);
     return r ? { ...r } : null;
+  }
+
+  /** True when the step has a row, or its row cannot be read (fail-closed). */
+  private mayHaveRow(stepId: string): boolean {
+    return this.readStepRelay(stepId) != null;
+  }
+
+  /**
+   * Hold a Pending delegated step before its first submission, durably
+   * enough that `findUnresolvedDelegation` blocks its goal: a re-run must
+   * resume this plan (which first-submits the step once, under its key),
+   * never make a new plan that buys the work again. The durable signal is
+   * `started_at` on the Pending step — nothing else writes a Pending step
+   * with one. If even that write fails, the in-process set holds the goal
+   * for this process; after a restart a store that cannot write a step
+   * has no durable trace to read, and the step is a Pending step that was
+   * never submitted (nothing was paid for it).
+   */
+  private holdUnsubmitted(stepId: string, at: number): void {
+    this._heldUnsubmitted.add(stepId);
+    try {
+      this.store.updateStep(stepId, { started_at: at, updated_at: at });
+    } catch {
+      // The in-process set above still blocks the goal here.
+    }
   }
 
   /** Insert-if-absent: an existing row is never replaced. */
@@ -219,7 +269,8 @@ export class PlanEngine {
     isRepost: boolean,
     identity: PlanStepRelayIdentity | null,
   ): boolean {
-    const row = this.getStepRelay(stepId);
+    const row = this.readStepRelay(stepId);
+    if (row === UNREADABLE_ROW) return false;
     if (row == null) return !isRepost;
     return sameStepRelay(stepRelayIdentityOf(row), identity);
   }
@@ -649,10 +700,12 @@ export class PlanEngine {
           // planSteps, a rebind to an unpinnable relay), and failing the step
           // would end its plan and open the goal to a second paid plan
           // (#890; design 4b §2). It is held, and keeps blocking its goal.
+          // An unreadable row counts as a row (fail-closed).
           if (
             !delegationAdapter &&
-            (step.status === StepStatus.Running || this.getStepRelay(step.step_id) != null)
+            (step.status === StepStatus.Running || this.mayHaveRow(step.step_id))
           ) {
+            if (step.status === StepStatus.Pending) this.holdUnsubmitted(step.step_id, Date.now());
             yield this.boundElsewhereChunk(plan, step);
             return;
           }
@@ -704,6 +757,9 @@ export class PlanEngine {
           const isRepost = step.status === StepStatus.Running;
           const capturedIdentity = delegationAdapter.relayIdentity;
           if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {
+            // A Pending step held here (its row names another relay, or
+            // cannot be read) keeps its goal blocked like a Running one.
+            if (step.status === StepStatus.Pending) this.holdUnsubmitted(step.step_id, Date.now());
             yield this.boundElsewhereChunk(plan, step);
             return;
           }
@@ -728,23 +784,29 @@ export class PlanEngine {
           // second read of the config. A process that dies (or a consumer
           // that stops) at the yield leaves a step that has its row, one
           // that dies between the two writes leaves a Pending step with its
-          // row (first-submitted later, once, under the same key), and a row
-          // that cannot be written leaves a Pending step that was not
-          // submitted — never a Running step without one (held forever).
-          // Only a first submission writes a row.
+          // row (which blocks its goal; first-submitted later, once, under
+          // the same key), and a row that cannot be written leaves a Pending
+          // step that was not submitted and is held (`holdUnsubmitted`) —
+          // the fallback never writes a Running step without its row. Only a
+          // first submission writes a row.
           if (!hadRow && !isRepost && capturedIdentity != null) {
             if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {
               // The row could not be written durably (or read back), so the
               // step is NOT submitted, and this engine does not mark it
-              // Running. It is HELD, not failed: it stays in its Active plan,
-              // which a runner resumes. Pending, the next run first-submits it
-              // once, under the same key, if the store then writes; Running
-              // (an atomic write that landed before its read-back failed), it
-              // has its row and blocks its goal like any held step. Failing it
-              // would end its plan and open the goal to a new plan while the
-              // store's state is uncertain, and would overwrite a Running
-              // step that `findUnresolvedDelegation` must block on (#890;
-              // design 4b §2).
+              // Running. It is HELD, not failed, and its goal stays blocked:
+              // `holdUnsubmitted` marks it so `findUnresolvedDelegation`
+              // returns this plan, every runner resumes it rather than make
+              // a new plan, and `createPlan` refuses (#890). Pending, the
+              // resumed run first-submits it once, under the same key, if
+              // the store then writes; Running (an atomic write that landed
+              // before its read-back failed), it has its row and is settled
+              // like any held step. Failing it would end its plan and open
+              // the goal to a new plan that buys the plan's work again, and
+              // would overwrite a Running step that must stay blocking
+              // (design 4b §2).
+              if (step.status === StepStatus.Pending) {
+                this.holdUnsubmitted(step.step_id, firstSubmittedAt);
+              }
               yield this.undeterminedChunk(
                 plan,
                 step.step_id,
@@ -755,6 +817,8 @@ export class PlanEngine {
           } else {
             this.store.updateStep(step.step_id, running);
           }
+          // Running now, so `findUnresolvedDelegation` blocks on its status.
+          this._heldUnsubmitted.delete(step.step_id);
           this.store.updatePlan(plan.plan_id, { current_step_index: i, updated_at: startedAt });
           const updatedStep = this.store.getStep(step.step_id)!;
           this._pushTimelineEvent("step_started", {
@@ -1217,12 +1281,30 @@ export class PlanEngine {
       for (const step of this.store.getStepsForPlan(plan.plan_id)) {
         // A step with a relay row was delegated, whatever this device's
         // capabilities say now. Held at another relay, or with no row, it
-        // still blocks (design 4b §3.3; #890).
+        // still blocks (design 4b §3.3; #890). An unreadable row counts as
+        // a row (fail-closed).
         if (
           step.status === StepStatus.Running &&
-          (this.isDelegatedStep(step) || this.getStepRelay(step.step_id) != null)
+          (this.isDelegatedStep(step) || this.mayHaveRow(step.step_id))
         ) {
           return { plan, step };
+        }
+        // A Pending step held before its first submission blocks too, so a
+        // re-run resumes this plan (which submits it once) instead of
+        // making a new plan that buys the plan's work again: one with a row
+        // (a first submission started, its Running write did not land), one
+        // `holdUnsubmitted` marked (`started_at` on a Pending step — nothing
+        // else writes one — or, if that write failed, this process's set),
+        // and a delegated one whose row cannot be read.
+        if (step.status === StepStatus.Pending) {
+          const row = this.readStepRelay(step.step_id);
+          if (
+            (row != null && (row !== UNREADABLE_ROW || this.isDelegatedStep(step))) ||
+            step.started_at != null ||
+            this._heldUnsubmitted.has(step.step_id)
+          ) {
+            return { plan, step };
+          }
         }
       }
     }
