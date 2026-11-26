@@ -49,17 +49,23 @@
  *
  * Part 4b (design runtime-relay-binding 4b rev 10.1 §3.6): the runtime
  * builds and owns every relay-reaching plan-step adapter from the binding,
- * and a carried approval names its relay. Over every non-test source file
- * (`__tests__/` and `*.test.*` excluded) — `setDelegationAdapter` can only
+ * and a carried approval names its relay. Over every non-test product
+ * source file under packages/, apps/ and services/ (`__tests__/` and
+ * `*.test.*` excluded; scripts/ is tooling and spells these names as data) — `setDelegationAdapter` can only
  * check an adapter's self-reported `relayIdentity`, so these are the real
  * enforcement:
- *   A1 No `new RelayDelegationAdapter` / `new SovereignDelegationAdapter`
- *      (by name, member or import alias) outside packages/runtime
- *      (packages/planner, which defines the classes, is excluded).
+ *   A1 `RelayDelegationAdapter` / `SovereignDelegationAdapter` are not NAMED
+ *      outside packages/runtime and packages/planner (which defines them):
+ *      no identifier and no string key by those names — so no import or
+ *      re-export (aliased or not), destructured or element-access property,
+ *      subclass or construction — nor by any alias a runtime/planner file
+ *      exports them under (`export { RelayDelegationAdapter as Hop }`).
  *   A2 No function or method DEFINITION named `create*DelegationAdapter`
  *      outside packages/runtime, so `runtime.create…()` call sites pass.
  *   A3 No object literal or class in apps/ or services/ that defines
- *      `delegateStep` (a hand-built adapter).
+ *      `delegateStep` — by identifier, string or computed-string key — and
+ *      no string `"delegateStep"` anywhere there (a computed key through a
+ *      constant, `defineProperty`, a string index).
  *   A4 `MotebitRuntime.createSovereignDelegationAdapter` takes no URL: no
  *      parameter named *url* and no parameter type with a relay member.
  *   A5 No URL holders for a plan-step adapter outside the runtime: the type
@@ -134,7 +140,7 @@ const BLIND_SPOTS =
   "(3) a closure that captures a relay from somewhere other than a manager-method parameter (the managers are checked by type, not by data flow); " +
   "(4) a surface that forgets to call unbindRelay on Disconnect — held by the surface tests (apps/{web,desktop}/src/__tests__/relay-binding-switch.test.ts, apps/mobile/src/__tests__/relay-binding-attempt.test.ts); " +
   "(5) a removed-API call assembled at run time (a computed member from parts), and .js sources; " +
-  "(6) 4b: a relay plan-step adapter built some other way (a factory under another name, an adapter class reached through a value, `Reflect.construct`) — a review item, not a gate catch; an approval row written through a store method other than `approvalStore.add`; an `invokeLocalTool` options object assembled elsewhere and passed by reference outside the drain is reported, never silently read.";
+  "(6) 4b: a relay plan-step adapter that never names the two classes — a hand-rolled class or object reaching a relay under a key assembled at run time (`'delegate' + 'Step'`), or the classes reached through a value the runtime hands out (`export *` from the planner, a factory returning the class) — a review item, not a gate catch; an approval row written through a store method other than `approvalStore.add`; an `invokeLocalTool` options object passed by reference is reported, never silently read; scripts/ is not scanned by A1–A7.";
 
 export interface ScanResult {
   violations: string[];
@@ -426,6 +432,8 @@ const RELAY_ADAPTER_CLASSES: ReadonlySet<string> = new Set([
 const ADAPTER_FACTORY_NAME = /^create\w*DelegationAdapter$/;
 /** Where the adapter rules allow construction/definition (the runtime; planner defines the classes). */
 const ADAPTER_HOME_DIRS = ["packages/runtime/", "packages/planner/"];
+/** Where the adapter and carried-approval rules (A1–A3, A5–A7) look: product source. */
+const PRODUCT_DIRS = ["packages/", "apps/", "services/"];
 /** Hand-built `delegateStep` objects are forbidden here. */
 const HAND_BUILT_DIRS = ["apps/", "services/"];
 const PLAN_ENGINE_FILE = "packages/planner/src/plan-engine.ts";
@@ -511,16 +519,55 @@ function calleeName(e: ts.Expression): string | undefined {
   return undefined;
 }
 
+/** A property / member key as text: an identifier, a string, or a computed string literal. */
+function memberKeyOf(name: ts.PropertyName | ts.BindingName | undefined): string | undefined {
+  if (name == null) return undefined;
+  if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) return name.text;
+  if (ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+  if (ts.isNumericLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name)) {
+    const e = unwrap(name.expression);
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+  }
+  return undefined;
+}
+
+/**
+ * The names under which the adapter classes leave the runtime and planner:
+ * the class names themselves plus every alias a home file exports them
+ * under (`export { RelayDelegationAdapter as Hop }`), each mapped to its class.
+ */
+function adapterExportNames(root: string, files: readonly string[]): Map<string, string> {
+  const names = new Map<string, string>([...RELAY_ADAPTER_CLASSES].map((c) => [c, c]));
+  for (const abs of files) {
+    const rel = relative(root, abs).split("\\").join("/");
+    if (!ADAPTER_HOME_DIRS.some((d) => rel.startsWith(d)) || isTestPath(rel)) continue;
+    const text = readFileSync(abs, "utf-8");
+    if (![...RELAY_ADAPTER_CLASSES].some((c) => text.includes(c))) continue;
+    const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true);
+    for (const st of sf.statements) {
+      if (!ts.isExportDeclaration(st) || st.exportClause == null) continue;
+      if (!ts.isNamedExports(st.exportClause)) continue;
+      for (const el of st.exportClause.elements) {
+        const local = (el.propertyName ?? el.name).text;
+        if (RELAY_ADAPTER_CLASSES.has(local)) names.set(el.name.text, local);
+      }
+    }
+  }
+  return names;
+}
+
 function checkAdapterDoors(
   root: string,
   files: readonly string[],
   violations: string[],
 ): AdapterScanCounts {
+  const forbiddenNames = adapterExportNames(root, files);
   let adapterFiles = 0;
   let approvalWriters = 0;
   let humanApprovedCalls = 0;
   const KEYWORDS = [
-    ...RELAY_ADAPTER_CLASSES,
+    ...forbiddenNames.keys(),
     "DelegationAdapter",
     "delegateStep",
     "PlanEngine",
@@ -532,6 +579,9 @@ function checkAdapterDoors(
   for (const abs of files) {
     const rel = relative(root, abs).split("\\").join("/");
     if (isTestPath(rel) || rel.endsWith(".d.ts")) continue;
+    // Product source only: repo tooling (scripts/, the gate and its tamper
+    // catalogs) spells these names as data.
+    if (!PRODUCT_DIRS.some((d) => rel.startsWith(d))) continue;
     const text = readFileSync(abs, "utf-8");
     if (!KEYWORDS.some((k) => text.includes(k))) continue;
     const inAdapterHome = ADAPTER_HOME_DIRS.some((d) => rel.startsWith(d));
@@ -543,27 +593,24 @@ function checkAdapterDoors(
       sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
     const where = (n: ts.Node): string => `${rel}:${lineOf(n)}`;
 
-    // Import aliases of the adapter classes (`import { RelayDelegationAdapter as R }`).
-    const aliases = new Map<string, string>();
-    for (const s of sf.statements) {
-      if (!ts.isImportDeclaration(s)) continue;
-      const nb = s.importClause?.namedBindings;
-      if (nb == null || !ts.isNamedImports(nb)) continue;
-      for (const el of nb.elements) {
-        const imported = (el.propertyName ?? el.name).text;
-        if (RELAY_ADAPTER_CLASSES.has(imported)) aliases.set(el.name.text, imported);
-      }
-    }
-
     const visit = (n: ts.Node): void => {
-      // A1: constructing a relay-reaching adapter outside the runtime.
-      if (ts.isNewExpression(n) && !inAdapterHome) {
-        const name = calleeName(n.expression);
-        const cls =
-          name != null ? (RELAY_ADAPTER_CLASSES.has(name) ? name : aliases.get(name)) : undefined;
-        if (cls != null) {
+      // A1: the adapter classes are not NAMED outside the runtime at all —
+      // no import or re-export (aliased or not), no destructured or
+      // element-access property, no subclass, no construction. Forbidding
+      // the name beats chasing aliases (design 4b §3.6).
+      if (!inAdapterHome) {
+        let named: string | undefined;
+        if (ts.isIdentifier(n) && forbiddenNames.has(n.text)) named = n.text;
+        else if (
+          (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) &&
+          forbiddenNames.has(n.text)
+        ) {
+          named = n.text;
+        }
+        if (named !== undefined) {
+          const cls = forbiddenNames.get(named)!;
           violations.push(
-            `${where(n)} — A1: constructs \`${cls}\` outside packages/runtime (pass transport hooks as \`bindRelay({ planSteps })\`; the runtime builds the adapter)`,
+            `${where(n)} — A1: names \`${named}\`${named !== cls ? ` (the runtime/planner export of \`${cls}\`)` : ""} outside packages/runtime (an import, re-export, alias, subclass or construction of a relay plan-step adapter; pass transport hooks as \`bindRelay({ planSteps })\`; the runtime builds the adapter)`,
           );
         }
       }
@@ -598,12 +645,23 @@ function checkAdapterDoors(
         let members: ReadonlyArray<ts.ObjectLiteralElementLike | ts.ClassElement> = [];
         if (ts.isObjectLiteralExpression(n)) members = n.properties;
         else if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) members = n.members;
-        const member = members.find((m) => m.name != null && m.name.getText(sf) === "delegateStep");
+        const member = members.find((m) => memberKeyOf(m.name) === "delegateStep");
         if (member != null) {
           violations.push(
             `${where(member)} — A3: a hand-built plan-step adapter (defines \`delegateStep\`) in ${rel.split("/")[0]}/`,
           );
         }
+      }
+      // A3: the key spelled as a string anywhere in apps/ or services/ (a
+      // computed key through a constant, `defineProperty`, a string index).
+      if (
+        inHandBuiltScope &&
+        (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) &&
+        n.text === "delegateStep"
+      ) {
+        violations.push(
+          `${where(n)} — A3: spells the plan-step adapter key \`"delegateStep"\` in ${rel.split("/")[0]}/ (a hand-built adapter by a computed or string key)`,
+        );
       }
       // A5: a RelayDelegationConfig-shaped literal, or the type named, outside the runtime.
       if (!inAdapterHome) {
@@ -833,7 +891,7 @@ function main(): void {
     `✓ check-runtime-single-relay-binding: T1 read ${r.typesChecked} type(s)/parameter(s) (the named configs + every constructor and method parameter of InteractiveDelegationManager and InvokeCapabilityManager); ` +
       `T2 read ${r.storedChecked} typed declaration(s) in ${RUNTIME_SRC}/{${STORED_FILES.join(",")}} (one exempt: ${BINDING_FIELD.cls}.${BINDING_FIELD.name}); ` +
       `T3 scanned ${r.removedNameFiles} .ts/.tsx/.mts/.cts file(s) repo-wide (tests included; node_modules, build output and dot-directories excluded) for calls to ${[...REMOVED_NAMES].join(", ")}; T4 presence held; ` +
-      `A1–A3/A5 parsed ${r.adapterFiles} non-test file(s) of those ${r.removedNameFiles} that name an adapter keyword (adapter constructions, create*DelegationAdapter definitions, hand-built delegateStep in apps/ and services/, RelayDelegationConfig / PlanEngine config holders); A4 read createSovereignDelegationAdapter's parameters; A6 checked ${r.approvalWriters} approval-row writer(s); A7 checked ${r.humanApprovedCalls} invokeLocalTool(…, { humanApproved }) call(s) and the runtime's options type.\n  ${BLIND_SPOTS}\n`,
+      `A1–A3/A5 parsed ${r.adapterFiles} non-test product file(s) (packages/, apps/, services/) of those ${r.removedNameFiles} that name an adapter keyword (any naming of the two adapter classes or a runtime/planner alias of them, create*DelegationAdapter definitions, hand-built delegateStep by any key in apps/ and services/, RelayDelegationConfig / PlanEngine config holders); A4 read createSovereignDelegationAdapter's parameters; A6 checked ${r.approvalWriters} approval-row writer(s); A7 checked ${r.humanApprovedCalls} invokeLocalTool(…, { humanApproved }) call(s) and the runtime's options type.\n  ${BLIND_SPOTS}\n`,
   );
 }
 

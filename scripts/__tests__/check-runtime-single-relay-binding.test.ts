@@ -43,7 +43,10 @@ function run(root?: string) {
   });
 }
 
-type Edit = { file: string; from: string; to: string } | { file: string; append: string };
+type Edit =
+  | { file: string; from: string; to: string }
+  | { file: string; append: string }
+  | { file: string; create: string };
 
 function plantedTree(edits: Edit[]): string {
   const dir = mkdtempSync(join(tmpdir(), "single-relay-binding-gate-"));
@@ -58,6 +61,11 @@ function plantedTree(edits: Edit[]): string {
   cpSync(join(ROOT, PLAN_ENGINE), join(dir, PLAN_ENGINE));
   for (const e of edits) {
     const abs = join(dir, e.file);
+    if ("create" in e) {
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, `${e.create}\n`);
+      continue;
+    }
     const src = readFileSync(abs, "utf-8");
     if ("append" in e) {
       writeFileSync(abs, `${src}\n${e.append}\n`);
@@ -282,7 +290,7 @@ describe("check-runtime-single-relay-binding 4b: only the runtime builds a relay
   it("states the 4b aperture on the repo", () => {
     const r = run();
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
-    expect(r.stdout).toMatch(/A1–A3\/A5 parsed \d+ non-test file/);
+    expect(r.stdout).toMatch(/A1–A3\/A5 parsed \d+ non-test product file/);
     expect(r.stdout).toMatch(/A6 checked [1-9]\d* approval-row writer/);
     expect(r.stdout).toMatch(/A7 checked [1-9]\d* invokeLocalTool/);
   });
@@ -295,7 +303,7 @@ describe("check-runtime-single-relay-binding 4b: only the runtime builds a relay
           append: "export const __planted = new RelayDelegationAdapter({} as never);",
         },
       ],
-      /apps\/web\/src\/web-app\.ts:\d+ — A1: constructs `RelayDelegationAdapter` outside packages\/runtime/,
+      /apps\/web\/src\/web-app\.ts:\d+ — A1: names `RelayDelegationAdapter` outside packages\/runtime/,
     );
   });
 
@@ -308,7 +316,7 @@ describe("check-runtime-single-relay-binding 4b: only the runtime builds a relay
             'import { RelayDelegationAdapter as PlantedAdapter } from "@motebit/runtime";\nexport const __planted = new PlantedAdapter({} as never);',
         },
       ],
-      "A1: constructs `RelayDelegationAdapter` outside packages/runtime",
+      "A1: names `RelayDelegationAdapter` outside packages/runtime",
     );
   });
 
@@ -320,7 +328,7 @@ describe("check-runtime-single-relay-binding 4b: only the runtime builds a relay
           append: "export const __planted = new ns.SovereignDelegationAdapter({} as never);",
         },
       ],
-      "A1: constructs `SovereignDelegationAdapter` outside packages/runtime",
+      "A1: names `SovereignDelegationAdapter` outside packages/runtime",
     );
   });
 
@@ -508,6 +516,119 @@ describe("check-runtime-single-relay-binding 4b: only the runtime builds a relay
         },
       ],
       /A7: `invokeLocalTool` options carry call/,
+    );
+  });
+});
+
+// ── 4b F3: the adapter classes are not NAMED outside the runtime ─────────
+
+describe("check-runtime-single-relay-binding 4b F3: no alias, subclass or computed key escapes", () => {
+  it("A1: a subclass of RelayDelegationAdapter", () => {
+    expectFails(
+      [{ file: SURFACE, append: "export class __Planted extends RelayDelegationAdapter {}" }],
+      "A1: names `RelayDelegationAdapter` outside packages/runtime",
+    );
+  });
+
+  it("A1: a subclass of SovereignDelegationAdapter", () => {
+    expectFails(
+      [{ file: SURFACE, append: "export class __Planted extends SovereignDelegationAdapter {}" }],
+      "A1: names `SovereignDelegationAdapter` outside packages/runtime",
+    );
+  });
+
+  it("A1: a destructured dynamic-import alias", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export async function __planted(): Promise<unknown> {\n  const { RelayDelegationAdapter: R } = await import("@motebit/runtime");\n  return new R({} as never);\n}',
+        },
+      ],
+      "A1: names `RelayDelegationAdapter` outside packages/runtime",
+    );
+  });
+
+  it("A1: a string-keyed destructure or element access", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export async function __planted(): Promise<unknown> {\n  const m = (await import("@motebit/runtime")) as Record<string, new (c: never) => unknown>;\n  return new m["SovereignDelegationAdapter"]!({} as never);\n}',
+        },
+      ],
+      "A1: names `SovereignDelegationAdapter` outside packages/runtime",
+    );
+  });
+
+  it("A1: a re-export alias in one surface file, constructed in another", () => {
+    expectFails(
+      [
+        {
+          file: "apps/web/src/planted-hop.ts",
+          create: 'export { RelayDelegationAdapter as Hop } from "@motebit/runtime";',
+        },
+        {
+          file: SURFACE,
+          append:
+            'import { Hop } from "./planted-hop.js";\nexport const __planted = new Hop({} as never);',
+        },
+      ],
+      /apps\/web\/src\/planted-hop\.ts:\d+ — A1: names `RelayDelegationAdapter`/,
+    );
+  });
+
+  it("A1: an alias the runtime itself exports, used in a surface", () => {
+    expectFails(
+      [
+        {
+          file: `${RT}/index.ts`,
+          append: 'export { RelayDelegationAdapter as Hop } from "@motebit/planner";',
+        },
+        { file: SURFACE, append: "export const __planted = new Hop({} as never);" },
+      ],
+      /apps\/web\/src\/web-app\.ts:\d+ — A1: names `Hop` \(the runtime\/planner export of `RelayDelegationAdapter`\)/,
+    );
+  });
+
+  it('A3: a computed ["delegateStep"] key', () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export const __planted = { relayIdentity: null, ["delegateStep"]: async () => undefined };',
+        },
+      ],
+      "A3: a hand-built plan-step adapter (defines `delegateStep`)",
+    );
+  });
+
+  it('A3: a string-literal "delegateStep" key', () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export const __planted = { relayIdentity: null, "delegateStep": async () => undefined };',
+        },
+      ],
+      "A3: a hand-built plan-step adapter (defines `delegateStep`)",
+    );
+  });
+
+  it("A3: the key through a constant", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'const __k = "delegateStep";\nexport const __planted = { relayIdentity: null, [__k]: async () => undefined };',
+        },
+      ],
+      'A3: spells the plan-step adapter key `"delegateStep"`',
     );
   });
 });
