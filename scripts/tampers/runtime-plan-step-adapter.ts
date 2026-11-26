@@ -31,7 +31,9 @@
  *     engine's atomic call and row-first fallback; IndexedDB, SQLite and
  *     Expo single transactions); a row that cannot be written leaves the
  *     step un-submitted and not Running (the fallback's read-back, the
- *     submit's refusal).
+ *     submit's refusal); a Pending step held before its first submission
+ *     blocks its goal (the durable mark, the in-process set, a Pending row,
+ *     an unreadable row failing closed), at the runtime goal path too.
  *
  * Not tampered, and why: the slot's listener clear and unsubscribe at
  * teardown, the adapter's loop-start abort check, its fetch refusal after
@@ -102,6 +104,9 @@ const EXPO = "apps/mobile/src/adapters/expo-sqlite.ts";
 const T_EXPO = "src/__tests__/expo-plan-step-relays.test.ts";
 const GATE4B =
   "check-runtime-single-relay-binding 4b: only the runtime builds a relay plan-step adapter";
+const T_HOLD = "src/__tests__/plan-row-write-hold.test.ts";
+const RTHOLD = "a step whose relay row cannot be written keeps its goal blocked (4b F1)";
+const PEND = "a Pending step held before its first submission keeps its goal blocked (4b F1)";
 const GATE4B_R2 =
   "check-runtime-single-relay-binding 4b r2: A3 covers packages/; A8 a PlanEngine's setDelegationAdapter";
 
@@ -193,7 +198,7 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "(this.isDelegatedStep(step) || this.getStepRelay(step.step_id) != null)",
+        from: "(this.isDelegatedStep(step) || this.mayHaveRow(step.step_id))",
         to: "this.isDelegatedStep(step)",
       },
     ],
@@ -262,7 +267,7 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "            !delegationAdapter &&\n            (step.status === StepStatus.Running || this.getStepRelay(step.step_id) != null)\n",
+        from: "            !delegationAdapter &&\n            (step.status === StepStatus.Running || this.mayHaveRow(step.step_id))\n",
         to: "            !delegationAdapter &&\n            false\n",
       },
     ],
@@ -275,7 +280,7 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "            !delegationAdapter &&\n            (step.status === StepStatus.Running || this.getStepRelay(step.step_id) != null)\n",
+        from: "            !delegationAdapter &&\n            (step.status === StepStatus.Running || this.mayHaveRow(step.step_id))\n",
         to: "            !delegationAdapter &&\n            false\n",
       },
     ],
@@ -868,6 +873,103 @@ const TAMPERS: TamperEntry[] = [
     test: T_GATE,
     red: `${GATE4B_R2} A8: a planner PlanEngine's setDelegationAdapter called outside packages/runtime`,
     only: true,
+  },
+  // ── round 3 (F1): a Pending step held before its first submission blocks its goal ──
+  {
+    name: "findUnresolvedDelegation ignores held Pending steps (runtime re-plans and re-buys)",
+    edits: [
+      {
+        file: ENGINE,
+        from: "        if (step.status === StepStatus.Pending) {\n          const row = this.readStepRelay(step.step_id);\n",
+        to: "        if (step.status === StepStatus.Pending && Number.isNaN(0)) {\n          const row = this.readStepRelay(step.step_id);\n",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_HOLD,
+    red: `${RTHOLD} fire 2 resumes the held plan: no second plan, step 1 not re-bought, step 2 submitted exactly once`,
+    rebuild: ["@motebit/planner"],
+  },
+  {
+    name: "the row-write hold is not marked at all (runtime: the goal is re-planned)",
+    edits: [
+      {
+        file: ENGINE,
+        from: "                this.holdUnsubmitted(step.step_id, firstSubmittedAt);\n",
+        to: "                void firstSubmittedAt;\n",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_HOLD,
+    red: `${RTHOLD} while the row still cannot be written, the goal stays blocked: no new plan, no submit, createPlan refuses`,
+    rebuild: ["@motebit/planner"],
+  },
+  {
+    name: "the hold's durable mark is not written (a restart re-plans)",
+    edits: [
+      {
+        file: ENGINE,
+        from: "      this.store.updateStep(stepId, { started_at: at, updated_at: at });\n",
+        to: "      void at;\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${PEND} the row-write hold is durable: a fresh engine on the same store still blocks the goal`,
+  },
+  {
+    name: "findUnresolvedDelegation ignores the durable mark",
+    edits: [{ file: ENGINE, from: "            step.started_at != null ||\n", to: "" }],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${PEND} the row-write hold is durable: a fresh engine on the same store still blocks the goal`,
+  },
+  {
+    name: "findUnresolvedDelegation ignores the in-process hold",
+    edits: [
+      {
+        file: ENGINE,
+        from: "            this._heldUnsubmitted.has(step.step_id)\n",
+        to: "            Number.isNaN(0)\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${PEND} when the step cannot be marked either, this process still blocks the goal`,
+  },
+  {
+    name: "findUnresolvedDelegation ignores a Pending step's row",
+    edits: [
+      {
+        file: ENGINE,
+        from: "            (row != null && (row !== UNREADABLE_ROW || this.isDelegatedStep(step))) ||\n",
+        to: "            (row === UNREADABLE_ROW && this.isDelegatedStep(step)) ||\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${PEND} a Pending step with a row (its Running write did not land) blocks the goal, then is submitted once on resume`,
+  },
+  {
+    name: "findUnresolvedDelegation treats an unreadable row as no row",
+    edits: [
+      {
+        file: ENGINE,
+        from: "            (row != null && (row !== UNREADABLE_ROW || this.isDelegatedStep(step))) ||\n",
+        to: "            (row != null && row !== UNREADABLE_ROW) ||\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${PEND} an unreadable row fails closed: a Pending delegated step is not submitted and blocks its goal`,
+  },
+  {
+    name: "a row read error reads as no row (F3 fail-open)",
+    edits: [
+      { file: ENGINE, from: "        return UNREADABLE_ROW;\n", to: "        return null;\n" },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${PEND} an unreadable row fails closed: a Pending delegated step is not submitted and blocks its goal`,
   },
 ];
 
