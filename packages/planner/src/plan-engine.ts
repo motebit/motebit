@@ -596,6 +596,20 @@ export class PlanEngine {
 
         if (missingCaps.length > 0) {
           const delegationAdapter = this.config.delegationAdapter;
+          // A step that may already have been submitted — a re-post (it is
+          // Running: settleHeldStep said "resubmit") or one with a relay row —
+          // is NEVER failed for want of an adapter: the adapter can vanish in
+          // the gap after settleHeldStep (an unbind, a bind without
+          // planSteps, a rebind to an unpinnable relay), and failing the step
+          // would end its plan and open the goal to a second paid plan
+          // (#890; design 4b §2). It is held, and keeps blocking its goal.
+          if (
+            !delegationAdapter &&
+            (step.status === StepStatus.Running || this.getStepRelay(step.step_id) != null)
+          ) {
+            yield this.boundElsewhereChunk(plan, step);
+            return;
+          }
           if (!delegationAdapter) {
             // No delegation adapter — fail step
             const capsStr = missingCaps.join(", ");

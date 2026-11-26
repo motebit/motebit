@@ -510,3 +510,44 @@ describe("createPollingDelegationAdapter (delegate --plan)", () => {
     expect(store.getStep("s1")!.status).toBe(StepStatus.Running);
   });
 });
+
+describe("unbindRelay in the gap after settleHeldStep says resubmit (#890)", () => {
+  it("at every microtask depth 0–119 the held step stays held (never Failed) and its goal stays blocked", async () => {
+    const store = new InMemoryPlanStore();
+    const rt = runtimeOn(store);
+    const log: Req[] = [];
+    const relay = fakeRelay("A", log);
+    const failedAt: number[] = [];
+    for (let depth = 0; depth < 120; depth++) {
+      const planId = `p-gap-${depth}`;
+      const stepId = `${planId}-s1`;
+      // Submitted at A, its answer lost: Running, no task id, a row naming A.
+      seedPlan(store, planId, `g-gap-${depth}`, [
+        step(stepId, planId, 0, { status: StepStatus.Running, started_at: Date.now() }),
+      ]);
+      store.recordStepRelay({
+        step_id: stepId,
+        pin_key: PIN_A,
+        public_key: null,
+        recorded_at: Date.now(),
+      });
+      bindA(rt, hooks(fakeSocket(), relay));
+      let p: Promise<void> = Promise.resolve();
+      for (let i = 0; i < depth; i++) p = p.then(() => {});
+      void p.then(() => rt.unbindRelay());
+
+      await collect(rt.resumePlan(planId));
+
+      const s = store.getStep(stepId)!;
+      if (
+        s.status === StepStatus.Failed ||
+        store.getPlan(planId as PlanId)!.status !== PlanStatus.Active
+      ) {
+        failedAt.push(depth);
+      }
+    }
+    expect(failedAt).toEqual([]);
+    // Every one of those goals is still blocked by its held step.
+    expect(rt.listHeldPlanSteps()).toHaveLength(120);
+  });
+});

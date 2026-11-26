@@ -512,3 +512,41 @@ describe("the row is the step's relay, whatever else changes", () => {
     expect(engine.getStepRelay("s1")?.pin_key).toBe("relay-a.invalid");
   });
 });
+
+describe("the adapter vanishes in the gap after settleHeldStep says resubmit", () => {
+  it("at every microtask depth 0–119 the held step stays held (never Failed) and its goal stays blocked", async () => {
+    const failedAt: number[] = [];
+    const unblockedAt: number[] = [];
+    for (let depth = 0; depth < 120; depth++) {
+      // A step submitted at A whose answer was lost: Running, no task id, a row.
+      const { store, engine } = await heldAtA("lost");
+      expect(engine.getStepRelay("s1")?.pin_key).toBe("relay-a.invalid");
+      let p: Promise<void> = Promise.resolve();
+      for (let i = 0; i < depth; i++) p = p.then(() => {});
+      void p.then(() => engine.setDelegationAdapter(undefined));
+
+      await collect(engine.resumePlan(PLAN, deps));
+
+      const s = store.getStep("s1")!;
+      if (s.status === StepStatus.Failed || store.getPlan(PLAN)!.status !== PlanStatus.Active) {
+        failedAt.push(depth);
+      }
+      if (engine.findUnresolvedDelegation(GOAL, MOTE) == null) unblockedAt.push(depth);
+    }
+    expect(failedAt).toEqual([]);
+    expect(unblockedAt).toEqual([]);
+  });
+
+  it("a held step with a row and no adapter at all is held, not failed", async () => {
+    const { store, engine } = await heldAtA("lost");
+    engine.setDelegationAdapter(undefined);
+
+    const chunks = await collect(engine.resumePlan(PLAN, deps));
+
+    expect(chunks.map((c) => c.type)).toEqual(["plan_undetermined"]);
+    expect(store.getStep("s1")!.status).toBe(StepStatus.Running);
+    await expect(engine.createPlan(GOAL, MOTE, { goalPrompt: "again" }, deps)).rejects.toThrow(
+      DelegationUndeterminedError,
+    );
+  });
+});
