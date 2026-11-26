@@ -1,0 +1,652 @@
+/**
+ * Tamper checks for "the runtime owns the plan-step adapter; steps carry
+ * their relay" (design runtime-relay-binding 4b rev 10.1, PR 2: §2 "End-game
+ * shape", §3 changes 2–6, §4). Each entry removes one piece of the fix and
+ * must turn a BEHAVIOUR test red:
+ *
+ *   - planner: the held-step settle check, the recovery check, the submit
+ *     checks, the row written before the step_started yield, the row never
+ *     overwritten, findUnresolvedDelegation reading the row, the adapter's
+ *     abort (never conclusive, no failure report), the abort-aware wait, and
+ *     the adapter's relay identity;
+ *   - persistence / browser-persistence: the insert-if-absent row, the
+ *     migration's table, the IndexedDB preload and cache;
+ *   - runtime: bindRelay installing / unbindRelay aborting / a new
+ *     generation aborting the adapter, the same-generation keep and hook
+ *     swap, the token read from the current binding, a same-generation bind
+ *     without planSteps, the unpinnable refusal, setDelegationAdapter's
+ *     abort and its refusal of a relay adapter, the polling adapter owned
+ *     (aborted by unbind) and minting a submit token per submission;
+ *   - surfaces: web's planSteps and session guard; mobile's rebind per
+ *     socket, first relay key and session fetch; spatial's entry unbind,
+ *     session guard, Disconnect unbind and bump, and tools:false;
+ *   - CLI: the unbound-REPL and daemon/serve capabilities bindings, serve's
+ *     call site, delegate --plan's 402 text;
+ *   - the gate: A1, A3, A6, A7.
+ *
+ * Not tampered, and why: the slot's listener clear and unsubscribe at
+ * teardown, the adapter's loop-start abort check, its fetch refusal after
+ * abort, and the polling adapter's own abort checks are each backed by
+ * another check (an aborted wait resolves at once; the runtime's fetch
+ * wrapper refuses on a generation mismatch), so removing one alone is not
+ * observable — defense in depth, not a gap in the tests.
+ *
+ *   node scripts/tampers/runtime-plan-step-adapter.ts
+ */
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { runTampers, type TamperEntry } from "../lib/tamper-runner.ts";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+const ENGINE = "packages/planner/src/plan-engine.ts";
+const ADAPTER = "packages/planner/src/delegation-adapter.ts";
+const MEMSTORE = "packages/planner/src/types.ts";
+const SQLITE = "packages/persistence/src/index.ts";
+const MIGRATIONS = "packages/persistence/src/migrations-registry.ts";
+const IDB = "packages/browser-persistence/src/plan-store.ts";
+const RUNTIME = "packages/runtime/src/motebit-runtime.ts";
+const OWNER = "packages/runtime/src/plan-step-adapter.ts";
+const WEB = "apps/web/src/web-app.ts";
+const MOBILE = "apps/mobile/src/sync-controller.ts";
+const SPATIAL = "apps/spatial/src/sync-controller.ts";
+const REPL = "apps/cli/src/repl-relay.ts";
+const CAPBIND = "apps/cli/src/capabilities-relay-binding.ts";
+const DAEMON = "apps/cli/src/daemon.ts";
+const DELEGATE = "apps/cli/src/subcommands/delegate.ts";
+const GATE = "scripts/check-runtime-single-relay-binding.ts";
+
+const T_TABLE = "src/__tests__/step-relay-table.test.ts";
+const T_SQL = "src/__tests__/plan-step-relays.test.ts";
+const T_IDB = "src/__tests__/plan-step-relays.test.ts";
+const T_OWN = "src/__tests__/plan-step-adapter-ownership.test.ts";
+const T_WEB = "src/__tests__/sync-refresh-socket.test.ts";
+const T_MOB = "src/__tests__/relay-binding-attempt.test.ts";
+const T_MOBSCAN = "src/__tests__/relay-transport-scan.test.ts";
+const T_SPA = "src/__tests__/relay-binding-plan-steps.test.ts";
+const T_CAP = "src/__tests__/capabilities-read-binding.test.ts";
+const T_WIRE = "src/__tests__/plan-step-wiring-4b.test.ts";
+const T_GATE = "scripts/__tests__/check-runtime-single-relay-binding.test.ts";
+
+const HELD = "held steps across a rebind (submitted at A, now bound to B)";
+const NOROW = "steps with no table row (synced, or from before the migration)";
+const TIMING = "row timing";
+const ABORT = "an aborted adapter mid-step";
+const ROW = "the row is the step's relay, whatever else changes";
+const BIND = "bindRelay builds and installs the plan-step adapter";
+const UNBIND = "unbind and a new generation remove and abort the adapter";
+const KEEP = "a same-generation bindRelay keeps the adapter (#816)";
+const SETDA = "setDelegationAdapter is for non-relay adapters";
+const POLL = "createPollingDelegationAdapter (delegate --plan)";
+const WEB4B = "design 4b: the runtime owns the web plan-step adapter";
+const MOB4B = "mobile: the runtime's plan-step adapter follows the attempt's socket (design 4b)";
+const SPA1 = "spatial: the relay binding follows the settings (design 4b)";
+const SPA2 = "spatial: a stale connect binds nothing";
+const SPA3 = "spatial: Disconnect leaves nothing bound";
+const GATE4B =
+  "check-runtime-single-relay-binding 4b: only the runtime builds a relay plan-step adapter";
+
+const MAY_POST_BEFORE =
+  "          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n          const hadRow";
+const MAY_POST_AFTER =
+  "          // aborted, so it sends nothing).\n          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n";
+
+const TAMPERS: TamperEntry[] = [
+  // ── planner: the step relay table in the engine ──
+  {
+    name: "settleHeldStep polls a held step through an adapter of another relay",
+    edits: [
+      {
+        file: ENGINE,
+        from: '    if (!this.stepBoundTo(step.step_id, adapter)) {\n      yield this.boundElsewhereChunk(plan, step);\n      return { kind: "held" };\n    }\n',
+        to: "",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${HELD} with a task id: not polled at B (resume or recovery)`,
+  },
+  {
+    name: "recovery polls a held step at another relay",
+    edits: [
+      {
+        file: ENGINE,
+        from: "        // Polled only at the relay it was submitted to (design 4b §2).\n        if (!this.stepBoundTo(step.step_id, adapter)) continue;\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${NOROW} with a task id: held, never polled (resume or recovery)`,
+  },
+  {
+    name: "the submit checks removed: a step with another relay's row is submitted here",
+    edits: [
+      { file: ENGINE, from: MAY_POST_BEFORE, to: "          const hadRow" },
+      { file: ENGINE, from: MAY_POST_AFTER, to: "          // aborted, so it sends nothing).\n" },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${ROW} a Pending step whose row names another relay is never submitted through this adapter`,
+  },
+  {
+    name: "the row is written after the step_started yield, not before it",
+    edits: [
+      {
+        file: ENGINE,
+        from: "            this.recordStepRelay(step.step_id, capturedIdentity, firstSubmittedAt);\n",
+        to: "",
+      },
+      {
+        file: ENGINE,
+        from: "          // Synchronously immediately before the submission: a step that has\n",
+        to: "          if (!hadRow && !isRepost && capturedIdentity != null) {\n            this.recordStepRelay(step.step_id, capturedIdentity, firstSubmittedAt);\n          }\n          // Synchronously immediately before the submission: a step that has\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${TIMING} the row is written before the step_started yield`,
+  },
+  {
+    name: "no row written at all: an abort at step_started can never be resubmitted",
+    edits: [
+      {
+        file: ENGINE,
+        from: "            this.recordStepRelay(step.step_id, capturedIdentity, firstSubmittedAt);\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${TIMING} abort at step_started, then resume: resubmitted once, to the same relay, under the same key (regression guard)`,
+  },
+  {
+    name: "the in-memory store overwrites an existing row",
+    edits: [
+      { file: MEMSTORE, from: "    if (this.stepRelays.has(record.step_id)) return;\n", to: "" },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${TIMING} an existing row is never overwritten with a different identity`,
+  },
+  {
+    name: "findUnresolvedDelegation ignores the row (local capability now present)",
+    edits: [
+      {
+        file: ENGINE,
+        from: "(this.isDelegatedStep(step) || this.getStepRelay(step.step_id) != null)",
+        to: "this.isDelegatedStep(step)",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${ROW} a held step with a row keeps blocking its goal even when this device now has the capability`,
+  },
+  {
+    name: "an aborted adapter's failure is reported and retried",
+    edits: [
+      {
+        file: ADAPTER,
+        from: "        if (this.aborted) throw new DelegationUndeterminedError(step.description, err);\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${ABORT} the step is held (undetermined), not failed; no retry, no failure report; the goal stays blocked`,
+  },
+  {
+    name: "a failed receipt after the abort rotates the key",
+    edits: [
+      {
+        file: ADAPTER,
+        from: "        if (this.aborted) throw new DelegationUndeterminedError(step.description, err);\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${ABORT} a failed receipt that arrives after the abort rotates nothing: the key and the task id are kept`,
+  },
+  {
+    name: "a pending wait ignores the abort (an unbound step hangs on the old relay's frame)",
+    edits: [
+      {
+        file: ADAPTER,
+        from: '      signal?.addEventListener("abort", onAbort, { once: true });\n',
+        to: "",
+      },
+      { file: ADAPTER, from: "    if (this.aborted) return Promise.resolve(null);\n", to: "" },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${UNBIND} unbind mid-step: the step is held (undetermined), not failed; nothing more reaches A; no failure report; the goal stays blocked`,
+    rebuild: ["@motebit/planner"],
+  },
+  {
+    name: "the relay adapter reports no relay identity (no rows written)",
+    edits: [
+      {
+        file: ADAPTER,
+        from: "    this.relayIdentity = config.relayIdentity ?? null;\n",
+        to: "    this.relayIdentity = null;\n",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${UNBIND} a rebind to B aborts A's adapter; B's failed task_result frame for A's task never reaches the A wait (no rotation, task id kept)`,
+    rebuild: ["@motebit/planner"],
+  },
+
+  // ── persistence ──
+  {
+    name: "SQLite replaces an existing step relay row",
+    edits: [
+      {
+        file: SQLITE,
+        from: "`INSERT OR IGNORE INTO plan_step_relays (step_id, pin_key, public_key, recorded_at) VALUES (?, ?, ?, ?)`",
+        to: "`INSERT OR REPLACE INTO plan_step_relays (step_id, pin_key, public_key, recorded_at) VALUES (?, ?, ?, ?)`",
+      },
+    ],
+    pkg: "@motebit/persistence",
+    test: T_SQL,
+    red: "plan_step_relays (migration #55) records a step's relay once and never overwrites it",
+  },
+  {
+    name: "migration #55 creates no plan_step_relays table",
+    edits: [
+      {
+        file: MIGRATIONS,
+        from: "      `CREATE TABLE IF NOT EXISTS plan_step_relays (",
+        to: "      `CREATE TABLE IF NOT EXISTS plan_step_relays_unused (",
+      },
+    ],
+    pkg: "@motebit/persistence",
+    test: T_SQL,
+    red: "plan_step_relays (migration #55) a database at v54 upgrades: the table appears, existing steps have no row",
+  },
+  {
+    name: "IndexedDB preload drops the step relay rows",
+    edits: [
+      {
+        file: IDB,
+        from: "      if (this._steps.has(r.step_id)) this._stepRelays.set(r.step_id, r);\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/browser-persistence",
+    test: T_IDB,
+    red: "IdbPlanStore step relay table records once, never overwrites, and survives a reload",
+  },
+  {
+    name: "IndexedDB cache overwrites an existing row",
+    edits: [{ file: IDB, from: "    if (this._stepRelays.has(record.step_id)) return;\n", to: "" }],
+    pkg: "@motebit/browser-persistence",
+    test: T_IDB,
+    red: "IdbPlanStore step relay table records once, never overwrites, and survives a reload",
+  },
+
+  // ── runtime: the adapter follows the binding ──
+  {
+    name: "bindRelay installs no plan-step adapter",
+    edits: [{ file: RUNTIME, from: "    this._planStepAdapter.onBind(snapshot);\n", to: "" }],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${BIND} a plan step reaches the bound relay and completes from a frame on the surface's socket`,
+  },
+  {
+    name: "unbindRelay leaves the adapter installed and running",
+    edits: [{ file: RUNTIME, from: "    this._planStepAdapter.onUnbind();\n", to: "" }],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${UNBIND} unbind mid-step: the step is held (undetermined), not failed; nothing more reaches A; no failure report; the goal stays blocked`,
+  },
+  {
+    name: "a new generation keeps the old adapter and its listeners",
+    edits: [
+      {
+        file: OWNER,
+        from: "    if (s != null && s.generation !== snapshot.generation) this.teardown();\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${UNBIND} a rebind to B aborts A's adapter; B's failed task_result frame for A's task never reaches the A wait (no rotation, task id kept)`,
+  },
+  {
+    name: "a same-generation bind replaces the adapter (#816)",
+    edits: [
+      {
+        file: OWNER,
+        from: "        this.swapTransport(kept, snapshot.planSteps);\n        return;\n      }\n",
+        to: "        this.teardown();\n      }\n",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${KEEP} keeps the installed adapter object; a wait begun on the old socket hears the new one; the next submit uses the new token source`,
+  },
+  {
+    name: "a same-generation bind keeps the old socket's hooks",
+    edits: [
+      {
+        file: OWNER,
+        from: "        this.swapTransport(kept, snapshot.planSteps);\n        return;\n",
+        to: "        return;\n",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${KEEP} keeps the installed adapter object; a wait begun on the old socket hears the new one; the next submit uses the new token source`,
+  },
+  {
+    name: "the kept adapter mints from the first binding's token source",
+    edits: [
+      {
+        file: OWNER,
+        from: "      authToken: async (audience: TokenAudience) => live().authToken(audience),\n",
+        to: "      authToken: async (audience: TokenAudience) => snapshot.authToken(audience),\n",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${KEEP} keeps the installed adapter object; a wait begun on the old socket hears the new one; the next submit uses the new token source`,
+  },
+  {
+    name: "a same-generation bind without planSteps keeps the adapter",
+    edits: [
+      {
+        file: OWNER,
+        from: "        if (snapshot.planSteps == null) {\n          this.teardown();\n          return;\n        }\n        this.swapTransport",
+        to: "        if (snapshot.planSteps == null) return;\n        this.swapTransport",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${UNBIND} a same-generation bind without planSteps removes and aborts the adapter`,
+  },
+  {
+    name: "an unpinnable relay gets a plan-step adapter",
+    edits: [
+      {
+        file: OWNER,
+        from: "    // An unpinnable relay gets no plan-step adapter at all.\n    if (identity == null) return;\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${BIND} a binding whose URL cannot be pinned installs no adapter: nothing is submitted, polled or resubmitted`,
+  },
+  {
+    name: "setDelegationAdapter leaves the runtime-owned adapter running",
+    edits: [{ file: RUNTIME, from: "    this._planStepAdapter.release();\n", to: "" }],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${SETDA} aborts and forgets a runtime-owned adapter before installing the caller's`,
+  },
+  {
+    name: "setDelegationAdapter accepts a relay adapter",
+    edits: [
+      {
+        file: RUNTIME,
+        from: "    if (adapter != null && adapter.relayIdentity != null) {",
+        to: "    if (adapter != null && adapter.relayIdentity === undefined) {",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${SETDA} refuses an adapter that reports a relay identity`,
+  },
+  {
+    name: "the polling adapter is not runtime-owned (unbind does not abort it)",
+    edits: [
+      {
+        file: OWNER,
+        from: '    this.slot = {\n      generation: snapshot.generation,\n      kind: "polling",',
+        to: '    const unowned: Slot = {\n      generation: snapshot.generation,\n      kind: "polling",',
+      },
+      {
+        file: OWNER,
+        from: "    this.deps.install(adapter);\n    return adapter;",
+        to: "    void unowned;\n    this.deps.install(adapter);\n    return adapter;",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${POLL} is built from the binding: per-submit token, the binding's relay identity, the bound relay; aborted by unbind`,
+  },
+  {
+    name: "the polling adapter mints no task:submit token for its submission",
+    edits: [
+      {
+        file: OWNER,
+        from: '    const submitHeaders = await headers("task:submit", true);\n',
+        to: '    const submitHeaders = await headers("task:query", true);\n',
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_OWN,
+    red: `${POLL} is built from the binding: per-submit token, the binding's relay identity, the bound relay; aborted by unbind`,
+  },
+
+  // ── web ──
+  {
+    name: "web binds without planSteps (no adapter for its plan steps)",
+    edits: [{ file: WEB, from: "        planSteps,\n      });\n", to: "      });\n" }],
+    pkg: "@motebit/web",
+    test: T_WEB,
+    red: `${WEB4B} Disconnect, then a plan step: nothing stays installed and no request reaches the relay`,
+  },
+  {
+    name: "web's bind ignores the session guard (a stale startSync swaps its hooks in)",
+    edits: [
+      {
+        file: WEB,
+        from: "    if (session === this._syncSession) {\n      this.runtime.bindRelay({",
+        to: "    if (session === session) {\n      this.runtime.bindRelay({",
+      },
+    ],
+    pkg: "@motebit/web",
+    test: T_WEB,
+    red: `${WEB4B} a stale startSync resuming after a newer one: the newer session's hooks stay in the slot`,
+  },
+
+  // ── mobile ──
+  {
+    name: "mobile binds once per attempt (a rebuilt socket's frames never reach the wait)",
+    edits: [
+      {
+        file: MOBILE,
+        from: "        if (attempt.boundRelayKey == null) {\n          attempt.boundRelayKey = { key: pinnedRelayKey ?? undefined };\n        }\n        const relayKey = attempt.boundRelayKey.key;\n        runtime.bindRelay({",
+        to: "        const firstBind = attempt.boundRelayKey == null;\n        if (firstBind) {\n          attempt.boundRelayKey = { key: pinnedRelayKey ?? undefined };\n        }\n        const relayKey = attempt.boundRelayKey!.key;\n        if (firstBind) runtime.bindRelay({",
+      },
+    ],
+    pkg: "@motebit/mobile",
+    test: T_MOB,
+    red: `${MOB4B} a token-expiry reconnect keeps the installed adapter, and a step's wait hears the rebuilt socket`,
+  },
+  {
+    name: "mobile rebinds with whatever key this cycle resolved (the generation moves mid-attempt)",
+    edits: [
+      {
+        file: MOBILE,
+        from: "        if (attempt.boundRelayKey == null) {\n          attempt.boundRelayKey = { key: pinnedRelayKey ?? undefined };\n        }\n",
+        to: "        attempt.boundRelayKey = { key: pinnedRelayKey ?? undefined };\n",
+      },
+    ],
+    pkg: "@motebit/mobile",
+    test: T_MOB,
+    red: "mobile: one delegation relay binding per attempt the second cycle's pin resolves to a key the first did not: still runs, generation unchanged",
+  },
+  {
+    name: "mobile's plan-step transport drops the session's kill-switch fetch",
+    edits: [
+      {
+        file: MOBILE,
+        from: "          planSteps: {\n            fetch: session.fetch,\n",
+        to: "          planSteps: {\n",
+      },
+    ],
+    pkg: "@motebit/mobile",
+    test: T_MOBSCAN,
+    red: "relay transport scan (deny-by-default) every plan-step transport handed to bindRelay carries the session's fetch",
+  },
+
+  // ── spatial ──
+  {
+    name: "spatial's connect leaves the old relay bound on an early return",
+    edits: [{ file: SPATIAL, from: "      runtimeAtEntry!.unbindRelay();\n", to: "" }],
+    pkg: "@motebit/spatial",
+    test: T_SPA,
+    red: `${SPA1} settings change to B, then connectRelay returns early (sync off): a plan step reaches nothing`,
+  },
+  {
+    name: "spatial binds without the session check (a stale connect wins)",
+    edits: [{ file: SPATIAL, from: "    if (session !== this._relaySession) return;\n", to: "" }],
+    pkg: "@motebit/spatial",
+    test: T_SPA,
+    red: `${SPA2} a startup connect to A held, a settings change to B binds, then A resumes: B stays bound (delegation-only fallback)`,
+  },
+  {
+    name: "spatial's Disconnect does not unbind",
+    edits: [
+      {
+        file: SPATIAL,
+        from: "    this.deps.getRuntime()?.unbindRelay();\n    this._relaySession++;\n",
+        to: "    this._relaySession++;\n",
+      },
+    ],
+    pkg: "@motebit/spatial",
+    test: T_SPA,
+    red: `${SPA3} after a connect: nothing stays bound and no plan step reaches A`,
+  },
+  {
+    name: "spatial's Disconnect does not end a connect in flight",
+    edits: [
+      {
+        file: SPATIAL,
+        from: "    this.deps.getRuntime()?.unbindRelay();\n    this._relaySession++;\n",
+        to: "    this.deps.getRuntime()?.unbindRelay();\n",
+      },
+    ],
+    pkg: "@motebit/spatial",
+    test: T_SPA,
+    red: `${SPA3} Disconnect while a connect is still in flight: the connect binds nothing`,
+  },
+  {
+    name: "spatial registers the delegation tools in its loop",
+    edits: [
+      {
+        file: SPATIAL,
+        from: "      tools: false,\n      invokeCapability: false,\n      planSteps,\n",
+        to: "      tools: true,\n      invokeCapability: false,\n      planSteps,\n",
+      },
+    ],
+    pkg: "@motebit/spatial",
+    test: T_SPA,
+    red: `${SPA1} binds for plan steps and the capabilities read only: no delegation tool, no taps`,
+  },
+
+  // ── CLI ──
+  {
+    name: "an unbound REPL binds nothing (the capabilities read names no relay)",
+    edits: [
+      {
+        file: REPL,
+        from: '      runtime.bindRelay({\n        ...shared,\n        syncUrl,\n        authToken: () => Promise.resolve(""),\n        tools: false,\n        invokeCapability: false,\n      });\n',
+        to: "",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CAP,
+    red: "an unbound REPL (no key, no operator token) binds the configured relay for the capabilities read only",
+  },
+  {
+    name: "the daemon / serve capabilities binding registers the delegation tools",
+    edits: [{ file: CAPBIND, from: "    tools: false,\n", to: "    tools: true,\n" }],
+    pkg: "motebit",
+    test: T_CAP,
+    red: "the daemon / serve capabilities binding binds the configured relay with no delegation tool, no tap and no plan-step adapter",
+  },
+  {
+    name: "serve binds nothing for the capabilities read",
+    edits: [
+      {
+        file: DAEMON,
+        from: "    bindRelayForCapabilitiesRead(runtime, {\n      syncUrl,\n      operator,\n      motebitId,\n      deviceId: loadFullConfig().device_id,\n      privateKey: () => servePrivateKey,\n    });\n",
+        to: "",
+      },
+    ],
+    pkg: "motebit",
+    test: T_WIRE,
+    red: "CLI 4b wiring the daemon (handleRun) and serve (handleServe) both bind for the capabilities read",
+  },
+  {
+    name: "delegate --plan's polling adapter loses the CLI's 402 text",
+    edits: [
+      { file: DELEGATE, from: "      describePaymentRequired: planStep402Remedy,\n", to: "" },
+    ],
+    pkg: "motebit",
+    test: T_WIRE,
+    red: "CLI 4b wiring delegate --plan takes its polling adapter from the runtime, with the CLI's 402 text",
+  },
+
+  // ── the gate ──
+  {
+    name: "gate A1 forgets adapter constructions",
+    edits: [
+      {
+        file: GATE,
+        from: "        if (cls != null) {\n          violations.push(",
+        to: "        if (cls != null && false) {\n          violations.push(",
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B} A1: a surface constructing RelayDelegationAdapter`,
+    only: true,
+  },
+  {
+    name: "gate A3 forgets hand-built delegateStep adapters",
+    edits: [
+      {
+        file: GATE,
+        from: "        if (member != null) {\n          violations.push(",
+        to: "        if (member != null && false) {\n          violations.push(",
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B} A3: a hand-built delegateStep object in apps/`,
+    only: true,
+  },
+  {
+    name: "gate A6 accepts an approval row without the relay columns",
+    edits: [
+      {
+        file: GATE,
+        from: "            if (!fromChunk && missing.length > 0) {",
+        to: "            if (!fromChunk && missing.length > 99) {",
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B} A6: an approval-row writer without the relay columns; one spreading relayColumnsOf(chunk) passes`,
+    only: true,
+  },
+  {
+    name: "gate A7 accepts humanApproved without approvedUnderRelay",
+    edits: [
+      {
+        file: GATE,
+        from: '              if (!keys.has("approvedUnderRelay")) {',
+        to: '              if (!keys.has("approvedUnderRelay") && false) {',
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B} A7: invokeLocalTool with humanApproved and no approvedUnderRelay`,
+    only: true,
+  },
+];
+
+void runTampers(TAMPERS, { root: ROOT });
