@@ -25,6 +25,8 @@ const SCRIPT = resolve(ROOT, "scripts", "check-runtime-single-relay-binding.ts")
 const TSX = resolve(ROOT, "node_modules", ".bin", "tsx");
 const RT = "packages/runtime/src";
 const SURFACE = "apps/web/src/web-app.ts";
+/** Read by the 4b rule A5 (PlanEngineConfig declares no relay member). */
+const PLAN_ENGINE = "packages/planner/src/plan-engine.ts";
 
 // Each case type-checks the runtime's files in a fresh process.
 vi.setConfig({ testTimeout: 120_000 });
@@ -52,6 +54,8 @@ function plantedTree(edits: Edit[]): string {
   });
   mkdirSync(dirname(join(dir, SURFACE)), { recursive: true });
   cpSync(join(ROOT, SURFACE), join(dir, SURFACE));
+  mkdirSync(dirname(join(dir, PLAN_ENGINE)), { recursive: true });
+  cpSync(join(ROOT, PLAN_ENGINE), join(dir, PLAN_ENGINE));
   for (const e of edits) {
     const abs = join(dir, e.file);
     const src = readFileSync(abs, "utf-8");
@@ -263,6 +267,247 @@ describe("check-runtime-single-relay-binding", () => {
         },
       ],
       /T2: MotebitRuntime property `_relayBindingRenamed` holds relay member\(s\)/,
+    );
+  });
+});
+
+// ── Part 4b (design runtime-relay-binding 4b rev 10.1 §3.6) ──────────────
+
+function expectPasses(edits: Edit[]): void {
+  const r = run(plantedTree(edits));
+  expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+}
+
+describe("check-runtime-single-relay-binding 4b: only the runtime builds a relay plan-step adapter", () => {
+  it("states the 4b aperture on the repo", () => {
+    const r = run();
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/A1–A3\/A5 parsed \d+ non-test file/);
+    expect(r.stdout).toMatch(/A6 checked [1-9]\d* approval-row writer/);
+    expect(r.stdout).toMatch(/A7 checked [1-9]\d* invokeLocalTool/);
+  });
+
+  it("A1: a surface constructing RelayDelegationAdapter", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append: "export const __planted = new RelayDelegationAdapter({} as never);",
+        },
+      ],
+      /apps\/web\/src\/web-app\.ts:\d+ — A1: constructs `RelayDelegationAdapter` outside packages\/runtime/,
+    );
+  });
+
+  it("A1: through an import alias", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'import { RelayDelegationAdapter as PlantedAdapter } from "@motebit/runtime";\nexport const __planted = new PlantedAdapter({} as never);',
+        },
+      ],
+      "A1: constructs `RelayDelegationAdapter` outside packages/runtime",
+    );
+  });
+
+  it("A1: a surface constructing SovereignDelegationAdapter", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append: "export const __planted = new ns.SovereignDelegationAdapter({} as never);",
+        },
+      ],
+      "A1: constructs `SovereignDelegationAdapter` outside packages/runtime",
+    );
+  });
+
+  it("A2: a create*DelegationAdapter definition outside the runtime; a runtime.create…() call passes", () => {
+    expectFails(
+      [{ file: SURFACE, append: "export function createHttpPollingDelegationAdapter(): void {}" }],
+      "A2: defines `createHttpPollingDelegationAdapter` outside packages/runtime",
+    );
+    expectFails(
+      [{ file: SURFACE, append: "export const createPlantedDelegationAdapter = () => null;" }],
+      "A2: defines `createPlantedDelegationAdapter`",
+    );
+    expectPasses([
+      {
+        file: SURFACE,
+        append:
+          "export function __planted(rt: { createPollingDelegationAdapter(): unknown }): unknown {\n  return rt.createPollingDelegationAdapter();\n}",
+      },
+    ]);
+  });
+
+  it("A3: a hand-built delegateStep object in apps/", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            "export const __planted = { relayIdentity: null, delegateStep: async () => { throw new Error(); } };",
+        },
+      ],
+      /apps\/web\/src\/web-app\.ts:\d+ — A3: a hand-built plan-step adapter \(defines `delegateStep`\)/,
+    );
+  });
+
+  it("A3: a hand-built adapter class in apps/", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append: "export class __Planted {\n  async delegateStep(): Promise<void> {}\n}",
+        },
+      ],
+      "A3: a hand-built plan-step adapter",
+    );
+  });
+
+  it("A4: createSovereignDelegationAdapter taking a URL again", () => {
+    expectFails(
+      [
+        {
+          file: MR,
+          from: "  createSovereignDelegationAdapter(opts?: {",
+          to: "  createSovereignDelegationAdapter(discoveryUrl: string, opts?: {",
+        },
+      ],
+      /A4: `createSovereignDelegationAdapter` parameter `discoveryUrl` names a relay/,
+    );
+  });
+
+  it("A4: createSovereignDelegationAdapter taking a relay member in its options", () => {
+    expectFails(
+      [
+        {
+          file: MR,
+          from: "  createSovereignDelegationAdapter(opts?: {\n",
+          to: "  createSovereignDelegationAdapter(opts?: {\n    syncUrl?: string;\n",
+        },
+      ],
+      /A4: `createSovereignDelegationAdapter` parameter `opts` names a relay \(syncUrl\)/,
+    );
+  });
+
+  it("A5: RelayDelegationConfig named in a surface", () => {
+    expectFails(
+      [{ file: SURFACE, append: "export let __planted: RelayDelegationConfig | null = null;" }],
+      "A5: names `RelayDelegationConfig` outside packages/runtime",
+    );
+  });
+
+  it("A5: an adapter-config literal (syncUrl + socket hooks) in a surface", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export const __planted = { syncUrl: "https://x.invalid", sendRaw: () => {}, motebitId: "m" };',
+        },
+      ],
+      "A5: a relay plan-step adapter config (syncUrl + socket hooks)",
+    );
+  });
+
+  it("A5: new PlanEngine given a delegation adapter outside the runtime", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            "export const __planted = (s: never, a: never) => new PlanEngine(s, { delegationAdapter: a });",
+        },
+      ],
+      "A5: `new PlanEngine` outside packages/runtime given delegationAdapter",
+    );
+  });
+
+  it("A5: PlanEngineConfig regaining a relay member", () => {
+    expectFails(
+      [
+        {
+          file: PLAN_ENGINE,
+          from: "export interface PlanEngineConfig {",
+          to: "export interface PlanEngineConfig {\n  syncUrl?: string;",
+        },
+      ],
+      /A5: `PlanEngineConfig` has relay member syncUrl/,
+    );
+  });
+
+  it("A6: an approval-row writer without the relay columns; one spreading relayColumnsOf(chunk) passes", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export function __planted(db: { approvalStore: { add(r: unknown): void } }): void {\n  db.approvalStore.add({ approval_id: "a", relay_pin_key: null });\n}',
+        },
+      ],
+      /A6: an approval-row writer without the relay column\(s\) relay_public_key, relay_bound/,
+    );
+    expectPasses([
+      {
+        file: SURFACE,
+        append:
+          'declare function relayColumnsOf(c: unknown): object;\nexport function __planted(db: { approvalStore: { add(r: unknown): void } }, chunk: unknown): void {\n  db.approvalStore.add({ approval_id: "a", ...relayColumnsOf(chunk) });\n}',
+      },
+    ]);
+  });
+
+  it("A6: an approval-row writer reading the binding", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export function __planted(db: { approvalStore: { add(r: unknown): void } }, rt: { getRelayIdentity(): { pinKey: string } | null }): void {\n  db.approvalStore.add({ approval_id: "a", relay_pin_key: rt.getRelayIdentity()?.pinKey ?? null, relay_public_key: null, relay_bound: true });\n}',
+        },
+      ],
+      "A6: an approval-row writer reads the binding",
+    );
+  });
+
+  it("A7: invokeLocalTool with humanApproved and no approvedUnderRelay", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export function __planted(rt: { invokeLocalTool(n: string, a: object, o: object): unknown }): unknown {\n  return rt.invokeLocalTool("delegate_to_agent", {}, { humanApproved: true });\n}',
+        },
+      ],
+      "A7: `invokeLocalTool` with `humanApproved` and no `approvedUnderRelay`",
+    );
+  });
+
+  it("A7: invokeLocalTool given a caller-built ToolCall", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            'export function __planted(rt: { invokeLocalTool(n: string, a: object, o: object): unknown }, c: never): unknown {\n  return rt.invokeLocalTool("x", {}, { humanApproved: true, approvedUnderRelay: c, call: c });\n}',
+        },
+      ],
+      "A7: `invokeLocalTool` given call",
+    );
+  });
+
+  it("A7: the runtime's invokeLocalTool options regaining a ToolCall member", () => {
+    expectFails(
+      [
+        {
+          file: MR,
+          from: "    options: {\n      invocationOrigin?: IntentOrigin;",
+          to: "    options: {\n      call?: unknown;\n      invocationOrigin?: IntentOrigin;",
+        },
+      ],
+      /A7: `invokeLocalTool` options carry call/,
     );
   });
 });

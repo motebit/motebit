@@ -47,6 +47,34 @@
  *      binding field exists, and `RelayCapabilitiesFetcherConfig` exists — a
  *      deleted or renamed holder cannot pass by being absent.
  *
+ * Part 4b (design runtime-relay-binding 4b rev 10.1 §3.6): the runtime
+ * builds and owns every relay-reaching plan-step adapter from the binding,
+ * and a carried approval names its relay. Over every non-test source file
+ * (`__tests__/` and `*.test.*` excluded) — `setDelegationAdapter` can only
+ * check an adapter's self-reported `relayIdentity`, so these are the real
+ * enforcement:
+ *   A1 No `new RelayDelegationAdapter` / `new SovereignDelegationAdapter`
+ *      (by name, member or import alias) outside packages/runtime
+ *      (packages/planner, which defines the classes, is excluded).
+ *   A2 No function or method DEFINITION named `create*DelegationAdapter`
+ *      outside packages/runtime, so `runtime.create…()` call sites pass.
+ *   A3 No object literal or class in apps/ or services/ that defines
+ *      `delegateStep` (a hand-built adapter).
+ *   A4 `MotebitRuntime.createSovereignDelegationAdapter` takes no URL: no
+ *      parameter named *url* and no parameter type with a relay member.
+ *   A5 No URL holders for a plan-step adapter outside the runtime: the type
+ *      `RelayDelegationConfig` is not named outside packages/runtime, no
+ *      object literal there has `syncUrl` with socket hooks, no
+ *      `new PlanEngine(…, { delegationAdapter | relay member })`, and
+ *      `PlanEngineConfig` (planner) declares no relay member.
+ *   A6 Every approval-row writer (`approvalStore.add({...})`) passes the
+ *      three relay columns — explicitly, or by spreading
+ *      `relayColumnsOf(<chunk>)` — and reads no binding.
+ *   A7 Every `invokeLocalTool(…, { humanApproved })` passes
+ *      `approvedUnderRelay` and no ToolCall member (`call`, `toolCall`,
+ *      `principal`, `moneyCapability`); the runtime's options type carries
+ *      `approvedUnderRelay` and none of those.
+ *
  * `--root <dir>` runs the same checks against another tree laid out like the
  * repo (the self-test plants broken shapes there).
  */
@@ -105,7 +133,8 @@ const BLIND_SPOTS =
   "(2) a holder in any OTHER runtime file, or a relay member under another name; " +
   "(3) a closure that captures a relay from somewhere other than a manager-method parameter (the managers are checked by type, not by data flow); " +
   "(4) a surface that forgets to call unbindRelay on Disconnect — held by the surface tests (apps/{web,desktop}/src/__tests__/relay-binding-switch.test.ts, apps/mobile/src/__tests__/relay-binding-attempt.test.ts); " +
-  "(5) a removed-API call assembled at run time (a computed member from parts), and .js sources.";
+  "(5) a removed-API call assembled at run time (a computed member from parts), and .js sources; " +
+  "(6) 4b: a relay plan-step adapter built some other way (a factory under another name, an adapter class reached through a value, `Reflect.construct`) — a review item, not a gate catch; an approval row written through a store method other than `approvalStore.add`; an `invokeLocalTool` options object assembled elsewhere and passed by reference outside the drain is reported, never silently read.";
 
 export interface ScanResult {
   violations: string[];
@@ -115,6 +144,12 @@ export interface ScanResult {
   typesChecked: number;
   /** Files T3 parsed for removed-name calls. */
   removedNameFiles: number;
+  /** Non-test files the adapter rules (A1–A3, A5) parsed. */
+  adapterFiles: number;
+  /** Approval-row writer calls A6 checked. */
+  approvalWriters: number;
+  /** `invokeLocalTool(…, { humanApproved })` calls A7 checked. */
+  humanApprovedCalls: number;
 }
 
 function relayMembersOf(type: ts.Type, checker: ts.TypeChecker): string[] {
@@ -336,9 +371,7 @@ function walkSources(dir: string, out: string[]): void {
   }
 }
 
-function checkRemovedNames(root: string, violations: string[]): number {
-  const files: string[] = [];
-  walkSources(root, files);
+function checkRemovedNames(root: string, files: readonly string[], violations: string[]): number {
   for (const abs of files) {
     const text = readFileSync(abs, "utf-8");
     // Cheap pre-filter: a file that never spells a removed name cannot call it.
@@ -377,11 +410,407 @@ function checkRemovedNames(root: string, violations: string[]): number {
   return files.length;
 }
 
+// ── 4b: the plan-step adapter and the carried approval ──────────────────
+//
+// Design runtime-relay-binding 4b rev 10.1 §3.6. The runtime builds and owns
+// every relay-reaching plan-step adapter from the binding; a carried approval
+// names its relay. `setDelegationAdapter` can only check an adapter's
+// self-reported `relayIdentity`, so these rules are the real enforcement.
+
+/** Classes whose construction reaches a relay (the adapter rules). */
+const RELAY_ADAPTER_CLASSES: ReadonlySet<string> = new Set([
+  "RelayDelegationAdapter",
+  "SovereignDelegationAdapter",
+]);
+/** A function or method DEFINITION by this name builds a relay plan-step adapter. */
+const ADAPTER_FACTORY_NAME = /^create\w*DelegationAdapter$/;
+/** Where the adapter rules allow construction/definition (the runtime; planner defines the classes). */
+const ADAPTER_HOME_DIRS = ["packages/runtime/", "packages/planner/"];
+/** Hand-built `delegateStep` objects are forbidden here. */
+const HAND_BUILT_DIRS = ["apps/", "services/"];
+const PLAN_ENGINE_FILE = "packages/planner/src/plan-engine.ts";
+/** The three relay columns every approval-row writer passes. */
+const APPROVAL_RELAY_COLUMNS = ["relay_pin_key", "relay_public_key", "relay_bound"];
+/** A spread that copies the relay columns from the pause's chunk. */
+const RELAY_COLUMNS_FROM_CHUNK = /^relayColumnsOf\(/;
+/** A ToolCall carries authority; `invokeLocalTool` must never take one (§2). */
+const TOOL_CALL_MEMBERS: ReadonlySet<string> = new Set([
+  "call",
+  "toolCall",
+  "principal",
+  "moneyCapability",
+]);
+
+export interface AdapterScanCounts {
+  /** Files the adapter rules (A1–A3, A5) parsed. */
+  adapterFiles: number;
+  /** Approval-row writer calls (A6) checked. */
+  approvalWriters: number;
+  /** `invokeLocalTool(…, { humanApproved })` calls (A7) checked. */
+  humanApprovedCalls: number;
+}
+
+function isTestPath(rel: string): boolean {
+  return rel.includes("/__tests__/") || /\.test\.[cm]?tsx?$/.test(rel);
+}
+
+/** The property names an object literal declares, and the text of each spread. */
+function literalKeys(
+  lit: ts.ObjectLiteralExpression,
+  sf: ts.SourceFile,
+): {
+  keys: Set<string>;
+  spreads: string[];
+} {
+  const keys = new Set<string>();
+  const spreads: string[] = [];
+  for (const p of lit.properties) {
+    if (ts.isSpreadAssignment(p)) {
+      spreads.push(p.expression.getText(sf));
+      // `...(cond ? { k: v } : {})` declares k as well.
+      let e: ts.Expression = p.expression;
+      while (ts.isParenthesizedExpression(e)) e = e.expression;
+      if (ts.isConditionalExpression(e)) {
+        for (const branch of [e.whenTrue, e.whenFalse]) {
+          let b: ts.Expression = branch;
+          while (ts.isParenthesizedExpression(b)) b = b.expression;
+          if (ts.isObjectLiteralExpression(b)) {
+            for (const k of literalKeys(b, sf).keys) keys.add(k);
+          }
+        }
+      }
+      continue;
+    }
+    const name = p.name;
+    if (name == null) continue;
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) keys.add(name.text);
+  }
+  return { keys, spreads };
+}
+
+function unwrap(e: ts.Expression): ts.Expression {
+  while (
+    ts.isNonNullExpression(e) ||
+    ts.isParenthesizedExpression(e) ||
+    ts.isAsExpression(e) ||
+    ts.isSatisfiesExpression(e)
+  ) {
+    e = e.expression;
+  }
+  return e;
+}
+
+/** The name a call or `new` targets: `X`, `a.X`, `a["X"]`. */
+function calleeName(e: ts.Expression): string | undefined {
+  const u = unwrap(e);
+  if (ts.isIdentifier(u)) return u.text;
+  if (ts.isPropertyAccessExpression(u)) return u.name.text;
+  if (ts.isElementAccessExpression(u) && ts.isStringLiteralLike(u.argumentExpression)) {
+    return u.argumentExpression.text;
+  }
+  return undefined;
+}
+
+function checkAdapterDoors(
+  root: string,
+  files: readonly string[],
+  violations: string[],
+): AdapterScanCounts {
+  let adapterFiles = 0;
+  let approvalWriters = 0;
+  let humanApprovedCalls = 0;
+  const KEYWORDS = [
+    ...RELAY_ADAPTER_CLASSES,
+    "DelegationAdapter",
+    "delegateStep",
+    "PlanEngine",
+    "approvalStore",
+    "invokeLocalTool",
+    "RelayDelegationConfig",
+    "sendRaw",
+  ];
+  for (const abs of files) {
+    const rel = relative(root, abs).split("\\").join("/");
+    if (isTestPath(rel) || rel.endsWith(".d.ts")) continue;
+    const text = readFileSync(abs, "utf-8");
+    if (!KEYWORDS.some((k) => text.includes(k))) continue;
+    const inAdapterHome = ADAPTER_HOME_DIRS.some((d) => rel.startsWith(d));
+    const inHandBuiltScope = HAND_BUILT_DIRS.some((d) => rel.startsWith(d));
+    adapterFiles++;
+    const kind = abs.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, kind);
+    const lineOf = (n: ts.Node): number =>
+      sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+    const where = (n: ts.Node): string => `${rel}:${lineOf(n)}`;
+
+    // Import aliases of the adapter classes (`import { RelayDelegationAdapter as R }`).
+    const aliases = new Map<string, string>();
+    for (const s of sf.statements) {
+      if (!ts.isImportDeclaration(s)) continue;
+      const nb = s.importClause?.namedBindings;
+      if (nb == null || !ts.isNamedImports(nb)) continue;
+      for (const el of nb.elements) {
+        const imported = (el.propertyName ?? el.name).text;
+        if (RELAY_ADAPTER_CLASSES.has(imported)) aliases.set(el.name.text, imported);
+      }
+    }
+
+    const visit = (n: ts.Node): void => {
+      // A1: constructing a relay-reaching adapter outside the runtime.
+      if (ts.isNewExpression(n) && !inAdapterHome) {
+        const name = calleeName(n.expression);
+        const cls =
+          name != null ? (RELAY_ADAPTER_CLASSES.has(name) ? name : aliases.get(name)) : undefined;
+        if (cls != null) {
+          violations.push(
+            `${where(n)} — A1: constructs \`${cls}\` outside packages/runtime (pass transport hooks as \`bindRelay({ planSteps })\`; the runtime builds the adapter)`,
+          );
+        }
+      }
+      // A2: defining a create*DelegationAdapter outside the runtime.
+      if (!inAdapterHome) {
+        let defName: string | undefined;
+        if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.name != null) {
+          defName = n.name.getText(sf);
+        } else if (
+          ts.isVariableDeclaration(n) &&
+          ts.isIdentifier(n.name) &&
+          n.initializer != null &&
+          (ts.isArrowFunction(unwrap(n.initializer)) ||
+            ts.isFunctionExpression(unwrap(n.initializer)))
+        ) {
+          defName = n.name.text;
+        } else if (
+          ts.isPropertyAssignment(n) &&
+          (ts.isArrowFunction(unwrap(n.initializer)) ||
+            ts.isFunctionExpression(unwrap(n.initializer)))
+        ) {
+          defName = n.name.getText(sf);
+        }
+        if (defName !== undefined && ADAPTER_FACTORY_NAME.test(defName)) {
+          violations.push(
+            `${where(n)} — A2: defines \`${defName}\` outside packages/runtime (only the runtime builds a relay plan-step adapter; call \`runtime.createPollingDelegationAdapter()\`)`,
+          );
+        }
+      }
+      // A3: a hand-built adapter (an object literal or class defining delegateStep).
+      if (inHandBuiltScope) {
+        let members: ReadonlyArray<ts.ObjectLiteralElementLike | ts.ClassElement> = [];
+        if (ts.isObjectLiteralExpression(n)) members = n.properties;
+        else if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) members = n.members;
+        const member = members.find((m) => m.name != null && m.name.getText(sf) === "delegateStep");
+        if (member != null) {
+          violations.push(
+            `${where(member)} — A3: a hand-built plan-step adapter (defines \`delegateStep\`) in ${rel.split("/")[0]}/`,
+          );
+        }
+      }
+      // A5: a RelayDelegationConfig-shaped literal, or the type named, outside the runtime.
+      if (!inAdapterHome) {
+        if (ts.isTypeReferenceNode(n) && n.typeName.getText(sf) === "RelayDelegationConfig") {
+          violations.push(
+            `${where(n)} — A5: names \`RelayDelegationConfig\` outside packages/runtime (a relay URL/token holder for a plan-step adapter)`,
+          );
+        }
+        if (ts.isObjectLiteralExpression(n)) {
+          const { keys } = literalKeys(n, sf);
+          if (keys.has("syncUrl") && (keys.has("sendRaw") || keys.has("onCustomMessage"))) {
+            violations.push(
+              `${where(n)} — A5: a relay plan-step adapter config (syncUrl + socket hooks) outside packages/runtime`,
+            );
+          }
+        }
+        if (ts.isNewExpression(n) && calleeName(n.expression) === "PlanEngine") {
+          const cfg = n.arguments?.[1];
+          if (cfg != null && ts.isObjectLiteralExpression(unwrap(cfg))) {
+            const { keys } = literalKeys(unwrap(cfg) as ts.ObjectLiteralExpression, sf);
+            const held = [...keys].filter((k) => k === "delegationAdapter" || RELAY_MEMBERS.has(k));
+            if (held.length > 0) {
+              violations.push(
+                `${where(n)} — A5: \`new PlanEngine\` outside packages/runtime given ${held.join(", ")} (a plan-step adapter or relay held outside the runtime)`,
+              );
+            }
+          }
+        }
+      }
+      // A6: every approval-row writer passes the relay columns.
+      if (ts.isCallExpression(n)) {
+        const callee = unwrap(n.expression);
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === "add" &&
+          calleeName(callee.expression) === "approvalStore"
+        ) {
+          approvalWriters++;
+          const arg = n.arguments[0] != null ? unwrap(n.arguments[0]) : undefined;
+          if (arg == null || !ts.isObjectLiteralExpression(arg)) {
+            violations.push(
+              `${where(n)} — A6: an approval-row writer whose row is not an inline object literal (the relay columns cannot be read here)`,
+            );
+          } else {
+            const { keys, spreads } = literalKeys(arg, sf);
+            const fromChunk = spreads.some((s) => RELAY_COLUMNS_FROM_CHUNK.test(s));
+            const missing = APPROVAL_RELAY_COLUMNS.filter((c) => !keys.has(c));
+            if (!fromChunk && missing.length > 0) {
+              violations.push(
+                `${where(n)} — A6: an approval-row writer without the relay column(s) ${missing.join(", ")} (copy them from the approval_request chunk with \`...relayColumnsOf(chunk)\`, or pass nulls for a row that is never drained)`,
+              );
+            }
+            const t = arg.getText(sf);
+            if (/getRelayIdentity|getDelegationRelay|_relayBinding/.test(t)) {
+              violations.push(
+                `${where(n)} — A6: an approval-row writer reads the binding (the relay columns come from the chunk stamped at the pause)`,
+              );
+            }
+          }
+        }
+        // A7: invokeLocalTool(…, { humanApproved }) passes approvedUnderRelay, never a ToolCall.
+        if (calleeName(n.expression) === "invokeLocalTool" && n.arguments.length >= 3) {
+          const opts = unwrap(n.arguments[2]!);
+          if (ts.isObjectLiteralExpression(opts)) {
+            const { keys } = literalKeys(opts, sf);
+            if (keys.has("humanApproved")) {
+              humanApprovedCalls++;
+              if (!keys.has("approvedUnderRelay")) {
+                violations.push(
+                  `${where(n)} — A7: \`invokeLocalTool\` with \`humanApproved\` and no \`approvedUnderRelay\` (pass the relay the approval was decided under)`,
+                );
+              }
+            }
+            const tc = [...keys].filter((k) => TOOL_CALL_MEMBERS.has(k));
+            if (tc.length > 0) {
+              violations.push(
+                `${where(n)} — A7: \`invokeLocalTool\` given ${tc.join(", ")} (a caller-built ToolCall asserts its own authority; pass \`approvedUnderRelay\`)`,
+              );
+            }
+          } else if (!ts.isIdentifier(opts) || opts.text !== "undefined") {
+            violations.push(
+              `${where(n)} — A7: \`invokeLocalTool\` options not an inline object literal (unreadable here)`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+  }
+
+  // A5 (type): PlanEngineConfig declares no relay member.
+  const pePath = join(root, PLAN_ENGINE_FILE);
+  if (!existsSync(pePath)) {
+    violations.push(`${PLAN_ENGINE_FILE} — missing (A5 cannot read PlanEngineConfig)`);
+  } else {
+    const sf = ts.createSourceFile(
+      pePath,
+      readFileSync(pePath, "utf-8"),
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    const decl = findTypeDecl(sf, "PlanEngineConfig");
+    if (decl == null || !ts.isInterfaceDeclaration(decl)) {
+      violations.push(
+        `${PLAN_ENGINE_FILE} — \`PlanEngineConfig\` interface is missing (A5 presence)`,
+      );
+    } else {
+      for (const m of decl.members) {
+        const name = m.name?.getText(sf);
+        if (name !== undefined && RELAY_MEMBERS.has(name)) {
+          violations.push(
+            `${PLAN_ENGINE_FILE}:${sf.getLineAndCharacterOfPosition(m.getStart(sf)).line + 1} — A5: \`PlanEngineConfig\` has relay member ${name}`,
+          );
+        }
+      }
+    }
+  }
+  return { adapterFiles, approvalWriters, humanApprovedCalls };
+}
+
+/**
+ * A4 and A7 (signatures), by the type checker over the runtime program:
+ * `createSovereignDelegationAdapter` takes no URL (no parameter named *url*,
+ * no parameter type with a relay member), and `invokeLocalTool`'s options
+ * carry no ToolCall member. Presence of both methods is required.
+ */
+function checkRuntimeSignatures(root: string, violations: string[]): void {
+  const program = runtimeProgram(root);
+  const checker = program.getTypeChecker();
+  const sf = program.getSourceFile(join(root, RUNTIME_SRC, "motebit-runtime.ts"));
+  const cls = sf ? findClass(sf, "MotebitRuntime") : undefined;
+  if (sf == null || cls == null) {
+    violations.push(
+      `${RUNTIME_SRC}/motebit-runtime.ts — class \`MotebitRuntime\` is missing (A4 presence)`,
+    );
+    return;
+  }
+  const method = (name: string): ts.MethodDeclaration | undefined =>
+    cls.members.find(
+      (m): m is ts.MethodDeclaration => ts.isMethodDeclaration(m) && m.name.getText(sf) === name,
+    );
+  const at = (n: ts.Node): string =>
+    `${RUNTIME_SRC}/motebit-runtime.ts:${sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1}`;
+
+  const sov = method("createSovereignDelegationAdapter");
+  if (sov == null) {
+    violations.push(
+      `${RUNTIME_SRC}/motebit-runtime.ts — \`createSovereignDelegationAdapter\` is missing (A4 presence)`,
+    );
+  } else {
+    for (const p of sov.parameters) {
+      const pname = p.name.getText(sf);
+      const members = relayMembersOf(checker.getTypeAtLocation(p), checker);
+      if (/url/i.test(pname) || members.length > 0) {
+        violations.push(
+          `${at(p)} — A4: \`createSovereignDelegationAdapter\` parameter \`${pname}\` names a relay${members.length > 0 ? ` (${members.join(", ")})` : ""} (it derives its relay from the binding)`,
+        );
+      }
+    }
+  }
+
+  const ilt = method("invokeLocalTool");
+  if (ilt == null) {
+    violations.push(
+      `${RUNTIME_SRC}/motebit-runtime.ts — \`invokeLocalTool\` is missing (A7 presence)`,
+    );
+  } else {
+    const opts = ilt.parameters[2];
+    if (opts == null) {
+      violations.push(
+        `${at(ilt)} — A7: \`invokeLocalTool\` has no options parameter (approvedUnderRelay is gone)`,
+      );
+    } else {
+      const props = checker
+        .getPropertiesOfType(checker.getTypeAtLocation(opts))
+        .map((s) => s.getName());
+      const tc = props.filter((n) => TOOL_CALL_MEMBERS.has(n));
+      if (tc.length > 0) {
+        violations.push(
+          `${at(opts)} — A7: \`invokeLocalTool\` options carry ${tc.join(", ")} (a caller-built ToolCall; take \`approvedUnderRelay\` and build the call inside the runtime)`,
+        );
+      }
+      if (!props.includes("approvedUnderRelay")) {
+        violations.push(
+          `${at(opts)} — A7: \`invokeLocalTool\` options lack \`approvedUnderRelay\``,
+        );
+      }
+    }
+  }
+}
+
 export function scan(root: string): ScanResult {
   const violations: string[] = [];
   const { types, stored } = checkTypesAndStored(root, violations);
-  const removedNameFiles = checkRemovedNames(root, violations);
-  return { violations, storedChecked: stored, typesChecked: types, removedNameFiles };
+  const files: string[] = [];
+  walkSources(root, files);
+  const removedNameFiles = checkRemovedNames(root, files, violations);
+  const adapter = checkAdapterDoors(root, files, violations);
+  checkRuntimeSignatures(root, violations);
+  return {
+    violations,
+    storedChecked: stored,
+    typesChecked: types,
+    removedNameFiles,
+    ...adapter,
+  };
 }
 
 function main(): void {
@@ -391,19 +820,20 @@ function main(): void {
   const r = scan(root);
   if (r.violations.length > 0) {
     failWithRepair({
-      invariant: `${r.violations.length} finding(s): the runtime holds ONE delegation relay binding; no manager, config, property or module variable holds a relay URL, token source or relay key of its own`,
+      invariant: `${r.violations.length} finding(s): the runtime holds ONE delegation relay binding; no manager, config, property or module variable holds a relay URL, token source or relay key of its own; only the runtime builds a relay-reaching plan-step adapter; a carried approval names its relay`,
       canonical:
-        "packages/runtime/src/relay-binding.ts (RelayBinding, RelayBindingSnapshot) + MotebitRuntime.bindRelay / unbindRelay / _relayBinding",
-      fix: "read the relay per call from the binding snapshot (`getBinding()` in a manager, `this._relayBinding` in the runtime) at the call's start and pass it down to relay-delegation.ts functions; never store a relay URL, token source or key in a config, property or module variable; replace a removed enable/disable call with `runtime.bindRelay({ syncUrl, authToken, relayPublicKey?, tools, invokeCapability })` / `runtime.unbindRelay()`",
+        "packages/runtime/src/relay-binding.ts (RelayBinding, RelayBindingSnapshot) + MotebitRuntime.bindRelay / unbindRelay / _relayBinding; packages/runtime/src/plan-step-adapter.ts (PlanStepTransport, PlanStepAdapterOwner)",
+      fix: "read the relay per call from the binding snapshot (`getBinding()` in a manager, `this._relayBinding` in the runtime) at the call's start and pass it down to relay-delegation.ts functions; never store a relay URL, token source or key in a config, property or module variable; replace a removed enable/disable call with `runtime.bindRelay({ syncUrl, authToken, relayPublicKey?, tools, invokeCapability })` / `runtime.unbindRelay()`. For a plan-step adapter (A1–A3, A5): pass the surface's transport hooks as `bindRelay({ ..., planSteps: { sendRaw, onCustomMessage, fetch? } })` or call `runtime.createPollingDelegationAdapter()`; never construct one. For A4: derive the relay from the binding inside the factory. For A6: copy the relay columns from the approval_request chunk (`...relayColumnsOf(chunk)`), or pass `relay_pin_key: null, relay_public_key: null, relay_bound: false` for a row that is never drained. For A7: pass `approvedUnderRelay` (from the row), never a ToolCall",
       sites: r.violations,
       doctrine:
-        "design runtime-relay-binding rev 6 §3.5; docs/doctrine/composition-preserves-enforcement.md (one holder, so a switch cannot leave a call on the old relay)",
+        "design runtime-relay-binding rev 6 §3.5 and 4b rev 10.1 §3.6; docs/doctrine/composition-preserves-enforcement.md (one holder, so a switch cannot leave a call on the old relay)",
     });
   }
   process.stdout.write(
     `✓ check-runtime-single-relay-binding: T1 read ${r.typesChecked} type(s)/parameter(s) (the named configs + every constructor and method parameter of InteractiveDelegationManager and InvokeCapabilityManager); ` +
       `T2 read ${r.storedChecked} typed declaration(s) in ${RUNTIME_SRC}/{${STORED_FILES.join(",")}} (one exempt: ${BINDING_FIELD.cls}.${BINDING_FIELD.name}); ` +
-      `T3 scanned ${r.removedNameFiles} .ts/.tsx/.mts/.cts file(s) repo-wide (tests included; node_modules, build output and dot-directories excluded) for calls to ${[...REMOVED_NAMES].join(", ")}; T4 presence held.\n  ${BLIND_SPOTS}\n`,
+      `T3 scanned ${r.removedNameFiles} .ts/.tsx/.mts/.cts file(s) repo-wide (tests included; node_modules, build output and dot-directories excluded) for calls to ${[...REMOVED_NAMES].join(", ")}; T4 presence held; ` +
+      `A1–A3/A5 parsed ${r.adapterFiles} non-test file(s) of those ${r.removedNameFiles} that name an adapter keyword (adapter constructions, create*DelegationAdapter definitions, hand-built delegateStep in apps/ and services/, RelayDelegationConfig / PlanEngine config holders); A4 read createSovereignDelegationAdapter's parameters; A6 checked ${r.approvalWriters} approval-row writer(s); A7 checked ${r.humanApprovedCalls} invokeLocalTool(…, { humanApproved }) call(s) and the runtime's options type.\n  ${BLIND_SPOTS}\n`,
   );
 }
 
