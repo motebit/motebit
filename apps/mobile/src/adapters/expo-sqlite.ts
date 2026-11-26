@@ -52,7 +52,7 @@ import type {
 } from "@motebit/runtime";
 import type { SyncConversation, SyncConversationMessage } from "@motebit/sdk";
 import type { ConversationSyncStoreAdapter } from "@motebit/sync-engine";
-import type { PlanStoreAdapter } from "@motebit/planner";
+import type { PlanStoreAdapter, PlanStepRelayRecord, PlanStepRelayStore } from "@motebit/planner";
 import type { SkillStorageAdapter, StoredSkill, InstalledSkillIndexEntry } from "@motebit/skills";
 
 // === Schema (identical to packages/persistence) ===
@@ -1488,8 +1488,32 @@ function rowToPlanStep(row: PlanStepRow): PlanStep {
   };
 }
 
-export class ExpoPlanStore implements PlanStoreAdapter {
+export class ExpoPlanStore implements PlanStoreAdapter, PlanStepRelayStore {
   constructor(private db: SQLite.SQLiteDatabase) {}
+
+  /** The relay a delegated step was first submitted to (mobile v31), or null. */
+  getStepRelay(stepId: string): PlanStepRelayRecord | null {
+    const row = this.db.getFirstSync<PlanStepRelayRecord>(
+      "SELECT step_id, pin_key, public_key, recorded_at FROM plan_step_relays WHERE step_id = ?",
+      [stepId],
+    );
+    return row
+      ? {
+          step_id: row.step_id,
+          pin_key: row.pin_key,
+          public_key: row.public_key ?? null,
+          recorded_at: row.recorded_at,
+        }
+      : null;
+  }
+
+  /** Insert-if-absent: an existing row is never replaced with another relay. */
+  recordStepRelay(record: PlanStepRelayRecord): void {
+    this.db.runSync(
+      "INSERT OR IGNORE INTO plan_step_relays (step_id, pin_key, public_key, recorded_at) VALUES (?, ?, ?, ?)",
+      [record.step_id, record.pin_key, record.public_key ?? null, record.recorded_at],
+    );
+  }
 
   savePlan(plan: Plan): void {
     // A plan saved without a stamp (a sync import — the stamp is local)

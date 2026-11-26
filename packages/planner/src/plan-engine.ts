@@ -22,6 +22,13 @@ import {
   type PlanDriverLocks,
 } from "./plan-lease.js";
 import type { ReflectionResult } from "./reflect.js";
+import {
+  isPlanStepRelayStore,
+  sameStepRelay,
+  stepRelayIdentityOf,
+  type PlanStepRelayIdentity,
+  type PlanStepRelayRecord,
+} from "./step-relay.js";
 
 export type PlanChunk =
   | { type: "plan_created"; plan: Plan; steps: PlanStep[] }
@@ -55,6 +62,18 @@ export type PlanChunk =
       reason: string;
       /** The relay task the step's submission was admitted as, when known. */
       task_id?: string;
+      /**
+       * Set when the step is held because it was submitted to another relay
+       * than the bound one, or no relay was recorded for it (design 4b
+       * §3.3). It is never resubmitted or polled elsewhere; it resolves only
+       * by being settled at its own relay. Read-only for the owner.
+       */
+      bound_elsewhere?: {
+        /** The relay the step was submitted to; null when none was recorded. */
+        relay: PlanStepRelayIdentity | null;
+        /** When its first submission there started; null when no row. */
+        since: number | null;
+      };
     }
   | { type: "approval_request"; step: PlanStep; chunk: AgenticChunk }
   | { type: "plan_retrying"; failedPlan: Plan; newPlan: Plan }
@@ -91,6 +110,14 @@ export interface StepDelegationAdapter {
    * set it: a re-post there is a second payment.
    */
   readonly resubmitsIdempotently?: boolean;
+  /**
+   * The relay this adapter submits to: its pin key and pinned public key
+   * (design 4b §2 "Steps carry their relay"). Null for a non-relay adapter
+   * (a test double, collaborative, sovereign): such an adapter may
+   * first-submit, but never resubmits or polls a held step, because no held
+   * step can be proven to belong to it.
+   */
+  readonly relayIdentity: PlanStepRelayIdentity | null;
 }
 
 /**
@@ -99,6 +126,18 @@ export interface StepDelegationAdapter {
  * keeps a margin). Past it, a key could admit a NEW task, so the step holds.
  */
 export const DEFAULT_RESUBMIT_WINDOW_MS = 20 * 60 * 60 * 1000;
+
+/** One held delegated step, as the owner's read-only view shows it (`listHeldSteps`). */
+export interface HeldPlanStep {
+  plan: Plan;
+  step: PlanStep;
+  /** The relay it was submitted to; null when none was recorded. */
+  relay: PlanStepRelayIdentity | null;
+  /** When its first submission there started; null when no row. */
+  since: number | null;
+  /** True when it cannot settle through the adapter installed now. */
+  boundElsewhere: boolean;
+}
 
 export interface PlanEngineConfig {
   maxStepRetries?: number;
@@ -129,6 +168,110 @@ export class PlanEngine {
   private readonly _leaseHolder = crypto.randomUUID();
   /** Plans this engine is driving right now. */
   private readonly _driving = new Set<string>();
+  /**
+   * The step relay table for a store that does not persist one
+   * (`PlanStepRelayStore`). Lost with the process, which fails closed: a
+   * held step with no row is never resubmitted or polled.
+   */
+  private readonly _stepRelays = new Map<string, PlanStepRelayRecord>();
+
+  /** The relay a step was submitted to, or null (fail-closed on a read error). */
+  getStepRelay(stepId: string): PlanStepRelayRecord | null {
+    const store = this.store;
+    if (isPlanStepRelayStore(store)) {
+      try {
+        return store.getStepRelay(stepId);
+      } catch {
+        return null;
+      }
+    }
+    const r = this._stepRelays.get(stepId);
+    return r ? { ...r } : null;
+  }
+
+  /** Insert-if-absent: an existing row is never replaced. */
+  private recordStepRelay(stepId: string, identity: PlanStepRelayIdentity, at: number): void {
+    const record: PlanStepRelayRecord = {
+      step_id: stepId,
+      pin_key: identity.pinKey,
+      public_key: identity.publicKey ?? null,
+      recorded_at: at,
+    };
+    const store = this.store;
+    if (isPlanStepRelayStore(store)) {
+      try {
+        store.recordStepRelay(record);
+      } catch {
+        // No row: the step fails closed if it is ever held.
+      }
+      return;
+    }
+    if (!this._stepRelays.has(stepId)) this._stepRelays.set(stepId, record);
+  }
+
+  /**
+   * May `identity`'s adapter post this step now? A re-post needs a row
+   * naming that relay; a first post needs no row, or one naming that relay.
+   */
+  private mayPost(
+    stepId: string,
+    isRepost: boolean,
+    identity: PlanStepRelayIdentity | null,
+  ): boolean {
+    const row = this.getStepRelay(stepId);
+    if (row == null) return !isRepost;
+    return sameStepRelay(stepRelayIdentityOf(row), identity);
+  }
+
+  /** True when the step's recorded relay is the one `adapter` submits to. */
+  private stepBoundTo(stepId: string, adapter: StepDelegationAdapter | undefined): boolean {
+    const row = this.getStepRelay(stepId);
+    return row != null && sameStepRelay(stepRelayIdentityOf(row), adapter?.relayIdentity);
+  }
+
+  /**
+   * The owner's read-only view of the delegated steps held in `motebitId`'s
+   * active plans: which relay each was submitted to (null when none was
+   * recorded), since when, and whether that relay is the one bound now.
+   * Writes nothing; nothing here ends a held step (design 4b §3.3).
+   */
+  listHeldSteps(motebitId: string): HeldPlanStep[] {
+    const plans = this.store.listActivePlans != null ? this.store.listActivePlans(motebitId) : [];
+    const out: HeldPlanStep[] = [];
+    for (const plan of plans) {
+      for (const step of this.store.getStepsForPlan(plan.plan_id)) {
+        if (step.status !== StepStatus.Running) continue;
+        const row = this.getStepRelay(step.step_id);
+        if (row == null && !this.isDelegatedStep(step)) continue;
+        out.push({
+          plan,
+          step,
+          relay: row != null ? stepRelayIdentityOf(row) : null,
+          since: row?.recorded_at ?? null,
+          boundElsewhere: !this.stepBoundTo(step.step_id, this.config.delegationAdapter),
+        });
+      }
+    }
+    return out;
+  }
+
+  /** The held chunk for a step whose relay is not the adapter's (or unknown). */
+  private boundElsewhereChunk(plan: Plan, step: PlanStep): PlanChunk {
+    const row = this.getStepRelay(step.step_id);
+    const reason =
+      row == null
+        ? `Held: no relay was recorded for this delegated step, so it is never resubmitted or polled here; it settles only at the relay it was submitted to (step "${step.description}")`
+        : `Held: this delegated step was submitted to another relay (${row.pin_key}) than the one bound now; it settles only there (step "${step.description}")`;
+    const chunk = this.undeterminedChunk(plan, step.step_id, reason);
+    if (chunk.type !== "plan_undetermined") return chunk;
+    return {
+      ...chunk,
+      bound_elsewhere: {
+        relay: row != null ? stepRelayIdentityOf(row) : null,
+        since: row?.recorded_at ?? null,
+      },
+    };
+  }
 
   /**
    * Take the one-driver lease for a plan (#890): the in-process lock, then
@@ -494,6 +637,18 @@ export class PlanEngine {
             continue;
           }
 
+          // The step's relay (design 4b §2): a step that already has a row
+          // is submitted only through an adapter of that relay, and a re-post
+          // (the step is Running: settleHeldStep said "resubmit") always has
+          // one. A row is never overwritten.
+          const isRepost = step.status === StepStatus.Running;
+          const capturedIdentity = delegationAdapter.relayIdentity;
+          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {
+            yield this.boundElsewhereChunk(plan, step);
+            return;
+          }
+          const hadRow = this.getStepRelay(step.step_id) != null;
+
           // Delegate step to a capable device. A re-post of a held step keeps
           // its FIRST submission time: that is when its key entered the
           // relay's idempotency window (#890).
@@ -507,6 +662,14 @@ export class PlanEngine {
             started_at: firstSubmittedAt,
             updated_at: startedAt,
           });
+          // In the same synchronous block as the Running transition, before
+          // the step_started yield and before any submission: the row names
+          // the adapter captured above, never a second read of the config. A
+          // process that dies (or a consumer that stops) at the yield leaves
+          // a step that has its row. Only a first submission writes one.
+          if (!hadRow && !isRepost && capturedIdentity != null) {
+            this.recordStepRelay(step.step_id, capturedIdentity, firstSubmittedAt);
+          }
           this.store.updatePlan(plan.plan_id, { current_step_index: i, updated_at: startedAt });
           const updatedStep = this.store.getStep(step.step_id)!;
           this._pushTimelineEvent("step_started", {
@@ -516,6 +679,15 @@ export class PlanEngine {
             description: step.description,
           });
           yield { type: "step_started", step: updatedStep };
+
+          // Synchronously immediately before the submission: a step that has
+          // a row goes only to the relay it names, through the adapter
+          // captured above (a rebind during the yield left that adapter
+          // aborted, so it sends nothing).
+          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {
+            yield this.boundElsewhereChunk(plan, step);
+            return;
+          }
 
           try {
             const timeoutMs = this.config.delegationTimeoutMs ?? 300_000;
@@ -958,7 +1130,13 @@ export class PlanEngine {
           );
     for (const plan of active) {
       for (const step of this.store.getStepsForPlan(plan.plan_id)) {
-        if (step.status === StepStatus.Running && this.isDelegatedStep(step)) {
+        // A step with a relay row was delegated, whatever this device's
+        // capabilities say now. Held at another relay, or with no row, it
+        // still blocks (design 4b §3.3; #890).
+        if (
+          step.status === StepStatus.Running &&
+          (this.isDelegatedStep(step) || this.getStepRelay(step.step_id) != null)
+        ) {
           return { plan, step };
         }
       }
@@ -995,6 +1173,13 @@ export class PlanEngine {
     | { kind: "failed" | "held" | "resubmit" }
   > {
     const adapter = this.config.delegationAdapter;
+    // The step settles only at the relay it was submitted to (design 4b
+    // §2): with no row, or a row naming another relay than the adapter's,
+    // it is held — never resubmitted, never polled here.
+    if (!this.stepBoundTo(step.step_id, adapter)) {
+      yield this.boundElsewhereChunk(plan, step);
+      return { kind: "held" };
+    }
     const taskId = step.delegation_task_id;
     // No task handle: the only way to learn what the first submission did is
     // to ask under its key again — safe only through an adapter whose key is
@@ -1136,6 +1321,8 @@ export class PlanEngine {
       for (const step of steps) {
         if (step.status !== StepStatus.Running) continue;
         if (step.delegation_task_id == null || step.delegation_task_id === "") continue;
+        // Polled only at the relay it was submitted to (design 4b §2).
+        if (!this.stepBoundTo(step.step_id, adapter)) continue;
 
         // This step was delegated but we lost the listener — poll relay
         const result = await adapter.pollTaskResult(step.delegation_task_id, step.step_id);

@@ -1,12 +1,26 @@
 import { StepStatus, PlanStatus } from "@motebit/sdk";
 import type { Plan, PlanStep, PlanStoreAdapter } from "@motebit/sdk";
+import type { PlanStepRelayRecord, PlanStepRelayStore } from "./step-relay.js";
 
 export type { PlanStoreAdapter } from "@motebit/sdk";
 
-export class InMemoryPlanStore implements PlanStoreAdapter {
+export class InMemoryPlanStore implements PlanStoreAdapter, PlanStepRelayStore {
   private plans = new Map<string, Plan>();
   private steps = new Map<string, PlanStep>();
   private leases = new Map<string, { holder: string; expiresAt: number }>();
+  private stepRelays = new Map<string, PlanStepRelayRecord>();
+
+  /** The step relay table (`step-relay.ts`): the relay a step was submitted to. */
+  getStepRelay(stepId: string): PlanStepRelayRecord | null {
+    const r = this.stepRelays.get(stepId);
+    return r ? { ...r } : null;
+  }
+
+  /** Insert-if-absent: an existing row is never replaced. */
+  recordStepRelay(record: PlanStepRelayRecord): void {
+    if (this.stepRelays.has(record.step_id)) return;
+    this.stepRelays.set(record.step_id, { ...record });
+  }
 
   /**
    * Cross-driver plan lease, compare-and-set (#890; `PlanLeaseStore`). Free,

@@ -41,6 +41,9 @@ import { InMemoryPlanStore } from "../types.js";
 import { planStepIdempotencyKey } from "../delegation-adapter.js";
 import { PlanDriverLocks } from "../plan-lease.js";
 
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
+
 type Driver = "recover" | "resume" | "tick";
 type Topology = "same-engine" | "same-process" | "two-processes" | "two-processes-no-lease";
 
@@ -77,6 +80,7 @@ function receipt(taskId: string): ExecutionReceipt {
 
 /** A relay that admits one task per Idempotency-Key and has step 1's receipt. */
 class Relay implements StepDelegationAdapter {
+  readonly relayIdentity = TEST_RELAY;
   readonly calls: Array<{ stepId: string; key: string }> = [];
   readonly admitted = new Map<string, string>();
 
@@ -149,6 +153,13 @@ function heldStore(): InMemoryPlanStore {
     total_steps: 2,
   });
   store.saveStep(step("step-1", 0, { status: StepStatus.Running, delegation_task_id: "t-held" }));
+  // Submitted by this runtime to TEST_RELAY: it has a step relay row (design 4b).
+  store.recordStepRelay({
+    step_id: "step-1",
+    pin_key: TEST_RELAY.pinKey,
+    public_key: TEST_RELAY.publicKey,
+    recorded_at: 0,
+  });
   store.saveStep(step("step-2", 1, {}));
   return store;
 }

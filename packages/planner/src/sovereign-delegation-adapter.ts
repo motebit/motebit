@@ -211,6 +211,11 @@ type McpOutcome =
 
 export class SovereignDelegationAdapter implements StepDelegationAdapter {
   /**
+   * Not a relay adapter (it pays before it submits, so it never re-posts):
+   * it settles no held step (design 4b §2).
+   */
+  readonly relayIdentity = null;
+  /**
    * Signatures of payments this adapter made. Handed to `confirmSend` so a
    * lookup after a failed send never mistakes one of them for the new one.
    */

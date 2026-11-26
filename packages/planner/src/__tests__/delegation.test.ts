@@ -50,6 +50,7 @@ describe("PlanEngine delegation", () => {
   it("delegates step when local capabilities are insufficient", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn().mockImplementation(async (step: PlanStep) => {
         return {
           step_id: step.step_id,
@@ -89,6 +90,7 @@ describe("PlanEngine delegation", () => {
   it("does not delegate when capabilities are sufficient", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn(),
     };
 
@@ -142,6 +144,7 @@ describe("PlanEngine delegation", () => {
   it("delegation failure produces step_failed", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn().mockRejectedValue(new Error("Delegation timed out after 5000ms")),
     };
 
@@ -171,6 +174,7 @@ describe("PlanEngine delegation", () => {
   it("optional delegated step failure doesn't fail plan", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn().mockRejectedValue(new Error("Remote device offline")),
     };
 
@@ -207,6 +211,7 @@ describe("PlanEngine delegation", () => {
   it("step_delegated chunk is yielded with correct data", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn().mockImplementation(
         async (step: PlanStep) =>
           ({
@@ -252,13 +257,14 @@ describe("PlanEngine delegation", () => {
     const engine = new PlanEngine(store);
 
     engine.setLocalCapabilities([DeviceCapability.HttpMcp]);
-    engine.setDelegationAdapter({ delegateStep: vi.fn() });
+    engine.setDelegationAdapter({ delegateStep: vi.fn(), relayIdentity: TEST_RELAY });
     engine.setDelegationAdapter(undefined);
   });
 
   it("delegation persists task_id via onTaskSubmitted callback", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi
         .fn()
         .mockImplementation(
@@ -299,6 +305,7 @@ describe("PlanEngine recovery", () => {
   it("recoverDelegatedSteps resolves orphaned completed step", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn(),
       pollTaskResult: vi.fn().mockResolvedValue({
         step_id: "step-1",
@@ -326,6 +333,13 @@ describe("PlanEngine recovery", () => {
       status: StepStatus.Running,
       delegation_task_id: "task-orphan",
     });
+    // Submitted by this runtime to TEST_RELAY: it has a step relay row (design 4b).
+    store.recordStepRelay({
+      step_id: steps[0]!.step_id,
+      pin_key: TEST_RELAY.pinKey,
+      public_key: TEST_RELAY.publicKey,
+      recorded_at: 0,
+    });
 
     const chunks: Array<{ type: string }> = [];
     for await (const chunk of engine.recoverDelegatedSteps("test-mote", deps)) {
@@ -344,6 +358,7 @@ describe("PlanEngine recovery", () => {
   it("recoverDelegatedSteps handles failed receipt", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn(),
       pollTaskResult: vi.fn().mockResolvedValue({
         step_id: "step-1",
@@ -368,6 +383,13 @@ describe("PlanEngine recovery", () => {
       status: StepStatus.Running,
       delegation_task_id: "task-fail",
     });
+    // Submitted by this runtime to TEST_RELAY: it has a step relay row (design 4b).
+    store.recordStepRelay({
+      step_id: steps[0]!.step_id,
+      pin_key: TEST_RELAY.pinKey,
+      public_key: TEST_RELAY.publicKey,
+      recorded_at: 0,
+    });
 
     const chunks: Array<{ type: string }> = [];
     for await (const chunk of engine.recoverDelegatedSteps("test-mote", deps)) {
@@ -384,6 +406,7 @@ describe("PlanEngine recovery", () => {
   it("recoverDelegatedSteps skips steps without delegation_task_id", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn(),
       pollTaskResult: vi.fn(),
     };
@@ -414,6 +437,7 @@ describe("PlanEngine recovery", () => {
   it("recoverDelegatedSteps is no-op when adapter lacks pollTaskResult", async () => {
     const store = new InMemoryPlanStore();
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn(),
       // No pollTaskResult
     };
@@ -440,6 +464,9 @@ describe("PlanEngine recovery", () => {
 // ── RelayDelegationAdapter retry with failover ──
 
 import { RelayDelegationAdapter } from "../delegation-adapter.js";
+
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
 
 describe("RelayDelegationAdapter retry with failover", () => {
   function makeStep(overrides: Partial<PlanStep> = {}): PlanStep {
@@ -474,6 +501,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
 
     const receipt = makeReceipt("task-1");
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -502,6 +530,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     );
     const receipt = makeReceipt("task-1");
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       fetch: injected,
@@ -536,6 +565,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
       });
     });
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       fetch: injected as unknown as typeof fetch,
@@ -577,6 +607,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     const successReceipt = makeReceipt("task-2");
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -628,6 +659,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     const failures: Array<{ attempt: number; error: string; agentId?: string }> = [];
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -682,6 +714,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     };
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -733,6 +766,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     );
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -759,6 +793,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
       }),
     );
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -782,6 +817,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     );
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -803,6 +839,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     );
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -833,6 +870,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     );
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -862,6 +900,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     );
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -878,6 +917,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Not found", { status: 404 })));
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -894,6 +934,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Network failure")));
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       sendRaw: vi.fn(),
@@ -917,6 +958,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
 
     const receipt = makeReceipt("task-1");
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       authToken: tokenFactory,
@@ -946,6 +988,7 @@ describe("RelayDelegationAdapter retry with failover", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const adapter = new RelayDelegationAdapter({
+      relayIdentity: TEST_RELAY,
       syncUrl: "http://localhost:3000",
       motebitId: "test-mote",
       authToken: tokenFactory,

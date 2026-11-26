@@ -26,6 +26,9 @@ import { PlanEngine } from "../plan-engine.js";
 import { InMemoryPlanStore } from "../types.js";
 import type { PlanChunk } from "../plan-engine.js";
 
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
+
 const mockRunTurnStreaming = vi.mocked(runTurnStreaming);
 
 function setupStreamMock(responses: string[]): void {
@@ -374,6 +377,7 @@ describe("PlanEngine execution ledger timeline", () => {
     };
 
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn().mockImplementation(async (step: PlanStep) => {
         return {
           step_id: step.step_id,
@@ -453,6 +457,7 @@ describe("PlanEngine execution ledger timeline", () => {
     const store = new InMemoryPlanStore();
 
     const mockAdapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: vi.fn().mockImplementation(async (step: PlanStep) => {
         return {
           step_id: step.step_id,

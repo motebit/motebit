@@ -7,7 +7,18 @@ export {
 } from "./decompose.js";
 export type { DecompositionContext, RawPlan, RawPlanStep } from "./decompose.js";
 export { PlanEngine, DEFAULT_RESUBMIT_WINDOW_MS } from "./plan-engine.js";
-export type { PlanChunk, PlanEngineConfig, StepDelegationAdapter } from "./plan-engine.js";
+export type {
+  PlanChunk,
+  PlanEngineConfig,
+  StepDelegationAdapter,
+  HeldPlanStep,
+} from "./plan-engine.js";
+export { isPlanStepRelayStore, sameStepRelay, stepRelayIdentityOf } from "./step-relay.js";
+export type {
+  PlanStepRelayIdentity,
+  PlanStepRelayRecord,
+  PlanStepRelayStore,
+} from "./step-relay.js";
 export {
   RelayDelegationAdapter,
   DelegationUndeterminedError,

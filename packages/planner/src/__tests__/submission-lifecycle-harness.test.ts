@@ -48,6 +48,9 @@ import { InMemoryPlanStore } from "../types.js";
 import { RelayDelegationAdapter } from "../delegation-adapter.js";
 import { PlanDriverLocks } from "../plan-lease.js";
 
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
+
 type Fault = "ok" | "lost_request" | "lost_response" | "processing" | "admitted_402";
 type Outcome = "completes" | "fails";
 
@@ -251,6 +254,7 @@ async function runCell(
   const engine = (): PlanEngine =>
     new PlanEngine(store, {
       delegationAdapter: new RelayDelegationAdapter({
+        relayIdentity: TEST_RELAY,
         syncUrl: "http://relay",
         motebitId: MOTE,
         sendRaw: () => {},

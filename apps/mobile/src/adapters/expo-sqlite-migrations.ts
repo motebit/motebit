@@ -556,4 +556,22 @@ export const MOBILE_MIGRATIONS: readonly Migration[] = [
       "ALTER TABLE goal_outcomes ADD COLUMN sensitivity TEXT DEFAULT NULL",
     ],
   },
+  {
+    version: 31,
+    description:
+      "plan_step_relays — the relay a delegated plan step was first submitted to (pin key + pinned public key)",
+    statements: [
+      // Sibling of persistence v55 + browser-persistence IDB v10 (design
+      // runtime-relay-binding 4b §3.3). Written by the plan engine with a
+      // step's first submission; a held step is resubmitted or polled only
+      // through an adapter of the same relay, and a step with no row is held
+      // and keeps blocking its goal. Insert-if-absent. Local, never synced.
+      `CREATE TABLE IF NOT EXISTS plan_step_relays (
+        step_id TEXT PRIMARY KEY,
+        pin_key TEXT NOT NULL,
+        public_key TEXT,
+        recorded_at INTEGER NOT NULL
+      )`,
+    ],
+  },
 ];

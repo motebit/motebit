@@ -3151,8 +3151,22 @@ function rowToPlanStep(row: PlanStepRow): PlanStep {
   };
 }
 
+/**
+ * One row of the step relay table (migration #55): the relay a delegated plan
+ * step was first submitted to. Structurally `PlanStepRelayRecord` in
+ * `@motebit/planner` (step-relay.ts), which reads it by duck type.
+ */
+export interface StoredPlanStepRelay {
+  step_id: string;
+  pin_key: string;
+  public_key: string | null;
+  recorded_at: number;
+}
+
 export class SqlitePlanStore {
   private stmtSavePlan: PreparedStatement;
+  private stmtGetStepRelay: PreparedStatement;
+  private stmtRecordStepRelay: PreparedStatement;
   private stmtGetPlan: PreparedStatement;
   private stmtGetPlanForGoal: PreparedStatement;
   private stmtListPlans: PreparedStatement;
@@ -3193,6 +3207,35 @@ export class SqlitePlanStore {
     );
     this.stmtListStepsSince = db.prepare(
       `SELECT ps.* FROM plan_steps ps JOIN plans p ON ps.plan_id = p.plan_id WHERE p.motebit_id = ? AND ps.updated_at > ?`,
+    );
+    this.stmtGetStepRelay = db.prepare(
+      `SELECT step_id, pin_key, public_key, recorded_at FROM plan_step_relays WHERE step_id = ?`,
+    );
+    // Insert-if-absent: a row is never overwritten with another relay.
+    this.stmtRecordStepRelay = db.prepare(
+      `INSERT OR IGNORE INTO plan_step_relays (step_id, pin_key, public_key, recorded_at) VALUES (?, ?, ?, ?)`,
+    );
+  }
+
+  /** The relay a delegated step was first submitted to, or null (no row). */
+  getStepRelay(stepId: string): StoredPlanStepRelay | null {
+    const row = this.stmtGetStepRelay.get(stepId) as StoredPlanStepRelay | undefined;
+    if (row === undefined) return null;
+    return {
+      step_id: row.step_id,
+      pin_key: row.pin_key,
+      public_key: row.public_key ?? null,
+      recorded_at: row.recorded_at,
+    };
+  }
+
+  /** Insert-if-absent: an existing row is never replaced. */
+  recordStepRelay(record: StoredPlanStepRelay): void {
+    this.stmtRecordStepRelay.run(
+      record.step_id,
+      record.pin_key,
+      record.public_key ?? null,
+      record.recorded_at,
     );
   }
 
