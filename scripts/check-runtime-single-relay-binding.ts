@@ -62,7 +62,8 @@
  *      exports them under (`export { RelayDelegationAdapter as Hop }`).
  *   A2 No function or method DEFINITION named `create*DelegationAdapter`
  *      outside packages/runtime, so `runtime.create…()` call sites pass.
- *   A3 No object literal or class in apps/ or services/ that defines
+ *   A3 No object literal or class in packages/ (outside packages/runtime
+ *      and packages/planner), apps/ or services/ that defines
  *      `delegateStep` — by identifier, string or computed-string key — and
  *      no string `"delegateStep"` anywhere there (a computed key through a
  *      constant, `defineProperty`, a string index).
@@ -80,6 +81,13 @@
  *      `approvedUnderRelay` and no ToolCall member (`call`, `toolCall`,
  *      `principal`, `moneyCapability`); the runtime's options type carries
  *      `approvedUnderRelay` and none of those.
+ *   A8 No `setDelegationAdapter(…)` call on a planner PlanEngine outside
+ *      packages/runtime: a receiver the file binds to `PlanEngine` (typed
+ *      so, or assigned `new PlanEngine(…)`), a `new PlanEngine(…)` itself,
+ *      or one named `planEngine` / `getPlanEngine()`. It would skip the
+ *      runtime wrapper's refusal of a relay adapter and its release of the
+ *      runtime-owned one. `runtime.setDelegationAdapter(…)` (the wrapper,
+ *      used by `delegate --plan` for the sovereign adapter) is allowed.
  *
  * `--root <dir>` runs the same checks against another tree laid out like the
  * repo (the self-test plants broken shapes there).
@@ -140,7 +148,9 @@ const BLIND_SPOTS =
   "(3) a closure that captures a relay from somewhere other than a manager-method parameter (the managers are checked by type, not by data flow); " +
   "(4) a surface that forgets to call unbindRelay on Disconnect — held by the surface tests (apps/{web,desktop}/src/__tests__/relay-binding-switch.test.ts, apps/mobile/src/__tests__/relay-binding-attempt.test.ts); " +
   "(5) a removed-API call assembled at run time (a computed member from parts), and .js sources; " +
-  "(6) 4b: a relay plan-step adapter that never names the two classes — a hand-rolled class or object reaching a relay under a key assembled at run time (`'delegate' + 'Step'`), or the classes reached through a value the runtime hands out (`export *` from the planner, a factory returning the class) — a review item, not a gate catch; an approval row written through a store method other than `approvalStore.add`; an `invokeLocalTool` options object passed by reference is reported, never silently read; scripts/ is not scanned by A1–A7.";
+  "(6) 4b: a relay plan-step adapter that never names the two classes — a hand-rolled class or object reaching a relay under a key assembled at run time (`'delegate' + 'Step'`), or the classes reached through a value the runtime hands out (`export *` from the planner, a factory returning the class) — a review item, not a gate catch; an approval row written through a store method other than `approvalStore.add`; an `invokeLocalTool` options object passed by reference is reported, never silently read; " +
+  "(7) unscanned by the adapter rules: everything outside packages/, apps/ and services/ (scripts/, examples/, root config files), `__tests__/` and `*.test.*` files, `.d.ts` and .js sources (A1–A3, A5–A8), and packages/runtime and packages/planner (A1–A3, A5; packages/runtime only, for A8); " +
+  "(8) A8 knows a PlanEngine only by the file's own bindings and the names planEngine / getPlanEngine(): a PlanEngine reached through another name (a parameter typed by an alias or `any`, a value returned by a function named otherwise, a destructured binding) calling setDelegationAdapter is not caught.";
 
 export interface ScanResult {
   violations: string[];
@@ -432,10 +442,18 @@ const RELAY_ADAPTER_CLASSES: ReadonlySet<string> = new Set([
 const ADAPTER_FACTORY_NAME = /^create\w*DelegationAdapter$/;
 /** Where the adapter rules allow construction/definition (the runtime; planner defines the classes). */
 const ADAPTER_HOME_DIRS = ["packages/runtime/", "packages/planner/"];
-/** Where the adapter and carried-approval rules (A1–A3, A5–A7) look: product source. */
+/** Where the adapter and carried-approval rules (A1–A3, A5–A8) look: product source. */
 const PRODUCT_DIRS = ["packages/", "apps/", "services/"];
-/** Hand-built `delegateStep` objects are forbidden here. */
-const HAND_BUILT_DIRS = ["apps/", "services/"];
+/**
+ * Hand-built `delegateStep` objects are forbidden in every product dir
+ * except the adapter homes (`ADAPTER_HOME_DIRS`): the planner defines the
+ * adapter classes, and the runtime builds them.
+ */
+const HAND_BUILT_DIRS = PRODUCT_DIRS;
+/** Where a planner `PlanEngine.setDelegationAdapter` call is allowed (A8): the runtime's wrapper. */
+const SET_ADAPTER_HOME = "packages/runtime/";
+/** Receiver names that are a planner PlanEngine by convention (A8), beyond the file's own bindings. */
+const PLAN_ENGINE_RECEIVERS: ReadonlySet<string> = new Set(["planEngine", "getPlanEngine"]);
 const PLAN_ENGINE_FILE = "packages/planner/src/plan-engine.ts";
 /** The three relay columns every approval-row writer passes. */
 const APPROVAL_RELAY_COLUMNS = ["relay_pin_key", "relay_public_key", "relay_bound"];
@@ -557,6 +575,66 @@ function adapterExportNames(root: string, files: readonly string[]): Map<string,
   return names;
 }
 
+/** True when a type node names `PlanEngine` anywhere (`PlanEngine | null`, `planner.PlanEngine`). */
+function typeNamesPlanEngine(t: ts.TypeNode | undefined): boolean {
+  if (t == null) return false;
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isTypeReferenceNode(n)) {
+      const tn = n.typeName;
+      const last = ts.isQualifiedName(tn) ? tn.right.text : tn.text;
+      if (last === "PlanEngine") {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(t);
+  return found;
+}
+
+/**
+ * The names a file binds to a planner PlanEngine (A8): a variable,
+ * property or parameter typed `PlanEngine`, or one assigned `new PlanEngine(…)`.
+ */
+function planEngineNamesOf(sf: ts.SourceFile): Set<string> {
+  const names = new Set<string>(PLAN_ENGINE_RECEIVERS);
+  const isNewPlanEngine = (e: ts.Expression | undefined): boolean =>
+    e != null &&
+    ts.isNewExpression(unwrap(e)) &&
+    calleeName((unwrap(e) as ts.NewExpression).expression) === "PlanEngine";
+  const walk = (n: ts.Node): void => {
+    if (
+      (ts.isVariableDeclaration(n) || ts.isPropertyDeclaration(n) || ts.isParameter(n)) &&
+      (ts.isIdentifier(n.name) || ts.isPrivateIdentifier(n.name)) &&
+      (typeNamesPlanEngine(n.type) || isNewPlanEngine(n.initializer))
+    ) {
+      names.add(n.name.text);
+    }
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      isNewPlanEngine(n.right)
+    ) {
+      const target = calleeName(n.left);
+      if (target !== undefined) names.add(target);
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(sf);
+  return names;
+}
+
+/** The name a call's receiver goes by: `x`, `a.x`, `a["x"]`, `x()`, or `new PlanEngine(…)`. */
+function receiverName(e: ts.Expression): string | undefined {
+  const u = unwrap(e);
+  if (ts.isNewExpression(u)) return calleeName(u.expression);
+  if (ts.isCallExpression(u)) return calleeName(u.expression);
+  return calleeName(u);
+}
+
 function checkAdapterDoors(
   root: string,
   files: readonly string[],
@@ -585,10 +663,12 @@ function checkAdapterDoors(
     const text = readFileSync(abs, "utf-8");
     if (!KEYWORDS.some((k) => text.includes(k))) continue;
     const inAdapterHome = ADAPTER_HOME_DIRS.some((d) => rel.startsWith(d));
-    const inHandBuiltScope = HAND_BUILT_DIRS.some((d) => rel.startsWith(d));
+    const inHandBuiltScope = !inAdapterHome && HAND_BUILT_DIRS.some((d) => rel.startsWith(d));
+    const inSetAdapterScope = !rel.startsWith(SET_ADAPTER_HOME);
     adapterFiles++;
     const kind = abs.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, kind);
+    const planEngineNames = inSetAdapterScope ? planEngineNamesOf(sf) : new Set<string>();
     const lineOf = (n: ts.Node): number =>
       sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
     const where = (n: ts.Node): string => `${rel}:${lineOf(n)}`;
@@ -652,8 +732,29 @@ function checkAdapterDoors(
           );
         }
       }
-      // A3: the key spelled as a string anywhere in apps/ or services/ (a
-      // computed key through a constant, `defineProperty`, a string index).
+      // A8: a planner PlanEngine's setDelegationAdapter called outside the
+      // runtime — it skips the runtime wrapper's refusal of a relay adapter
+      // and its release of the runtime-owned one. `runtime.setDelegationAdapter`
+      // (the wrapper; delegate --plan's sovereign adapter) is allowed.
+      if (
+        inSetAdapterScope &&
+        ts.isCallExpression(n) &&
+        calleeName(n.expression) === "setDelegationAdapter"
+      ) {
+        const callee = unwrap(n.expression);
+        const recv =
+          ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+            ? receiverName(callee.expression)
+            : undefined;
+        if (recv !== undefined && planEngineNames.has(recv)) {
+          violations.push(
+            `${where(n)} — A8: calls a planner PlanEngine's \`setDelegationAdapter\` (\`${recv}\`) outside packages/runtime (call \`runtime.setDelegationAdapter\` for a non-relay adapter, or \`bindRelay({ planSteps })\` for a relay one)`,
+          );
+        }
+      }
+      // A3: the key spelled as a string anywhere in product source outside
+      // the adapter homes (a computed key through a constant,
+      // `defineProperty`, a string index).
       if (
         inHandBuiltScope &&
         (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) &&
@@ -891,7 +992,7 @@ function main(): void {
     `✓ check-runtime-single-relay-binding: T1 read ${r.typesChecked} type(s)/parameter(s) (the named configs + every constructor and method parameter of InteractiveDelegationManager and InvokeCapabilityManager); ` +
       `T2 read ${r.storedChecked} typed declaration(s) in ${RUNTIME_SRC}/{${STORED_FILES.join(",")}} (one exempt: ${BINDING_FIELD.cls}.${BINDING_FIELD.name}); ` +
       `T3 scanned ${r.removedNameFiles} .ts/.tsx/.mts/.cts file(s) repo-wide (tests included; node_modules, build output and dot-directories excluded) for calls to ${[...REMOVED_NAMES].join(", ")}; T4 presence held; ` +
-      `A1–A3/A5 parsed ${r.adapterFiles} non-test product file(s) (packages/, apps/, services/) of those ${r.removedNameFiles} that name an adapter keyword (any naming of the two adapter classes or a runtime/planner alias of them, create*DelegationAdapter definitions, hand-built delegateStep by any key in apps/ and services/, RelayDelegationConfig / PlanEngine config holders); A4 read createSovereignDelegationAdapter's parameters; A6 checked ${r.approvalWriters} approval-row writer(s); A7 checked ${r.humanApprovedCalls} invokeLocalTool(…, { humanApproved }) call(s) and the runtime's options type.\n  ${BLIND_SPOTS}\n`,
+      `A1–A3/A5 parsed ${r.adapterFiles} non-test product file(s) (packages/, apps/, services/) of those ${r.removedNameFiles} that name an adapter keyword (any naming of the two adapter classes or a runtime/planner alias of them, create*DelegationAdapter definitions, hand-built delegateStep by any key in packages/ (outside runtime and planner), apps/ and services/, RelayDelegationConfig / PlanEngine config holders); A4 read createSovereignDelegationAdapter's parameters; A6 checked ${r.approvalWriters} approval-row writer(s); A7 checked ${r.humanApprovedCalls} invokeLocalTool(…, { humanApproved }) call(s) and the runtime's options type; A8 read every setDelegationAdapter call in those files outside packages/runtime.\n  ${BLIND_SPOTS}\n`,
   );
 }
 

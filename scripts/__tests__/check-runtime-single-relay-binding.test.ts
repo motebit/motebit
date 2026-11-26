@@ -632,3 +632,74 @@ describe("check-runtime-single-relay-binding 4b F3: no alias, subclass or comput
     );
   });
 });
+
+describe("check-runtime-single-relay-binding 4b r2: A3 covers packages/; A8 a PlanEngine's setDelegationAdapter", () => {
+  const FOO = "packages/foo/src/index.ts";
+
+  it("A3: a hand-built delegateStep object literal in packages/foo", () => {
+    expectFails(
+      [
+        {
+          file: FOO,
+          create:
+            "export const __planted = { relayIdentity: null, delegateStep: async () => { throw new Error(); } };",
+        },
+      ],
+      /packages\/foo\/src\/index\.ts:\d+ — A3: a hand-built plan-step adapter \(defines `delegateStep`\) in packages\//,
+    );
+  });
+
+  it("A3: packages/planner, packages/runtime and test files in packages/ are not scanned", () => {
+    const literal =
+      "export const __planted = { relayIdentity: null, delegateStep: async () => undefined };";
+    expectPasses([
+      { file: "packages/planner/src/__planted.ts", create: literal },
+      { file: `${RT}/__planted.ts`, create: literal },
+      { file: "packages/foo/src/__tests__/a.ts", create: literal },
+      { file: "packages/foo/src/a.test.ts", create: literal },
+    ]);
+  });
+
+  it("A8: a planner PlanEngine's setDelegationAdapter called outside packages/runtime", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            "class __Planted {\n  private engine: PlanEngine | null = null;\n  wire(a: never): void {\n    this.engine!.setDelegationAdapter(a);\n  }\n}\nvoid __Planted;",
+        },
+      ],
+      /apps\/web\/src\/web-app\.ts:\d+ — A8: calls a planner PlanEngine's `setDelegationAdapter` \(`engine`\) outside packages\/runtime/,
+    );
+    expectFails(
+      [
+        {
+          file: FOO,
+          create:
+            'import { PlanEngine } from "@motebit/planner";\nexport function __planted(a: never): void {\n  const e = new PlanEngine({} as never);\n  e.setDelegationAdapter(a);\n}',
+        },
+      ],
+      /packages\/foo\/src\/index\.ts:\d+ — A8: calls a planner PlanEngine's `setDelegationAdapter` \(`e`\)/,
+    );
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            "export function __planted(rt: { planEngine: { setDelegationAdapter(a: unknown): void } }): void {\n  rt.planEngine.setDelegationAdapter(undefined);\n}",
+        },
+      ],
+      "A8: calls a planner PlanEngine's `setDelegationAdapter` (`planEngine`)",
+    );
+  });
+
+  it("A8: the runtime wrapper (runtime.setDelegationAdapter) passes", () => {
+    expectPasses([
+      {
+        file: SURFACE,
+        append:
+          "export function __planted(runtime: { setDelegationAdapter(a: unknown): void }): void {\n  runtime.setDelegationAdapter(undefined);\n}",
+      },
+    ]);
+  });
+});
