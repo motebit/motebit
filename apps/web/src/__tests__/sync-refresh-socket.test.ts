@@ -215,7 +215,12 @@ async function started() {
   await app.init(null as unknown as HTMLCanvasElement);
   await app.bootstrap();
   const connectSync = vi.spyOn(app.getRuntime()!, "connectSync");
-  const setDelegationAdapter = vi.spyOn(app.getRuntime()!, "setDelegationAdapter");
+  // The runtime builds and installs the plan-step adapter from the binding
+  // (design 4b §2): watch what it installs on its plan engine.
+  const engine = (
+    app.getRuntime() as unknown as { planEngine: { setDelegationAdapter(a: unknown): void } }
+  ).planEngine;
+  const setDelegationAdapter = vi.spyOn(engine, "setDelegationAdapter");
   vi.useFakeTimers({
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
   });
@@ -669,7 +674,10 @@ describe("a plan-step delegation whose result frame cannot reach it (#816)", () 
     app.stop();
   });
 
-  it("S5: stopSync then startSync mid-delegation — recovered, one task", async () => {
+  it("S5: stopSync then startSync mid-delegation — held (undetermined) at Disconnect, never a second task", async () => {
+    // Design 4b §2: Disconnect aborts the runtime-owned adapter. The step is
+    // held (undetermined, never failed); it settles later from the relay's
+    // receipt (resume / recovery), never by a second submission.
     const tasks = stubRelayTasks();
     const { app, setDelegationAdapter } = await started();
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
@@ -677,6 +685,8 @@ describe("a plan-step delegation whose result frame cannot reach it (#816)", () 
     const st = delegate(latestAdapter(setDelegationAdapter));
     await settle();
     app.stopSync();
+    await settle();
+    expect(st.outcome).toMatch(/^rejected: Submission unconfirmed/);
     const again = app.startSync("https://relay.test");
     await settle();
     await again;
@@ -686,7 +696,6 @@ describe("a plan-step delegation whose result frame cannot reach it (#816)", () 
     await vi.advanceTimersByTimeAsync(310_000);
     await settle();
 
-    expect(st.outcome).toBe("resolved");
     expect(tasks.admitted()).toBe(1);
     app.stopSync();
     app.stop();
@@ -944,5 +953,195 @@ describe("#914: an event queued offline meets a refresh at every phase", () => {
     expect(engine.getCursor().last_version_clock).toBe(1);
     expect(relay.pushed).toContain("e-engine");
     await h.stop();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Design runtime-relay-binding 4b §2/§4 (web): the runtime owns the plan-step
+// adapter. The web passes only transport hooks in its bindRelay; stopSync
+// leaves no adapter installed; a re-Connect to the same relay keeps the one
+// installed; a stale startSync never replaces the newer session's hooks.
+// ---------------------------------------------------------------------------
+
+/** Every request that reached a relay task route, with its method. */
+function taskRequests(spy: {
+  mock: { calls: unknown[][] };
+}): Array<{ method: string; url: string }> {
+  return spy.mock.calls
+    .map((c) => ({
+      url: String(c[0]),
+      method: ((c[1] as { method?: string } | undefined)?.method ?? "GET").toUpperCase(),
+    }))
+    .filter((r) => /\/agent\/[^/]+\/task/.test(r.url));
+}
+
+interface EngineHandle {
+  store: {
+    savePlan(p: unknown): void;
+    saveStep(s: unknown): void;
+    getStep(
+      id: string,
+    ): { status: string; delegation_task_id?: string; retry_count: number } | null;
+  };
+  engine: { executePlan(planId: string, deps: unknown): AsyncGenerator<{ type: string }> };
+}
+
+function engineOf(app: WebApp): EngineHandle {
+  const rt = app.getRuntime() as unknown as {
+    planStore: EngineHandle["store"];
+    planEngine: EngineHandle["engine"];
+  };
+  return { store: rt.planStore, engine: rt.planEngine };
+}
+
+/** Seed a one-step delegated plan in the app's plan store. */
+function seedStep(app: WebApp, planId: string): EngineHandle {
+  const h = engineOf(app);
+  const me = app.getRuntime()!.motebitId;
+  h.store.savePlan({
+    plan_id: planId,
+    goal_id: `goal-${planId}`,
+    motebit_id: me,
+    title: "Hire",
+    status: "active",
+    created_at: Date.now(),
+    updated_at: Date.now(),
+    current_step_index: 0,
+    total_steps: 1,
+    sensitivity: "personal",
+  });
+  h.store.saveStep({
+    step_id: `${planId}-s1`,
+    plan_id: planId,
+    ordinal: 0,
+    description: "remote",
+    prompt: "do it",
+    depends_on: [],
+    optional: false,
+    required_capabilities: ["stdio_mcp"],
+    status: "pending",
+    result_summary: null,
+    error_message: null,
+    tool_calls_made: 0,
+    started_at: null,
+    completed_at: null,
+    retry_count: 0,
+    updated_at: 0,
+  });
+  return h;
+}
+
+async function drive(h: EngineHandle, planId: string): Promise<string[]> {
+  const types: string[] = [];
+  for await (const c of h.engine.executePlan(planId, {})) types.push(c.type);
+  return types;
+}
+
+describe("design 4b: the runtime owns the web plan-step adapter", () => {
+  it("Disconnect, then a plan step: nothing stays installed and no request reaches the relay", async () => {
+    stubRelayTasks();
+    const { app, setDelegationAdapter } = await started();
+    expect(latestAdapter(setDelegationAdapter)).toBeDefined();
+    app.stopSync();
+    await settle();
+
+    expect(setDelegationAdapter.mock.calls.at(-1)![0]).toBeUndefined();
+    const fetchSpy = vi.mocked(globalThis.fetch);
+    const before = taskRequests(fetchSpy).length;
+    const h = seedStep(app, "p-after-disconnect");
+    const types = await drive(h, "p-after-disconnect");
+
+    expect(types).toContain("step_failed");
+    expect(taskRequests(fetchSpy).slice(before)).toEqual([]);
+    app.stop();
+  });
+
+  it("an in-flight step across Disconnect: no retry, rotation or new submission reaches the relay; the step is held", async () => {
+    const tasks = stubRelayTasks();
+    const { app } = await started();
+    const fetchSpy = vi.mocked(globalThis.fetch);
+    const h = seedStep(app, "p-inflight");
+    let types: string[] | null = null;
+    void drive(h, "p-inflight").then((t) => (types = t));
+    await settle();
+    expect(tasks.admitted()).toBe(1);
+
+    app.stopSync();
+    const at = taskRequests(fetchSpy).length;
+    await vi.advanceTimersByTimeAsync(310_000);
+    await settle();
+
+    expect(types).toContain("plan_undetermined");
+    expect(taskRequests(fetchSpy).slice(at)).toEqual([]);
+    const s = h.store.getStep("p-inflight-s1")!;
+    expect(s.status).toBe("running");
+    expect(s.delegation_task_id).toBe("plan-1");
+    expect(s.retry_count).toBe(0);
+    expect(tasks.admitted()).toBe(1);
+    app.stop();
+  });
+
+  it("a re-Connect to the same relay keeps the installed adapter (#816) and its wait hears the new socket", async () => {
+    const tasks = stubRelayTasks();
+    const { app, setDelegationAdapter } = await started();
+    expect(setDelegationAdapter.mock.calls.filter((c) => c[0] != null)).toHaveLength(1);
+    const st = delegate(latestAdapter(setDelegationAdapter));
+    await settle();
+    const again = app.startSync("https://relay.test");
+    await settle();
+    await again;
+    await settle();
+
+    expect(setDelegationAdapter.mock.calls.filter((c) => c[0] != null)).toHaveLength(1);
+    expect(tasks.complete("plan-1")).toBe(1); // only the new socket is open
+    await settle();
+    expect(st.outcome).toBe("resolved");
+    expect(tasks.admitted()).toBe(1);
+    app.stopSync();
+    app.stop();
+  });
+
+  it("a stale startSync resuming after a newer one: the newer session's hooks stay in the slot", async () => {
+    const tasks = stubRelayTasks();
+    const inner = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    let holdFirstKey = true;
+    let releaseKey: () => void = () => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/.well-known/motebit.json") && holdFirstKey) {
+          holdFirstKey = false;
+          await new Promise<void>((r) => (releaseKey = r));
+        }
+        return inner(url as never, init as never);
+      }),
+    );
+    const app = new WebApp();
+    await app.init(null as unknown as HTMLCanvasElement);
+    await app.bootstrap();
+    const engine = engineOf(app).engine as unknown as { setDelegationAdapter(a: unknown): void };
+    const installs = vi.spyOn(engine, "setDelegationAdapter");
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+    });
+    const stale = app.startSync("https://relay.test"); // held at its key fetch
+    await settle();
+    const newer = app.startSync("https://relay.test");
+    await settle();
+    await newer;
+    await settle();
+    releaseKey(); // the stale session resumes after the newer one bound
+    await settle();
+    await stale.catch(() => {});
+    await settle();
+
+    expect(installs.mock.calls.filter((c) => c[0] != null)).toHaveLength(1);
+    const st = delegate(installs.mock.calls.at(-1)![0] as StepAdapter);
+    await settle();
+    expect(tasks.complete("plan-1")).toBe(1);
+    await settle();
+    expect(st.outcome).toBe("resolved");
+    app.stopSync();
+    app.stop();
   });
 });

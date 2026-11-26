@@ -24,11 +24,11 @@
  * app kernel cooperates by nulling its own reference in that hook.
  */
 
-import type { MotebitRuntime, StorageAdapters } from "@motebit/runtime";
+import type { MotebitRuntime, StorageAdapters, PlanStepTransport } from "@motebit/runtime";
 import {
   executeRemoteCommand,
   cmdSelfTest,
-  RelayDelegationAdapter,
+  sameRelay,
   verifyAgentCommandEnvelope,
 } from "@motebit/runtime";
 import { DeviceCapability } from "@motebit/sdk";
@@ -124,7 +124,48 @@ export class SpatialSyncController {
   } | null = null;
   private _lastError: string | null = null;
 
+  /**
+   * Bumped by every `connectRelay` and `disconnectRelay` (design
+   * runtime-relay-binding 4b §3.2). A connect binds the runtime's relay only
+   * while the session it took at entry is still current, so a stale startup
+   * connect to A that resumes after B is bound binds nothing.
+   */
+  private _relaySession = 0;
+
   constructor(private deps: SpatialSyncControllerDeps) {}
+
+  /**
+   * Bind the runtime's ONE delegation relay for `session`, only if it is
+   * still current: the capabilities read (`tools: false, invokeCapability:
+   * false` — spatial registers no delegation tool in its loop) and the plan
+   * steps, whose adapter the runtime builds from this binding over the
+   * given transport hooks. Spatial pins no relay key.
+   */
+  private bindRelayFor(session: number, relayUrl: string, planSteps: PlanStepTransport): void {
+    if (session !== this._relaySession) return;
+    const runtime = this.deps.getRuntime();
+    if (runtime == null) return;
+    runtime.bindRelay({
+      syncUrl: relayUrl,
+      // Read per request: a fresh token for the audience the route verifies.
+      authToken: async (audience?: TokenAudience) => {
+        const tf = this.deps.getTokenFactory();
+        return tf ? tf(audience) : "";
+      },
+      tools: false,
+      invokeCapability: false,
+      planSteps,
+    });
+  }
+
+  /** Transport hooks for a socket-less binding: frames never arrive, sends go nowhere. */
+  private socketlessPlanSteps(): PlanStepTransport {
+    return {
+      sendRaw: () => {},
+      onCustomMessage: () => () => {},
+      getExplorationDrive: () => this.deps.getRuntime()?.getPrecision().explorationDrive,
+    };
+  }
 
   /** Why sync is not running (the "error"/"disconnected" status's reason), or null. */
   get lastError(): string | null {
@@ -171,6 +212,15 @@ export class SpatialSyncController {
    */
   async connectRelay(): Promise<RelayConnectOutcome> {
     const { relayUrl, showNetwork } = this.deps.getNetworkSettings();
+    // A new connect: an older one still in flight binds nothing from here on.
+    const session = ++this._relaySession;
+    // Leave nothing bound to a relay this connect is not for — so every early
+    // return below leaves no binding (and no plan-step adapter) behind.
+    const runtimeAtEntry = this.deps.getRuntime();
+    const bound = runtimeAtEntry?.getDelegationRelay();
+    if (bound != null && (relayUrl === "" || !showNetwork || !sameRelay(bound.url, relayUrl))) {
+      runtimeAtEntry!.unbindRelay();
+    }
     if (relayUrl === "" || !showNetwork) return { ok: false, reason: "network sync is off" };
 
     this.stopRegistrationRetry();
@@ -307,19 +357,14 @@ export class SpatialSyncController {
         // every consumer below reaches the socket through this.
         let currentWs = wsAdapter;
 
-        // Wire delegation through the WebSocket (not no-op). ONE adapter for
-        // the session, following the current socket: a step in flight waits
-        // (up to 300s) for its task_result on the listeners it registered,
-        // and a refresh (every 270s) replaces the socket under it. Its
-        // listeners live here and `onRelayFrame` feeds them from whichever
-        // socket is current; bound to the submitting socket, the result was
-        // lost with it, the step timed out, and the retry submitted — and
-        // paid for — the task again (#816).
+        // Plan-step delegation through the WebSocket (design
+        // runtime-relay-binding 4b §2): the runtime builds the adapter from
+        // the binding; these are only this session's hooks. Frames reach it
+        // through this listener set, which `onRelayFrame` feeds from whichever
+        // socket is current — a refresh (every 270s) never strands a step's
+        // wait on a retired socket (#816).
         const delegationListeners = new Set<CustomMessageCallback>();
-        const delegationAdapter = new RelayDelegationAdapter({
-          syncUrl: relayUrl,
-          motebitId,
-          ...(tokenFactory != null ? { authToken: (aud: TokenAudience) => tokenFactory(aud) } : {}),
+        this.bindRelayFor(session, relayUrl, {
           sendRaw: (data: string) => currentWs.sendRaw(data),
           onCustomMessage: (cb) => {
             delegationListeners.add(cb);
@@ -329,7 +374,6 @@ export class SpatialSyncController {
           },
           getExplorationDrive: () => this.deps.getRuntime()?.getPrecision().explorationDrive,
         });
-        runtime.setDelegationAdapter(delegationAdapter);
 
         // Encrypted wrapper for outbound events, over whichever socket adapter
         // is current: an append still encrypting when a token refresh swaps
@@ -546,29 +590,13 @@ export class SpatialSyncController {
         const rt = this.deps.getRuntime();
         const tf = this.deps.getTokenFactory();
         if (rt != null && tf != null) {
-          const inner = new RelayDelegationAdapter({
-            syncUrl: relayUrl,
-            motebitId,
-            authToken: tf,
-            sendRaw: () => {},
-            onCustomMessage: () => () => {},
-            getExplorationDrive: () => this.deps.getRuntime()?.getPrecision().explorationDrive,
-          });
-          rt.setDelegationAdapter(inner);
+          this.bindRelayFor(session, relayUrl, this.socketlessPlanSteps());
         }
         return { ok: false, reason: this._lastError ?? "sync setup failed" };
       }
     } else if (runtime && tokenFactory) {
       // No private key bytes — delegation only (no encrypted sync)
-      const inner = new RelayDelegationAdapter({
-        syncUrl: relayUrl,
-        motebitId,
-        authToken: tokenFactory,
-        sendRaw: () => {},
-        onCustomMessage: () => () => {},
-        getExplorationDrive: () => this.deps.getRuntime()?.getPrecision().explorationDrive,
-      });
-      runtime.setDelegationAdapter(inner);
+      this.bindRelayFor(session, relayUrl, this.socketlessPlanSteps());
       this._lastError = "no device key: delegation only, events are not synced";
       this.setSyncStatus("disconnected");
       return { ok: false, reason: this._lastError };
@@ -658,6 +686,11 @@ export class SpatialSyncController {
    * Disconnect from the relay: stop sync, close WebSocket, deregister.
    */
   async disconnectRelay(): Promise<void> {
+    // First, synchronously: nothing of this connect reaches the relay again
+    // (the runtime removes and aborts its plan-step adapter), and a connect
+    // still in flight binds nothing (design 4b §3.2).
+    this.deps.getRuntime()?.unbindRelay();
+    this._relaySession++;
     this.stopRegistrationRetry();
     // Stop token refresh
     if (this._wsTokenRefreshTimer) {

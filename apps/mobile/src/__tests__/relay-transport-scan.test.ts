@@ -22,7 +22,12 @@
  *   - each construction must take an INLINE object literal with no spread
  *     (options held in a variable or spread in are unreadable here, so they
  *     are denied), naming `fetch: session.fetch` (HTTP adapters, delegation)
- *     or `credentialSource:` (the socket), and never `authToken:` as a value.
+ *     or `credentialSource:` (the socket), and never `authToken:` as a value;
+ *   - the plan-step transport handed to `bindRelay` (`planSteps: { ... }`):
+ *     the runtime builds the plan-step adapter from the binding (design
+ *     runtime-relay-binding 4b §2), so the app no longer constructs a
+ *     `RelayDelegationAdapter`; every `planSteps:` literal must name
+ *     `fetch: session.fetch`, and at least one must exist.
  * It does NOT see: requests made inside library packages the app calls
  * (core-identity registration, runtime's relay delegation and self-test, the
  * sync-engine's own internals — those take the session's fetch / signal at
@@ -135,18 +140,25 @@ interface Scan {
   raw: Map<string, number>;
   /** `options` is null when the construction is not handed an inline object literal. */
   adapters: Array<{ file: string; kind: string; options: string | null }>;
+  /** Every `planSteps:` option literal (null when not an inline object). */
+  planSteps: Array<{ file: string; options: string | null }>;
 }
 
 function scan(): Scan {
   const files = sourceFiles(SRC);
   const raw = new Map<string, number>();
   const adapters: Scan["adapters"] = [];
+  const planSteps: Scan["planSteps"] = [];
   for (const path of files) {
     const file = relative(SRC, path).split("\\").join("/");
     const text = code(readFileSync(path, "utf8"));
     const n = text.match(RAW)?.length ?? 0;
     if (n > 0) raw.set(file, n);
     const names = adapterNames(text);
+    for (const m of text.matchAll(/\bplanSteps\s*:\s*/g)) {
+      const open = m.index + m[0].length;
+      planSteps.push({ file, options: text[open] === "{" ? optionObject(text, open) : null });
+    }
     for (const m of text.matchAll(NEW)) {
       const kind = ADAPTER_NAME.test(m[1]!) ? m[1]! : names.get(m[1]!);
       if (kind === undefined) continue;
@@ -158,7 +170,7 @@ function scan(): Scan {
       });
     }
   }
-  return { files: files.length, raw, adapters };
+  return { files: files.length, raw, adapters, planSteps };
 }
 
 describe("relay transport scan (deny-by-default)", () => {
@@ -174,7 +186,17 @@ describe("relay transport scan (deny-by-default)", () => {
         `class reached through any other value (factory, map, Reflect), non-relay URLs\n`,
     );
     expect(result.files).toBeGreaterThan(20);
-    expect(result.adapters.length).toBeGreaterThanOrEqual(6);
+    // Five adapter constructions: the plan-step adapter left the app for the
+    // runtime (design 4b §2); its session fetch is checked on `planSteps:`.
+    expect(result.adapters.length).toBeGreaterThanOrEqual(5);
+    expect(result.planSteps.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("every plan-step transport handed to bindRelay carries the session's fetch", () => {
+    const bad = result.planSteps.filter(
+      (p) => p.options === null || !/\bfetch\s*:\s*session\.fetch\b/.test(p.options),
+    );
+    expect(bad.map((p) => `${p.file}: planSteps without fetch: session.fetch`)).toEqual([]);
   });
 
   it("every relay adapter is built on the session's fetch and per-request credentials", () => {

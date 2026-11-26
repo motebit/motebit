@@ -89,6 +89,7 @@ import { PlaintextPushRefusedError } from "@motebit/sync-engine";
 import { InMemoryEventStore } from "@motebit/event-log";
 import { SpatialSyncController } from "../sync-controller";
 import type { SpatialSyncControllerDeps } from "../sync-controller";
+import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "@motebit/runtime";
 
 const MID = "m-zz928";
 const TTL = 5 * 60_000;
@@ -128,9 +129,17 @@ let revoked: boolean;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the runtime surface connectRelay touches
 function makeRuntime(): any {
+  // The relay binding is a REAL runtime's (design runtime-relay-binding 4b §2).
+  const real = new MotebitRuntime(
+    { motebitId: MID, tickRateHz: 0 },
+    { storage: createInMemoryStorage(), renderer: new NullRenderer() },
+  );
   return {
     getToolRegistry: () => ({ list: () => [] }),
     setDelegationAdapter: vi.fn(),
+    bindRelay: (b: Parameters<MotebitRuntime["bindRelay"]>[0]) => real.bindRelay(b),
+    unbindRelay: () => real.unbindRelay(),
+    getDelegationRelay: () => real.getDelegationRelay(),
     connectSync: vi.fn(),
     startSync: vi.fn(),
     sync: { onStatusChange: vi.fn(() => () => {}), stop: vi.fn() },

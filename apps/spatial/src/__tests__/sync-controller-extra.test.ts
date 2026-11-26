@@ -5,6 +5,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // ---------------------------------------------------------------------------
 
 const mockSetDelegationAdapter = vi.fn();
+/** The runtime's ONE relay binding — spatial hands its plan-step hooks here (design 4b §2). */
+const mockBindRelay = vi.fn();
 
 const mockFetch = vi.fn();
 
@@ -137,6 +139,7 @@ beforeEach(() => {
   };
 
   mockSetDelegationAdapter.mockClear();
+  mockBindRelay.mockClear();
 });
 
 function makeRuntime() {
@@ -146,6 +149,9 @@ function makeRuntime() {
   return {
     getToolRegistry,
     setDelegationAdapter: mockSetDelegationAdapter,
+    bindRelay: mockBindRelay,
+    unbindRelay: vi.fn(),
+    getDelegationRelay: vi.fn(() => null),
     connectSync: vi.fn(),
     startSync: vi.fn(),
     sync: {
@@ -180,8 +186,16 @@ describe("SpatialSyncController runtime branches", () => {
   it("delegation-only path: runtime + tokenFactory, no privKey", async () => {
     const ctrl = new SpatialSyncController(makeDeps());
     await ctrl.connectRelay();
-    // Delegation adapter was set
-    expect(mockSetDelegationAdapter).toHaveBeenCalled();
+    // The relay is bound for the capabilities read and the plan steps
+    // (the runtime builds their adapter); no delegation tool, no taps.
+    expect(mockBindRelay).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tools: false,
+        invokeCapability: false,
+        planSteps: expect.any(Object),
+      }),
+    );
+    expect(mockSetDelegationAdapter).not.toHaveBeenCalled();
     expect(ctrl.syncStatus).toBe("disconnected");
   });
 
@@ -260,5 +274,6 @@ describe("SpatialSyncController runtime branches", () => {
     await ctrl.connectRelay();
     // No delegation set
     expect(mockSetDelegationAdapter).not.toHaveBeenCalled();
+    expect(mockBindRelay).not.toHaveBeenCalled();
   });
 });

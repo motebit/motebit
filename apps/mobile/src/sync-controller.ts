@@ -21,7 +21,6 @@ import {
   executeRemoteCommand,
   cmdSelfTest,
   servedToolNames,
-  RelayDelegationAdapter,
   getOrPinRelayKey,
   verifyAgentCommandEnvelope,
   TaskClaimCoordinator,
@@ -127,13 +126,16 @@ interface RelayAttempt {
   servingUrl: string | null;
   servingAuthToken: string | null;
   /**
-   * The runtime's delegation relay is bound ONCE per attempt — by the first
-   * sync cycle whose relay-key fetch returns. A later cycle of the same
-   * attempt never rebinds: a pin that resolves differently mid-attempt
-   * (first fetch failed, a rotation, a mismatch) cannot change the binding
-   * generation and deny a pending approval. The next attempt picks it up.
+   * The relay key the attempt's FIRST bind used (undefined: none pinned),
+   * set by the first sync cycle whose relay-key fetch returns. Every later
+   * cycle of the attempt rebinds — so the runtime's plan-step adapter hears
+   * the rebuilt socket (design runtime-relay-binding 4b §2) — but with THIS
+   * key: a pin that resolves differently mid-attempt (first fetch failed, a
+   * rotation, a mismatch) cannot change the binding generation, deny a
+   * pending approval or abort an in-flight plan step. The next attempt
+   * picks it up.
    */
-  delegationBound: boolean;
+  boundRelayKey: { key: string | undefined } | null;
 }
 
 export class MobileSyncController {
@@ -191,7 +193,7 @@ export class MobileSyncController {
       serving: false,
       servingUrl: null,
       servingAuthToken: null,
-      delegationBound: false,
+      boundRelayKey: null,
     };
     session.own(() => {
       attempt.taskClaims.dispose();
@@ -226,9 +228,9 @@ export class MobileSyncController {
   }
 
   private dropDelegation(): void {
-    const runtime = this.deps.getRuntime();
-    runtime?.unbindRelay();
-    runtime?.setDelegationAdapter(undefined);
+    // Unbinding removes and aborts the runtime-owned plan-step adapter too
+    // (design 4b §2): nothing of this attempt reaches its relay again.
+    this.deps.getRuntime()?.unbindRelay();
   }
 
   /**
@@ -836,24 +838,8 @@ export class MobileSyncController {
         })();
       });
 
-      // Wire delegation adapter so PlanEngine can delegate steps to capable devices
       const runtime = this.deps.getRuntime();
       if (runtime) {
-        // A per-audience provider: the adapter submits (`task:submit`) and
-        // polls (`task:query`). The static `sync` token failed both (#827).
-        const delegationAdapter = new RelayDelegationAdapter({
-          syncUrl,
-          motebitId,
-          authToken: (audience: TokenAudience) => attempt.mint(audience),
-          fetch: session.fetch,
-          sendRaw: (data: string) => {
-            if (session.live) wsAdapter.sendRaw(data);
-          },
-          onCustomMessage: (cb) => wsAdapter.onCustomMessage(cb),
-          getExplorationDrive: () => this.deps.getRuntime()?.getPrecision().explorationDrive,
-        });
-        runtime.setDelegationAdapter(delegationAdapter);
-
         // Enable interactive delegation — lets the AI transparently delegate
         // tasks to remote agents during conversation. Resolve the PINNED
         // relay key (TOFU) via AsyncStorage so a paid P2P delegation derives
@@ -869,28 +855,44 @@ export class MobileSyncController {
             fetchImpl: session.fetch,
           }),
         );
-        // Bind the runtime's ONE delegation relay, once per attempt (see
-        // `RelayAttempt.delegationBound`). `session.run` above already
-        // refuses to continue a disposed attempt, so a stale bind cannot land.
-        if (!attempt.delegationBound) {
-          attempt.delegationBound = true;
-          runtime.bindRelay({
-            syncUrl,
-            // Honor the audience the runtime asks for — `task:submit` to
-            // submit, `task:query` to poll, `market:listing` for the P2P
-            // pre-flight. A closure that ignored it sent `task:submit` to all
-            // three, and the poll and pre-flight were refused (#827).
-            authToken: (audience?: TokenAudience) => attempt.mint(audience ?? "task:submit"),
-            ...(pinnedRelayKey != null ? { relayPublicKey: pinnedRelayKey } : {}),
-            // Forward the cold-start opt-in as a LIVE getter (reads the in-memory
-            // mirror of MobileSettings.coldStartOptIn) so the Governance toggle
-            // governs chat-driven (delegate_to_agent) P2P delegation — parity
-            // with the web fix (d6cab601).
-            acknowledgeNoHistoryRisk: () => loadColdStartOptIn(),
-            tools: true,
-            invokeCapability: false,
-          });
+        // Bind the runtime's ONE delegation relay on EVERY socket rebuild of
+        // the attempt, with the key of its first bind (see
+        // `RelayAttempt.boundRelayKey`): the generation stays, so the runtime
+        // keeps its plan-step adapter and swaps in this socket's hooks (a
+        // token-expiry reconnect feeds a step's wait from the new socket).
+        // `session.run` above already refuses to continue a disposed
+        // attempt, so a stale bind cannot land.
+        if (attempt.boundRelayKey == null) {
+          attempt.boundRelayKey = { key: pinnedRelayKey ?? undefined };
         }
+        const relayKey = attempt.boundRelayKey.key;
+        runtime.bindRelay({
+          syncUrl,
+          // Honor the audience the runtime asks for — `task:submit` to
+          // submit, `task:query` to poll, `market:listing` for the P2P
+          // pre-flight. A closure that ignored it sent `task:submit` to all
+          // three, and the poll and pre-flight were refused (#827).
+          authToken: (audience?: TokenAudience) => attempt.mint(audience ?? "task:submit"),
+          ...(relayKey != null ? { relayPublicKey: relayKey } : {}),
+          // Forward the cold-start opt-in as a LIVE getter (reads the in-memory
+          // mirror of MobileSettings.coldStartOptIn) so the Governance toggle
+          // governs chat-driven (delegate_to_agent) P2P delegation — parity
+          // with the web fix (d6cab601).
+          acknowledgeNoHistoryRisk: () => loadColdStartOptIn(),
+          tools: true,
+          invokeCapability: false,
+          // Plan steps delegate through this binding (design 4b §2): the
+          // runtime builds their adapter; these are only this socket's
+          // hooks, with the session's kill-switch fetch.
+          planSteps: {
+            fetch: session.fetch,
+            sendRaw: (data: string) => {
+              if (session.live) wsAdapter.sendRaw(data);
+            },
+            onCustomMessage: (cb) => wsAdapter.onCustomMessage(cb),
+            getExplorationDrive: () => this.deps.getRuntime()?.getPrecision().explorationDrive,
+          },
+        });
 
         // Store serving state
         attempt.servingUrl = syncUrl;
