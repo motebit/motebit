@@ -255,6 +255,7 @@ import type {
   PlanChunk,
   StepDelegationAdapter,
   CollaborativeDelegationAdapter,
+  HeldPlanStep,
 } from "@motebit/planner";
 import type { PlanStoreAdapter } from "@motebit/planner";
 import type { DeviceCapability } from "@motebit/sdk";
@@ -284,6 +285,7 @@ import {
   type RelayBindingSnapshot,
 } from "./relay-binding.js";
 import { verifyGrantForTurn, grantDelegateIs, isProducedGrant } from "./grant-verifier.js";
+import { PlanStepAdapterOwner, type PollingPlanStepOptions } from "./plan-step-adapter.js";
 import { createMoneyCapabilityAuthority, MoneyDecisionLedger } from "./money-capability.js";
 import type { MoneyCapability } from "./money-capability.js";
 import type { GrantPresenterIdentity } from "./grant-verifier.js";
@@ -755,6 +757,13 @@ export class MotebitRuntime {
   private externalToolSources = new Map<string, string[]>();
   private planStore: PlanStoreAdapter;
   private planEngine: PlanEngine;
+  /**
+   * The runtime-owned plan-step adapter, built from the binding by
+   * `bindRelay` and aborted by `unbindRelay` / a new generation (design 4b
+   * §2; `plan-step-adapter.ts`). Holds an accessor to the binding, never a
+   * relay of its own.
+   */
+  private _planStepAdapter!: PlanStepAdapterOwner;
   private _localCapabilities: DeviceCapability[] = [];
   private taskRouter: TaskRouter | null;
   private streaming!: StreamingManager;
@@ -1214,6 +1223,11 @@ export class MotebitRuntime {
     this.planStore = adapters.storage.planStore ?? new InMemoryPlanStore();
     this.planEngine = new PlanEngine(this.planStore);
     this.planEngine.setLocalMotebitId(this.motebitId);
+    this._planStepAdapter = new PlanStepAdapterOwner({
+      motebitId: this.motebitId,
+      getBinding: () => this._relayBinding,
+      install: (adapter) => this.planEngine.setDelegationAdapter(adapter),
+    });
 
     // Intelligence gradient
     this.gradientStore = adapters.storage.gradientStore ?? new InMemoryGradientStore();
@@ -2310,9 +2324,44 @@ export class MotebitRuntime {
     this.planEngine.setLocalCapabilities(caps);
   }
 
-  /** Set (or, with `undefined`, clear) the PlanEngine's step-delegation adapter. */
+  /**
+   * Set (or, with `undefined`, clear) the PlanEngine's step-delegation
+   * adapter — a NON-relay adapter only (a test double, collaborative,
+   * sovereign): one that reports a `relayIdentity` is refused, because a
+   * relay plan-step adapter is built by `bindRelay` from the binding (design
+   * 4b §2; `check-runtime-single-relay-binding`). A runtime-owned adapter
+   * installed now is aborted and forgotten first.
+   */
   setDelegationAdapter(adapter: StepDelegationAdapter | undefined): void {
+    if (adapter != null && adapter.relayIdentity != null) {
+      throw new Error(
+        "setDelegationAdapter takes a non-relay adapter only: a relay plan-step adapter is built by bindRelay({ planSteps }) or createPollingDelegationAdapter()",
+      );
+    }
+    this._planStepAdapter.release();
     this.planEngine.setDelegationAdapter(adapter);
+  }
+
+  /**
+   * `delegate --plan`'s HTTP-polling plan-step adapter, built from the
+   * binding (design 4b §3.4): it reads the relay URL and token from the
+   * current snapshot per request, mints its submit token per submission,
+   * reports the binding's relay identity, sends every request through an
+   * abortable fetch, and is installed as the runtime-owned adapter — so
+   * `unbindRelay` or a new generation aborts it. Null (nothing installed)
+   * while unbound or when the relay URL cannot be pinned.
+   */
+  createPollingDelegationAdapter(opts: PollingPlanStepOptions = {}): StepDelegationAdapter | null {
+    return this._planStepAdapter.installPolling(opts);
+  }
+
+  /**
+   * The owner's read-only view of held delegated plan steps: which relay
+   * each was submitted to, since when, and whether it can settle through the
+   * adapter installed now (design 4b §3.3). Writes nothing.
+   */
+  listHeldPlanSteps(): HeldPlanStep[] {
+    return this.planEngine.listHeldSteps(this.motebitId);
   }
 
   /**
@@ -2322,24 +2371,28 @@ export class MotebitRuntime {
    * DISABLED (#887): throws `SovereignPayForwardDisabledError` before any
    * discovery or payment while `SOVEREIGN_PAY_FORWARD_ENABLED` is false —
    * see `sovereign-pay-forward-gate.ts`.
+   *
+   * Takes no URL (design 4b §3.6): it discovers through the BOUND relay,
+   * with the binding's token source, so it cannot point elsewhere. Null
+   * while unbound.
    */
-  createSovereignDelegationAdapter(
-    discoveryUrl: string,
-    opts?: {
-      deviceId?: string;
-      routingStrategy?: "cost" | "quality" | "balanced";
-      maxRetries?: number;
-      authToken?: string | ((audience?: TokenAudience) => Promise<string>);
-      onDelegationFailure?: (
-        step: import("@motebit/sdk").PlanStep,
-        attempt: number,
-        error: string,
-        failedAgentId?: string,
-      ) => void;
-    },
-  ): StepDelegationAdapter | null {
+  createSovereignDelegationAdapter(opts?: {
+    deviceId?: string;
+    routingStrategy?: "cost" | "quality" | "balanced";
+    maxRetries?: number;
+    onDelegationFailure?: (
+      step: import("@motebit/sdk").PlanStep,
+      attempt: number,
+      error: string,
+      failedAgentId?: string,
+    ) => void;
+  }): StepDelegationAdapter | null {
     if (!SOVEREIGN_PAY_FORWARD_ENABLED) throw new SovereignPayForwardDisabledError();
     if (!this._signingKeys || !this._solanaWallet) return null;
+    const binding = this._relayBinding;
+    if (binding == null) return null;
+    const discoveryUrl = binding.syncUrl;
+    const bindingToken = binding.authToken;
 
     const signingKeys = this._signingKeys;
     const solanaWallet = this._solanaWallet;
@@ -2379,7 +2432,7 @@ export class MotebitRuntime {
         resolve: (taskId: string) => this._paidIntentLedger.resolve(taskId),
       },
       logger: this._logger,
-      authToken: opts?.authToken,
+      authToken: (audience?: TokenAudience) => bindingToken(audience ?? "market:query"),
       routingStrategy: opts?.routingStrategy,
       maxRetries: opts?.maxRetries,
       onDelegationFailure: opts?.onDelegationFailure,
@@ -2407,6 +2460,9 @@ export class MotebitRuntime {
 
     let adapter: StepDelegationAdapter | undefined;
     return {
+      // Not a relay adapter: it pays before it submits, so it settles no
+      // held step (design 4b §2).
+      relayIdentity: null,
       async delegateStep(...args) {
         if (!adapter) {
           const mod = await import("@motebit/planner");
@@ -6679,12 +6735,16 @@ export class MotebitRuntime {
    */
   bindRelay(binding: RelayBinding): void {
     if (startsNewGeneration(this._relayBinding, binding)) this._relayGeneration++;
-    this._relayBinding = Object.freeze({ ...binding, generation: this._relayGeneration });
+    const snapshot = Object.freeze({ ...binding, generation: this._relayGeneration });
+    this._relayBinding = snapshot;
     if (binding.tools) {
       this.interactiveDelegation.registerDelegationTools(this.delegationToolConfig());
     } else {
       this.interactiveDelegation.unregister();
     }
+    // The plan-step adapter follows the binding: kept (hooks swapped) within
+    // a generation, removed and aborted on a new one or without planSteps.
+    this._planStepAdapter.onBind(snapshot);
   }
 
   /**
@@ -6699,6 +6759,7 @@ export class MotebitRuntime {
       this._relayGeneration++;
     }
     this.interactiveDelegation.unregister();
+    this._planStepAdapter.onUnbind();
   }
 
   /**

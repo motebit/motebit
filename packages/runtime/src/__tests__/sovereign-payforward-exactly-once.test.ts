@@ -179,7 +179,14 @@ describe("#887 runtime pay-forward — confirmation + durable ledger are wired",
       const toolCalls: string[] = [];
       stubNetwork(toolCalls, sessionDelayMs);
 
-      const sovereign = runtime.createSovereignDelegationAdapter("https://relay.test")!;
+      // It discovers through the bound relay (design 4b §3.6: no URL argument).
+      runtime.bindRelay({
+        syncUrl: "https://relay.test",
+        authToken: async () => "",
+        tools: false,
+        invokeCapability: false,
+      });
+      const sovereign = runtime.createSovereignDelegationAdapter()!;
       expect(sovereign).not.toBeNull();
 
       await expect(sovereign.delegateStep(step(), timeoutMs)).rejects.toThrow(
