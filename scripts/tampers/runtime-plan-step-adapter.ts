@@ -368,12 +368,12 @@ const TAMPERS: TamperEntry[] = [
     red: `${UNBIND} a same-generation bind without planSteps removes and aborts the adapter`,
   },
   {
-    name: "an unpinnable relay gets a plan-step adapter",
+    name: "an unpinnable relay gets a plan-step adapter (identified by its raw URL)",
     edits: [
       {
         file: OWNER,
-        from: "    // An unpinnable relay gets no plan-step adapter at all.\n    if (identity == null) return;\n",
-        to: "",
+        from: "    const identity = relayIdentityOf(snapshot);\n    // An unpinnable relay gets no plan-step adapter at all.\n    if (identity == null) return;\n",
+        to: "    const identity = relayIdentityOf(snapshot) ?? { pinKey: snapshot.syncUrl, publicKey: null };\n",
       },
     ],
     pkg: "@motebit/runtime",
@@ -450,8 +450,10 @@ const TAMPERS: TamperEntry[] = [
       },
     ],
     pkg: "@motebit/web",
-    test: T_WEB,
-    red: `${WEB4B} a stale startSync resuming after a newer one: the newer session's hooks stay in the slot`,
+    // The stale-hooks test in T_WEB holds the first key fetch, which does not
+    // isolate this guard; the switch test holds A's key fetch past Connect B.
+    test: "src/__tests__/relay-binding-switch.test.ts",
+    red: "web relay switch (Connect A, Disconnect, Connect B) Connect B while Connect A is still fetching A's key: everything stays on B",
   },
 
   // ── mobile ──
@@ -613,8 +615,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: GATE,
-        from: "        if (member != null) {\n          violations.push(",
-        to: "        if (member != null && false) {\n          violations.push(",
+        from: 'm.name.getText(sf) === "delegateStep")',
+        to: 'm.name.getText(sf) === "delegateStepRenamed")',
       },
     ],
     test: T_GATE,
