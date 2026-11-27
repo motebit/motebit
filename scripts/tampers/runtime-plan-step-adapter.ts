@@ -111,7 +111,7 @@ const GATE4B_R2 =
   "check-runtime-single-relay-binding 4b r2: A3 covers packages/; A8 a PlanEngine's setDelegationAdapter";
 
 const MAY_POST_BEFORE =
-  "          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n          const hadRow";
+  "          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            // A Pending step held here (its row names another relay, or\n            // cannot be read) keeps its goal blocked like a Running one.\n            if (step.status === StepStatus.Pending) this.holdUnsubmitted(step.step_id, Date.now());\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n          const hadRow";
 const MAY_POST_AFTER =
   "          // aborted, so it sends nothing).\n          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n";
 
