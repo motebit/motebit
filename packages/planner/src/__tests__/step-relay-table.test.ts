@@ -30,7 +30,7 @@ import type {
   SensitivityCleared,
 } from "@motebit/sdk";
 import type { MotebitLoopDependencies } from "@motebit/ai-core";
-import { PlanEngine } from "../plan-engine.js";
+import { PlanEngine, STEP_RELAY_NOT_RECORDED, describeHeldPlanStep } from "../plan-engine.js";
 import type { PlanChunk, StepDelegationAdapter } from "../plan-engine.js";
 import { InMemoryPlanStore } from "../types.js";
 import {
@@ -262,7 +262,8 @@ describe("held steps across a rebind (submitted at A, now bound to B)", () => {
     expect(view[0]!.step.step_id).toBe("s1");
     expect(view[0]!.relay).toEqual({ pinKey: "relay-a.invalid", publicKey: null });
     expect(view[0]!.since).toBe(before!.started_at);
-    expect(view[0]!.boundElsewhere).toBe(true);
+    expect(view[0]!.reason).toBe("held_elsewhere");
+    expect(view[0]!.pinKey).toBe("relay-a.invalid");
     expect(store.getStep("s1")).toEqual(before);
     expect(store.getPlan(PLAN)!.status).toBe(PlanStatus.Active);
   });
@@ -608,68 +609,156 @@ describe("the row and the Running transition are never split the wrong way (F4a)
     expect(store.getStep("s1")!.status).toBe(StepStatus.Completed);
     expect(engine.getStepRelay("s1")?.recorded_at).toBe(1); // never rewritten
   });
+});
 
-  it("a row that cannot be written: nothing is submitted, the step is not Running, and its plan is held, not failed", async () => {
-    const store = planStore([mkStep("s1", 0)]);
+/** Records every step update that leaves a Pending step with a `started_at`. */
+function watchPendingStartedAt(store: InMemoryPlanStore): string[] {
+  const bad: string[] = [];
+  const update = store.updateStep.bind(store);
+  store.updateStep = (id, u) => {
+    update(id, u);
+    const s = store.getStep(id);
+    if (s?.status === StepStatus.Pending && "started_at" in u && u.started_at != null) {
+      bad.push(id);
+    }
+  };
+  return bad;
+}
+
+describe("D1: a step whose relay row cannot be written fails before it is sent", () => {
+  function failingWrites(store: InMemoryPlanStore): void {
     (store as unknown as { startStepUnderRelay: unknown }).startStepUnderRelay = () => {
       throw new Error("disk full");
     };
     store.recordStepRelay = () => {
       throw new Error("disk full");
     };
+  }
+
+  it("both writes fail: zero submits; the step and its plan fail; no unknown paid outcome", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    failingWrites(store);
     const a = new Relay("relay-a.invalid", "complete");
     const engine = engineOn(store, a);
 
     const chunks = await collect(engine.executePlan(PLAN, deps));
 
-    expect(a.submits).toEqual([]); // zero POSTs
-    expect(store.getStep("s1")!.status).toBe(StepStatus.Pending);
-    expect(engine.getStepRelay("s1")).toBeNull();
+    expect(a.submits).toEqual([]);
+    expect(store.getStep("s1")!.status).toBe(StepStatus.Failed);
+    expect(store.getStep("s1")!.error_message).toBe(STEP_RELAY_NOT_RECORDED);
+    expect(store.getPlan(PLAN)!.status).toBe(PlanStatus.Failed);
+    const types = chunks.map((c) => c.type);
+    expect(types).toContain("plan_failed");
+    expect(types).not.toContain("step_started");
+    expect(types).not.toContain("plan_undetermined");
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)).toBeNull();
+  });
+
+  it("an optional step whose row cannot be written is failed and skipped; the plan goes on", async () => {
+    const store = planStore([mkStep("s1", 0, { optional: true })]);
+    failingWrites(store);
+    const a = new Relay("relay-a.invalid", "complete");
+
+    await collect(engineOn(store, a).executePlan(PLAN, deps));
+
+    expect(a.submits).toEqual([]);
+    expect(store.getStep("s1")!.status).toBe(StepStatus.Skipped);
+    expect(store.getStep("s1")!.error_message).toBe(STEP_RELAY_NOT_RECORDED);
+  });
+
+  it("the read-back throws after the atomic write landed: nothing sent, no failure written; the Running step blocks its goal", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    let landed = false;
+    (store as unknown as { startStepUnderRelay: unknown }).startStepUnderRelay = (
+      id: string,
+      u: Partial<PlanStep>,
+      r: { step_id: string; pin_key: string; public_key: string | null; recorded_at: number },
+    ) => {
+      store.recordStepRelay(r);
+      store.updateStep(id, u);
+      landed = true;
+    };
+    const read = store.getStepRelay.bind(store);
+    store.getStepRelay = (id) => {
+      if (landed) throw new Error("io error");
+      return read(id);
+    };
+    const a = new Relay("relay-a.invalid", "complete");
+    const engine = engineOn(store, a);
+
+    const chunks = await collect(engine.executePlan(PLAN, deps));
+
+    expect(a.submits).toEqual([]);
     expect(chunks.map((c) => c.type)).toContain("plan_undetermined");
-    expect(chunks.map((c) => c.type)).not.toContain("step_started");
-    // Held, not failed: the plan stays Active, so a runner resumes it.
+    expect(store.getStep("s1")!.status).toBe(StepStatus.Running);
+    expect(store.getStep("s1")!.error_message).toBeNull();
     expect(store.getPlan(PLAN)!.status).toBe(PlanStatus.Active);
-  });
-});
-
-describe("a Pending step held before its first submission keeps its goal blocked (4b F1)", () => {
-  function failingRows(store: InMemoryPlanStore): void {
-    store.recordStepRelay = () => {
-      throw new Error("disk full");
-    };
-  }
-
-  it("the row-write hold is durable: a fresh engine on the same store still blocks the goal", async () => {
-    const store = planStore([mkStep("s1", 0)]);
-    failingRows(store);
-    await collect(
-      engineOn(store, new Relay("relay-a.invalid", "complete")).executePlan(PLAN, deps),
-    );
-
-    // A restarted process: a new engine, nothing in memory.
-    const fresh = engineOn(store, new Relay("relay-a.invalid", "complete"));
-    expect(fresh.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
-    await expect(
-      fresh.createPlan(GOAL, MOTE, { goalPrompt: "again" }, deps),
-    ).rejects.toBeInstanceOf(DelegationUndeterminedError);
-  });
-
-  it("when the step cannot be marked either, this process still blocks the goal", async () => {
-    const store = planStore([mkStep("s1", 0)]);
-    failingRows(store);
-    const update = store.updateStep.bind(store);
-    store.updateStep = (id, u) => {
-      if (u.status === undefined && u.started_at != null) throw new Error("disk full");
-      update(id, u);
-    };
-    const engine = engineOn(store, new Relay("relay-a.invalid", "complete"));
-    await collect(engine.executePlan(PLAN, deps));
-
-    expect(store.getStep("s1")!.started_at).toBeNull();
     expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
   });
 
-  it("a Pending step with a row (its Running write did not land) blocks the goal, then is submitted once on resume", async () => {
+  it("the step's status cannot be read after a failed row write: held, not failed, nothing sent", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    let armed = false;
+    store.recordStepRelay = () => {
+      armed = true;
+      throw new Error("disk full");
+    };
+    const get = store.getStep.bind(store);
+    store.getStep = (id) => {
+      if (armed) {
+        armed = false;
+        throw new Error("io error");
+      }
+      return get(id);
+    };
+    const a = new Relay("relay-a.invalid", "complete");
+
+    const chunks = await collect(engineOn(store, a).executePlan(PLAN, deps));
+
+    expect(a.submits).toEqual([]);
+    expect(chunks.map((c) => c.type)).toContain("plan_undetermined");
+    expect(get("s1")!.status).toBe(StepStatus.Pending);
+    expect(get("s1")!.error_message).toBeNull();
+  });
+
+  it("no started_at is ever written on a Pending step (row failure, another relay's row, no adapter)", async () => {
+    // Row write failure.
+    const s1 = planStore([mkStep("s1", 0)]);
+    failingWrites(s1);
+    const bad1 = watchPendingStartedAt(s1);
+    await collect(engineOn(s1, new Relay("relay-a.invalid", "complete")).executePlan(PLAN, deps));
+    // A Pending step whose row names another relay.
+    const s2 = planStore([mkStep("s1", 0)]);
+    s2.recordStepRelay({
+      step_id: "s1",
+      pin_key: "relay-b.invalid",
+      public_key: null,
+      recorded_at: 1,
+    });
+    const bad2 = watchPendingStartedAt(s2);
+    await collect(engineOn(s2, new Relay("relay-a.invalid", "complete")).executePlan(PLAN, deps));
+    // A Pending step with a row and no adapter installed.
+    const s3 = planStore([mkStep("s1", 0)]);
+    s3.recordStepRelay({
+      step_id: "s1",
+      pin_key: "relay-a.invalid",
+      public_key: null,
+      recorded_at: 1,
+    });
+    const bad3 = watchPendingStartedAt(s3);
+    const e3 = new PlanEngine(s3, {
+      localCapabilities: [],
+      enableReflection: false,
+      driverLocks: new PlanDriverLocks(),
+    });
+    await collect(e3.executePlan(PLAN, deps));
+
+    expect([...bad1, ...bad2, ...bad3]).toEqual([]);
+    expect(s2.getStep("s1")!.started_at).toBeNull();
+    expect(s3.getStep("s1")!.started_at).toBeNull();
+  });
+
+  it("a Pending step with a row does not block its goal, and on resume it is submitted once, to its relay", async () => {
     const store = planStore([mkStep("s1", 0)]);
     store.recordStepRelay({
       step_id: "s1",
@@ -680,29 +769,129 @@ describe("a Pending step held before its first submission keeps its goal blocked
     const a = new Relay("relay-a.invalid", "complete");
     const engine = engineOn(store, a);
 
-    expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)).toBeNull();
     await collect(engine.resumePlan(PLAN, deps));
     expect(a.submits).toEqual([planStepIdempotencyKey({ plan_id: PLAN, step_id: "s1" }, 0)]);
-    expect(engine.findUnresolvedDelegation(GOAL, MOTE)).toBeNull();
   });
 
-  it("an unreadable row fails closed: a Pending delegated step is not submitted and blocks its goal", async () => {
-    const store = planStore([mkStep("s1", 0)]);
-    store.getStepRelay = () => {
+  it("an unreadable row fails closed: a Pending step is never sent; a Running one blocks its goal", async () => {
+    const pending = planStore([mkStep("s1", 0)]);
+    pending.getStepRelay = () => {
       throw new Error("io error");
     };
     const a = new Relay("relay-a.invalid", "complete");
-    const engine = engineOn(store, a);
-
-    expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
-    await collect(engine.executePlan(PLAN, deps));
+    await collect(engineOn(pending, a).executePlan(PLAN, deps));
     expect(a.submits).toEqual([]);
-    expect(store.getStep("s1")!.status).toBe(StepStatus.Pending);
+    expect(pending.getStep("s1")!.status).toBe(StepStatus.Pending);
+
+    // A Running step with a row this device cannot read, and the capability
+    // now local: it still blocks (it may have been paid for).
+    const running = planStore([
+      mkStep("s1", 0, { status: StepStatus.Running, started_at: 5, required_capabilities: [] }),
+    ]);
+    running.getStepRelay = () => {
+      throw new Error("io error");
+    };
+    expect(engineOn(running, a).findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
   });
 
   it("an Active plan with no held step does not block its goal (regression guard)", () => {
     const store = planStore([mkStep("s1", 0)]);
     const engine = engineOn(store, new Relay("relay-a.invalid", "complete"));
     expect(engine.findUnresolvedDelegation(GOAL, MOTE)).toBeNull();
+  });
+});
+
+describe("A1: the owner's held-step view", () => {
+  function viewOf(steps: PlanStep[], prep?: (s: InMemoryPlanStore) => void) {
+    const store = planStore(steps);
+    prep?.(store);
+    return engineOn(store, new Relay("relay-a.invalid", "complete")).listHeldSteps(MOTE);
+  }
+  const row = (id: string, pin: string) => ({
+    step_id: id,
+    pin_key: pin,
+    public_key: null,
+    recorded_at: 1,
+  });
+
+  it("a Running delegated step with no row: no relay recorded, since its started_at", () => {
+    const v = viewOf([mkStep("s1", 0, { status: StepStatus.Running, started_at: 7 })]);
+    expect(v.map((h) => [h.step.step_id, h.reason, h.pinKey, h.since])).toEqual([
+      ["s1", "no_relay_recorded", null, 7],
+    ]);
+  });
+
+  it("a Running step whose row names another relay: held elsewhere, with that pin key", () => {
+    const v = viewOf([mkStep("s1", 0, { status: StepStatus.Running, started_at: 7 })], (s) =>
+      s.recordStepRelay(row("s1", "relay-b.invalid")),
+    );
+    expect(v.map((h) => [h.reason, h.pinKey, h.since, h.plan.plan_id])).toEqual([
+      ["held_elsewhere", "relay-b.invalid", 7, PLAN],
+    ]);
+  });
+
+  it("a Running delegated step whose row is unreadable: unreadable", () => {
+    const v = viewOf([mkStep("s1", 0, { status: StepStatus.Running, started_at: 7 })], (s) => {
+      s.getStepRelay = () => {
+        throw new Error("io error");
+      };
+    });
+    expect(v.map((h) => [h.reason, h.pinKey, h.since])).toEqual([["unreadable", null, 7]]);
+  });
+
+  it("a Pending step whose row names another relay: not yet submitted, since its updated_at", () => {
+    const v = viewOf([mkStep("s1", 0, { updated_at: 9 })], (s) =>
+      s.recordStepRelay(row("s1", "relay-b.invalid")),
+    );
+    expect(v.map((h) => [h.reason, h.pinKey, h.since])).toEqual([
+      ["not_yet_submitted", "relay-b.invalid", 9],
+    ]);
+  });
+
+  it("a Pending delegated step whose row is unreadable: unreadable, since its updated_at", () => {
+    const v = viewOf([mkStep("s1", 0, { updated_at: 9 })], (s) => {
+      s.getStepRelay = () => {
+        throw new Error("io error");
+      };
+    });
+    expect(v.map((h) => [h.reason, h.since])).toEqual([["unreadable", 9]]);
+  });
+
+  it("steps bound to the current relay, Pending steps with no row, and finished steps are not listed", () => {
+    const v = viewOf(
+      [
+        mkStep("s1", 0, { status: StepStatus.Running, started_at: 7 }),
+        mkStep("s2", 1),
+        mkStep("s3", 2),
+        mkStep("s4", 3, { status: StepStatus.Completed }),
+      ],
+      (s) => {
+        s.recordStepRelay(row("s1", "relay-a.invalid"));
+        s.recordStepRelay(row("s3", "relay-a.invalid"));
+        s.recordStepRelay(row("s4", "relay-b.invalid"));
+      },
+    );
+    expect(v).toEqual([]);
+  });
+
+  it("the owner's words name the relay and offer no action that ends a step", () => {
+    const base = viewOf([mkStep("s1", 0, { status: StepStatus.Running, started_at: 7 })], (s) =>
+      s.recordStepRelay(row("s1", "relay-b.invalid")),
+    )[0]!;
+    const reasons = [
+      "held_elsewhere",
+      "not_yet_submitted",
+      "no_relay_recorded",
+      "unreadable",
+    ] as const;
+    for (const reason of reasons) {
+      const { status, guidance } = describeHeldPlanStep({ ...base, reason });
+      expect(`${status} ${guidance}`).not.toMatch(
+        /abandon|cancel|discard|delete|retry|end the step/i,
+      );
+      expect(guidance).toMatch(/^Waiting for/);
+    }
+    expect(describeHeldPlanStep(base).guidance).toContain("reconnect relay relay-b.invalid");
   });
 });

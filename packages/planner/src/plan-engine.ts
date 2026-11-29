@@ -127,16 +127,60 @@ export interface StepDelegationAdapter {
  */
 export const DEFAULT_RESUBMIT_WINDOW_MS = 20 * 60 * 60 * 1000;
 
+/**
+ * Why a delegated step is held in the owner's view (`listHeldSteps`):
+ * - `held_elsewhere`: Running, submitted to a relay other than the one bound now;
+ * - `no_relay_recorded`: Running, with no relay row (synced, or from before the table);
+ * - `unreadable`: its relay row could not be read (Running or Pending);
+ * - `not_yet_submitted`: Pending, its row names a relay other than the one bound now.
+ */
+export type HeldPlanStepReason =
+  "held_elsewhere" | "no_relay_recorded" | "unreadable" | "not_yet_submitted";
+
 /** One held delegated step, as the owner's read-only view shows it (`listHeldSteps`). */
 export interface HeldPlanStep {
   plan: Plan;
   step: PlanStep;
-  /** The relay it was submitted to; null when none was recorded. */
+  reason: HeldPlanStepReason;
+  /** The relay its row names; null when there is no row or it is unreadable. */
   relay: PlanStepRelayIdentity | null;
-  /** When its first submission there started; null when no row. */
+  /** `relay.pinKey`, or null. */
+  pinKey: string | null;
+  /** Since when: `started_at` for a Running step, `updated_at` for a Pending one. */
   since: number | null;
-  /** True when it cannot settle through the adapter installed now. */
-  boundElsewhere: boolean;
+}
+
+/**
+ * The owner's words for a held step: what it is, and the honest guidance.
+ * Guidance never offers an action that ends a step (owner abandon is
+ * deferred, design 4b §5); it says only what the step is waiting for.
+ */
+export function describeHeldPlanStep(h: HeldPlanStep): { status: string; guidance: string } {
+  const pin = h.pinKey ?? "unknown";
+  switch (h.reason) {
+    case "held_elsewhere":
+      return {
+        status: `Submitted to relay ${pin}, not the relay connected now`,
+        guidance: `Waiting for this relay: reconnect relay ${pin} to settle it.`,
+      };
+    case "not_yet_submitted":
+      return {
+        status: `Not yet submitted; recorded for relay ${pin}`,
+        guidance: `Waiting for this relay: reconnect relay ${pin} to send it.`,
+      };
+    case "no_relay_recorded":
+      return {
+        status: "No relay was recorded for it on this device",
+        guidance:
+          "Waiting for its result: it settles at the relay it was submitted to, and arrives here by sync.",
+      };
+    case "unreadable":
+      return {
+        status: "Its relay record could not be read",
+        guidance:
+          "Waiting for its relay record: it stays held, and is never sent, until it can be read.",
+      };
+  }
 }
 
 export interface PlanEngineConfig {
@@ -164,6 +208,13 @@ export interface PlanEngineConfig {
 /** A step relay row the store could not read (`PlanEngine.readStepRelay`). */
 const UNREADABLE_ROW: unique symbol = Symbol("unreadable step relay row");
 
+/** What a first submission's row write left on record (`PlanEngine.afterRowWrite`). */
+type RowWriteOutcome = "started" | "not_written" | "uncertain";
+
+/** The error a step fails with when its relay row could not be written (D1). */
+export const STEP_RELAY_NOT_RECORDED =
+  "The relay this step would be sent to could not be recorded, so it was not sent";
+
 export class PlanEngine {
   private _isExecuting = false;
   private _timeline: ExecutionTimelineEntry[] = [];
@@ -177,14 +228,6 @@ export class PlanEngine {
    * held step with no row is never resubmitted or polled.
    */
   private readonly _stepRelays = new Map<string, PlanStepRelayRecord>();
-
-  /**
-   * Steps this engine held before their first submission because their
-   * relay row could not be written (`holdUnsubmitted`). The durable signal
-   * is the step's `started_at` on a Pending step; this set is the
-   * in-process fallback for a store that cannot write that either.
-   */
-  private readonly _heldUnsubmitted = new Set<string>();
 
   /**
    * The relay a step was submitted to, or null. A read error also reads as
@@ -219,26 +262,6 @@ export class PlanEngine {
     return this.readStepRelay(stepId) != null;
   }
 
-  /**
-   * Hold a Pending delegated step before its first submission, durably
-   * enough that `findUnresolvedDelegation` blocks its goal: a re-run must
-   * resume this plan (which first-submits the step once, under its key),
-   * never make a new plan that buys the work again. The durable signal is
-   * `started_at` on the Pending step — nothing else writes a Pending step
-   * with one. If even that write fails, the in-process set holds the goal
-   * for this process; after a restart a store that cannot write a step
-   * has no durable trace to read, and the step is a Pending step that was
-   * never submitted (nothing was paid for it).
-   */
-  private holdUnsubmitted(stepId: string, at: number): void {
-    this._heldUnsubmitted.add(stepId);
-    try {
-      this.store.updateStep(stepId, { started_at: at, updated_at: at });
-    } catch {
-      // The in-process set above still blocks the goal here.
-    }
-  }
-
   /** Insert-if-absent: an existing row is never replaced. */
   private recordStepRelay(stepId: string, identity: PlanStepRelayIdentity, at: number): void {
     const record: PlanStepRelayRecord = {
@@ -252,8 +275,8 @@ export class PlanEngine {
       try {
         store.recordStepRelay(record);
       } catch {
-        // No row: `startUnderRelay` reads the row back and, finding none,
-        // neither marks the step Running nor submits it.
+        // No row: `startUnderRelay` reads the row back and, finding none
+        // on a Pending step, fails the step before anything is sent.
       }
       return;
     }
@@ -278,19 +301,17 @@ export class PlanEngine {
   /**
    * Write a first submission's Running transition and its relay row: in one
    * write when the store offers it (`startStepUnderRelay`), else the row
-   * first and the Running transition second. Returns false, and writes no
-   * Running transition, when the row cannot be read back naming `identity`
-   * afterwards (both writes threw, or a store dropped the row): the caller
-   * then submits nothing. So neither a crash between the writes nor a
-   * failed row write leaves a submitted step without its row, and the
-   * fallback never writes a Running step without one.
+   * first and the Running transition second. The row is then read back, and
+   * only `"started"` lets the caller submit (see `afterRowWrite`). The
+   * fallback never writes a Running step without its row, and no outcome
+   * submits a step whose row is not on record.
    */
   private startUnderRelay(
     stepId: string,
     running: Partial<PlanStep>,
     identity: PlanStepRelayIdentity,
     at: number,
-  ): boolean {
+  ): RowWriteOutcome {
     const store = this.store;
     if (isPlanStepRelayStore(store) && typeof store.startStepUnderRelay === "function") {
       try {
@@ -300,24 +321,53 @@ export class PlanEngine {
           public_key: identity.publicKey ?? null,
           recorded_at: at,
         });
-        return this.rowNames(stepId, identity);
+        return this.afterRowWrite(stepId, identity, null);
       } catch {
-        // Fall back to the two ordered writes below.
+        // Fall back to the two ordered writes below. An atomic write that
+        // landed before it threw is found by the read-back there.
       }
     }
     this.recordStepRelay(stepId, identity, at);
-    // The row must be durable before the step goes Running: a Running step
-    // without its row is held forever, and the submit that follows would be
-    // a paid task nothing can settle (design 4b §2 "When the row is written").
-    if (!this.rowNames(stepId, identity)) return false;
-    this.store.updateStep(stepId, running);
-    return true;
+    return this.afterRowWrite(stepId, identity, running);
   }
 
-  /** True when the step's row, read back from the store, names `identity`. */
-  private rowNames(stepId: string, identity: PlanStepRelayIdentity): boolean {
-    const row = this.getStepRelay(stepId);
-    return row != null && sameStepRelay(stepRelayIdentityOf(row), identity);
+  /**
+   * Read the row back after a first submission's writes (design 4b §2
+   * "When the row is written"; founder decision D1):
+   *
+   * - `"started"`: the row names the captured relay, so the write landed.
+   *   The fallback writes the Running transition only now (`running`), so
+   *   it never leaves a Running step without its row.
+   * - `"not_written"`: no row, and the step is still Pending. Nothing was
+   *   sent and nothing will be, so nothing paid has an unknown outcome: the
+   *   caller FAILS the step (and its plan), as main fails any step.
+   * - `"uncertain"`: the read-back threw, the step's status could not be
+   *   read, it is not Pending (the atomic write may have landed, leaving it
+   *   Running with a row this read could not see), or a row naming another
+   *   relay appeared. The caller neither submits nor writes a failure, which
+   *   could overwrite a Running step that must keep blocking its goal: it
+   *   holds (`plan_undetermined`). A Running step then blocks its goal
+   *   through `findUnresolvedDelegation`; a Pending one was never paid for.
+   */
+  private afterRowWrite(
+    stepId: string,
+    identity: PlanStepRelayIdentity,
+    running: Partial<PlanStep> | null,
+  ): RowWriteOutcome {
+    const row = this.readStepRelay(stepId);
+    if (row === UNREADABLE_ROW) return "uncertain";
+    if (row != null) {
+      if (!sameStepRelay(stepRelayIdentityOf(row), identity)) return "uncertain";
+      if (running != null) this.store.updateStep(stepId, running);
+      return "started";
+    }
+    let status: StepStatus | undefined;
+    try {
+      status = this.store.getStep(stepId)?.status;
+    } catch {
+      return "uncertain";
+    }
+    return status === StepStatus.Pending ? "not_written" : "uncertain";
   }
 
   /** True when the step's recorded relay is the one `adapter` submits to. */
@@ -328,24 +378,42 @@ export class PlanEngine {
 
   /**
    * The owner's read-only view of the delegated steps held in `motebitId`'s
-   * active plans: which relay each was submitted to (null when none was
-   * recorded), since when, and whether that relay is the one bound now.
-   * Writes nothing; nothing here ends a held step (design 4b §3.3).
+   * active plans (design 4b §3.3, founder decision A1):
+   * - a Running delegated step whose row is missing, unreadable, or names a
+   *   relay other than the one bound now;
+   * - a Pending step whose row names a relay other than the one bound now,
+   *   or a Pending delegated step whose row is unreadable.
+   * A step bound to the current relay is not listed: it settles or is sent
+   * here. Writes nothing; nothing here ends a held step.
    */
   listHeldSteps(motebitId: string): HeldPlanStep[] {
     const plans = this.store.listActivePlans != null ? this.store.listActivePlans(motebitId) : [];
+    const current = this.config.delegationAdapter?.relayIdentity;
     const out: HeldPlanStep[] = [];
     for (const plan of plans) {
       for (const step of this.store.getStepsForPlan(plan.plan_id)) {
-        if (step.status !== StepStatus.Running) continue;
-        const row = this.getStepRelay(step.step_id);
-        if (row == null && !this.isDelegatedStep(step)) continue;
+        const running = step.status === StepStatus.Running;
+        if (!running && step.status !== StepStatus.Pending) continue;
+        const row = this.readStepRelay(step.step_id);
+        let reason: HeldPlanStepReason;
+        if (row === UNREADABLE_ROW) {
+          if (!this.isDelegatedStep(step)) continue;
+          reason = "unreadable";
+        } else if (row == null) {
+          if (!running || !this.isDelegatedStep(step)) continue;
+          reason = "no_relay_recorded";
+        } else {
+          if (sameStepRelay(stepRelayIdentityOf(row), current)) continue;
+          reason = running ? "held_elsewhere" : "not_yet_submitted";
+        }
+        const relay = row != null && row !== UNREADABLE_ROW ? stepRelayIdentityOf(row) : null;
         out.push({
           plan,
           step,
-          relay: row != null ? stepRelayIdentityOf(row) : null,
-          since: row?.recorded_at ?? null,
-          boundElsewhere: !this.stepBoundTo(step.step_id, this.config.delegationAdapter),
+          reason,
+          relay,
+          pinKey: relay?.pinKey ?? null,
+          since: running ? (step.started_at ?? null) : step.updated_at,
         });
       }
     }
@@ -705,7 +773,6 @@ export class PlanEngine {
             !delegationAdapter &&
             (step.status === StepStatus.Running || this.mayHaveRow(step.step_id))
           ) {
-            if (step.status === StepStatus.Pending) this.holdUnsubmitted(step.step_id, Date.now());
             yield this.boundElsewhereChunk(plan, step);
             return;
           }
@@ -757,9 +824,6 @@ export class PlanEngine {
           const isRepost = step.status === StepStatus.Running;
           const capturedIdentity = delegationAdapter.relayIdentity;
           if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {
-            // A Pending step held here (its row names another relay, or
-            // cannot be read) keeps its goal blocked like a Running one.
-            if (step.status === StepStatus.Pending) this.holdUnsubmitted(step.step_id, Date.now());
             yield this.boundElsewhereChunk(plan, step);
             return;
           }
@@ -784,41 +848,64 @@ export class PlanEngine {
           // second read of the config. A process that dies (or a consumer
           // that stops) at the yield leaves a step that has its row, one
           // that dies between the two writes leaves a Pending step with its
-          // row (which blocks its goal; first-submitted later, once, under
-          // the same key), and a row that cannot be written leaves a Pending
-          // step that was not submitted and is held (`holdUnsubmitted`) —
-          // the fallback never writes a Running step without its row. Only a
-          // first submission writes a row.
+          // row (never sent; first-submitted later, once, under the same
+          // key), and a row that cannot be written fails the step before it
+          // is sent — the fallback never writes a Running step without its
+          // row. Only a first submission writes a row.
           if (!hadRow && !isRepost && capturedIdentity != null) {
-            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {
-              // The row could not be written durably (or read back), so the
-              // step is NOT submitted, and this engine does not mark it
-              // Running. It is HELD, not failed, and its goal stays blocked:
-              // `holdUnsubmitted` marks it so `findUnresolvedDelegation`
-              // returns this plan, every runner resumes it rather than make
-              // a new plan, and `createPlan` refuses (#890). Pending, the
-              // resumed run first-submits it once, under the same key, if
-              // the store then writes; Running (an atomic write that landed
-              // before its read-back failed), it has its row and is settled
-              // like any held step. Failing it would end its plan and open
-              // the goal to a new plan that buys the plan's work again, and
-              // would overwrite a Running step that must stay blocking
-              // (design 4b §2).
-              if (step.status === StepStatus.Pending) {
-                this.holdUnsubmitted(step.step_id, firstSubmittedAt);
-              }
+            const outcome = this.startUnderRelay(
+              step.step_id,
+              running,
+              capturedIdentity,
+              firstSubmittedAt,
+            );
+            if (outcome === "uncertain") {
+              // The read-back could not confirm what landed: the step may be
+              // Running with its row. Nothing is sent and no failure is
+              // written; a Running step blocks its goal, a Pending one was
+              // never paid for (see `afterRowWrite`).
               yield this.undeterminedChunk(
                 plan,
                 step.step_id,
-                `Held: the relay could not be recorded for this delegated step, so it was not submitted (step "${step.description}")`,
+                `Held: the relay record for this delegated step could not be confirmed, so it was not sent (step "${step.description}")`,
               );
               return;
+            }
+            if (outcome === "not_written") {
+              // D1: never sent, so nothing paid has an unknown outcome. The
+              // step fails before it starts, and its plan fails, as main
+              // fails any step. `delegateStep` is never called.
+              const failedAt = Date.now();
+              this.store.updateStep(step.step_id, {
+                status: StepStatus.Failed,
+                completed_at: failedAt,
+                error_message: STEP_RELAY_NOT_RECORDED,
+                updated_at: failedAt,
+              });
+              const failedStep = this.store.getStep(step.step_id)!;
+              this._pushTimelineEvent("step_failed", {
+                plan_id: plan.plan_id,
+                step_id: step.step_id,
+                ordinal: step.ordinal,
+                error: STEP_RELAY_NOT_RECORDED,
+              });
+              yield { type: "step_failed", step: failedStep, error: STEP_RELAY_NOT_RECORDED };
+              if (!step.optional) {
+                const reason = `Delegated step ${step.ordinal + 1} failed: ${STEP_RELAY_NOT_RECORDED}`;
+                this.failPlan(plan, reason);
+                this._pushTimelineEvent("plan_failed", { plan_id: plan.plan_id, reason });
+                yield { type: "plan_failed", plan: this.store.getPlan(plan.plan_id)!, reason };
+                return;
+              }
+              this.store.updateStep(step.step_id, {
+                status: StepStatus.Skipped,
+                updated_at: Date.now(),
+              });
+              continue;
             }
           } else {
             this.store.updateStep(step.step_id, running);
           }
-          // Running now, so `findUnresolvedDelegation` blocks on its status.
-          this._heldUnsubmitted.delete(step.step_id);
           this.store.updatePlan(plan.plan_id, { current_step_index: i, updated_at: startedAt });
           const updatedStep = this.store.getStep(step.step_id)!;
           this._pushTimelineEvent("step_started", {
@@ -1289,23 +1376,14 @@ export class PlanEngine {
         ) {
           return { plan, step };
         }
-        // A Pending step held before its first submission blocks too, so a
-        // re-run resumes this plan (which submits it once) instead of
-        // making a new plan that buys the plan's work again: one with a row
-        // (a first submission started, its Running write did not land), one
-        // `holdUnsubmitted` marked (`started_at` on a Pending step — nothing
-        // else writes one — or, if that write failed, this process's set),
-        // and a delegated one whose row cannot be read.
-        if (step.status === StepStatus.Pending) {
-          const row = this.readStepRelay(step.step_id);
-          if (
-            (row != null && (row !== UNREADABLE_ROW || this.isDelegatedStep(step))) ||
-            step.started_at != null ||
-            this._heldUnsubmitted.has(step.step_id)
-          ) {
-            return { plan, step };
-          }
-        }
+        // A Pending step never blocks, even one with a row. That row exists
+        // only after a crash between the fallback's row write and its
+        // Running write (the atomic stores commit both or neither), and the
+        // POST comes after both, so the step was never sent: no paid outcome
+        // is unknown. A plan whose remaining steps were never sent is any
+        // interrupted Active plan, which main re-plans the same way (one
+        // Active plan per goal is its own arc). On resume such a step is
+        // first-submitted once, under its key, to the relay its row names.
       }
     }
     return null;

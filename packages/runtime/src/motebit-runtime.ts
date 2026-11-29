@@ -2356,9 +2356,10 @@ export class MotebitRuntime {
   }
 
   /**
-   * The owner's read-only view of held delegated plan steps: which relay
-   * each was submitted to, since when, and whether it can settle through the
-   * adapter installed now (design 4b §3.3). Writes nothing.
+   * The owner's read-only view of held delegated plan steps (design 4b
+   * §3.3, A1): each held step's plan, reason, relay pin key and since-when
+   * (`PlanEngine.listHeldSteps`; render with `describeHeldPlanStep`).
+   * Writes nothing, and nothing here ends a held step.
    */
   listHeldPlanSteps(): HeldPlanStep[] {
     return this.planEngine.listHeldSteps(this.motebitId);

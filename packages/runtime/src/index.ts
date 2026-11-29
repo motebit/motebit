@@ -111,8 +111,10 @@ export type {
   StepDelegationAdapter,
   CollaborativeDelegationAdapter,
   HeldPlanStep,
+  HeldPlanStepReason,
   PlanStepRelayIdentity,
 } from "@motebit/planner";
+export { describeHeldPlanStep } from "@motebit/planner";
 export type { PlanStoreAdapter } from "@motebit/planner";
 export { RelayDelegationAdapter } from "@motebit/planner";
 export type { RelayDelegationConfig } from "@motebit/planner";

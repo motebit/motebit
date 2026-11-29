@@ -330,8 +330,8 @@ describe("unbind and a new generation remove and abort the adapter", () => {
     expect(logB).toEqual([]);
     // The held view names A.
     const held = rt.listHeldPlanSteps();
-    expect(held.map((h) => [h.step.step_id, h.relay?.pinKey, h.boundElsewhere])).toEqual([
-      ["s1", PIN_A, true],
+    expect(held.map((h) => [h.step.step_id, h.pinKey, h.reason])).toEqual([
+      ["s1", PIN_A, "held_elsewhere"],
     ]);
   });
 

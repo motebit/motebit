@@ -6,12 +6,18 @@ export {
   buildDecompositionPrompt,
 } from "./decompose.js";
 export type { DecompositionContext, RawPlan, RawPlanStep } from "./decompose.js";
-export { PlanEngine, DEFAULT_RESUBMIT_WINDOW_MS } from "./plan-engine.js";
+export {
+  PlanEngine,
+  DEFAULT_RESUBMIT_WINDOW_MS,
+  STEP_RELAY_NOT_RECORDED,
+  describeHeldPlanStep,
+} from "./plan-engine.js";
 export type {
   PlanChunk,
   PlanEngineConfig,
   StepDelegationAdapter,
   HeldPlanStep,
+  HeldPlanStepReason,
 } from "./plan-engine.js";
 export { isPlanStepRelayStore, sameStepRelay, stepRelayIdentityOf } from "./step-relay.js";
 export type {

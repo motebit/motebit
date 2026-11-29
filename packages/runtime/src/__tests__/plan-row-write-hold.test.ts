@@ -1,10 +1,11 @@
 /**
- * A delegated plan step whose relay row cannot be written is held before
- * its first submission (design runtime-relay-binding 4b rev 10.1 §2 "When
- * the row is written"). Its goal must stay blocked: re-running the goal
- * through the runtime resumes that plan, never makes a second plan that
- * buys the first plan's work again (round-3 cold review, F1), and the held
- * step is submitted exactly once, under its own key, once the store writes.
+ * A delegated plan step whose relay row cannot be written is never sent
+ * (design runtime-relay-binding 4b rev 10.1 §2 "When the row is written";
+ * founder decision D1): it fails before it starts and its plan fails, as
+ * main fails any step. Nothing paid has an unknown outcome, so the goal is
+ * not blocked, and re-running it re-plans (main's semantics; one Active
+ * plan per goal is its own arc). The reviewer's round-3 scenario, through
+ * the runtime's goal path.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "../index";
@@ -13,8 +14,8 @@ import type { StreamingProvider } from "@motebit/ai-core";
 import type { AIResponse, ContextPack, DelegatedStepResult, PlanStep } from "@motebit/sdk";
 import { PlanStatus, StepStatus } from "@motebit/sdk";
 import {
-  DelegationUndeterminedError,
   InMemoryPlanStore,
+  STEP_RELAY_NOT_RECORDED,
   planStepIdempotencyKey,
 } from "@motebit/planner";
 import type { PlanEngine, StepDelegationAdapter } from "@motebit/planner";
@@ -130,49 +131,52 @@ function decompositions(ai: StreamingProvider): number {
     .mock.calls.filter((c) => c[0].user_message.includes("Decompose this goal")).length;
 }
 
-describe("a step whose relay row cannot be written keeps its goal blocked (4b F1)", () => {
+describe("D1: a step whose relay row cannot be written fails before it is sent (runtime goal path)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("fire 2 resumes the held plan: no second plan, step 1 not re-bought, step 2 submitted exactly once", async () => {
-    const { runtime, store, relay, ai, failRows } = setup();
+  it("fire 1 fails P1 with zero submits for step 2; fire 2 re-plans; never an unknown paid outcome", async () => {
+    const { runtime, store, relay, ai, failRows, engine } = setup();
+    const pendingStartedAt: string[] = [];
+    const update = store.updateStep.bind(store);
+    store.updateStep = (id, u) => {
+      update(id, u);
+      if (store.getStep(id)?.status === StepStatus.Pending && u.started_at != null) {
+        pendingStartedAt.push(id);
+      }
+    };
 
     const fire1 = await collect(runtime.executePlan(GOAL, "Hire twice"));
-    expect(fire1.map((c) => c.type)).toContain("plan_undetermined");
-    const plans = store.listActivePlans(MOTE);
-    expect(plans).toHaveLength(1);
-    const p1 = plans[0]!.plan_id;
+    const types1 = fire1.map((c) => c.type);
+    expect(types1).toContain("plan_failed");
+    expect(types1).not.toContain("plan_undetermined");
+    const failed = fire1.find((c) => c.type === "plan_failed");
+    const p1 = (failed as { plan: { plan_id: string } }).plan.plan_id;
     const [s1, s2] = store.getStepsForPlan(p1);
-    expect(relay.submits).toEqual([planStepIdempotencyKey(s1!, 0)]);
-    expect(store.getStep(s2!.step_id)!.status).toBe(StepStatus.Pending);
+    expect(relay.submits).toEqual([planStepIdempotencyKey(s1!, 0)]); // step 2: zero
+    expect(store.getStep(s2!.step_id)!.status).toBe(StepStatus.Failed);
+    expect(store.getStep(s2!.step_id)!.error_message).toBe(STEP_RELAY_NOT_RECORDED);
+    expect(store.getPlan(p1)!.status).toBe(PlanStatus.Failed);
+    // Nothing paid has an unknown outcome, so nothing blocks the goal.
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)).toBeNull();
+    expect(runtime.listHeldPlanSteps()).toEqual([]);
 
     failRows.on = false;
-    await collect(runtime.executePlan(GOAL, "Hire twice"));
-
-    expect(decompositions(ai)).toBe(1); // no P2
-    expect(relay.submits).toEqual([planStepIdempotencyKey(s1!, 0), planStepIdempotencyKey(s2!, 0)]);
-    expect(store.getPlan(p1)!.status).toBe(PlanStatus.Completed);
-
-    // A later resume of P1 submits nothing more (the plan is done).
-    await expect(collect(runtime.resumePlan(p1))).rejects.toThrow(/not active/);
-    expect(relay.submits).toHaveLength(2);
-  });
-
-  it("while the row still cannot be written, the goal stays blocked: no new plan, no submit, createPlan refuses", async () => {
-    const { runtime, store, relay, ai, engine } = setup();
-
-    await collect(runtime.executePlan(GOAL, "Hire twice"));
-    const p1 = store.listActivePlans(MOTE)[0]!.plan_id;
-    expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.plan.plan_id).toBe(p1);
-
     const fire2 = await collect(runtime.executePlan(GOAL, "Hire twice"));
-    expect(fire2.map((c) => c.type)).toContain("plan_undetermined");
-    expect(decompositions(ai)).toBe(1);
-    expect(relay.submits).toHaveLength(1);
-    expect(store.listActivePlans(MOTE).map((p) => p.plan_id)).toEqual([p1]);
-    await expect(
-      engine.createPlan(GOAL, MOTE, { goalPrompt: "Hire twice" }, {} as never),
-    ).rejects.toBeInstanceOf(DelegationUndeterminedError);
+    expect(fire2.map((c) => c.type)).toContain("plan_completed");
+    expect(fire2.map((c) => c.type)).not.toContain("plan_undetermined");
+    expect(decompositions(ai)).toBe(2); // fire 2 re-planned (main's semantics)
+    const p2 = store.listActivePlans(MOTE).length === 0 ? store.getPlanForGoal(GOAL)! : null;
+    expect(p2?.plan_id).not.toBe(p1);
+    const [t1, t2] = store.getStepsForPlan(p2!.plan_id);
+    expect(relay.submits).toEqual([
+      planStepIdempotencyKey(s1!, 0),
+      planStepIdempotencyKey(t1!, 0),
+      planStepIdempotencyKey(t2!, 0),
+    ]);
+    // P1's step 2 was never sent, and never is.
+    expect(relay.submits).not.toContain(planStepIdempotencyKey(s2!, 0));
+    expect(pendingStartedAt).toEqual([]);
   });
 });
