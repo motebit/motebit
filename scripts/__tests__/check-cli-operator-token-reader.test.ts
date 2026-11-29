@@ -382,16 +382,19 @@ describe("check-cli-operator-token-reader", () => {
   });
 
   describe("the two sites no behaviour reaches are held here", () => {
-    it("run's plan-delegation token factory put back on its own read", () => {
+    // The daemon's dead plan-delegation adapter was deleted (4b PR 2); its token
+    // factory now lives in the shared capabilities-read binding the daemon and
+    // `serve` both use, so the "put back on its own read" plant targets it there.
+    it("the capabilities-read binding's token factory put back on its own read", () => {
       expectFails(
         [
           {
-            file: `${SRC}/daemon.ts`,
-            from: '        if (!fullConfig.device_id) return operator?.token ?? "";\n',
-            to: '        if (!fullConfig.device_id)\n          return config.syncToken ?? process.env["MOTEBIT_SYNC_TOKEN"] ?? "";\n',
+            file: `${SRC}/capabilities-relay-binding.ts`,
+            from: '      if (!pk || !deviceId) return operator?.token ?? "";\n',
+            to: '      if (!pk || !deviceId)\n        return process.env["MOTEBIT_SYNC_TOKEN"] ?? "";\n',
           },
         ],
-        `${SRC}/daemon.ts:`,
+        `${SRC}/capabilities-relay-binding.ts:`,
       );
     });
 
