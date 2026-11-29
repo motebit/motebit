@@ -114,12 +114,12 @@ export async function handleGoalList(config: CliConfig): Promise<void> {
   // The held-step record (design 4b A1). This command binds no relay, so a
   // step is listed against "no relay bound here": every step held at, or
   // for, a relay is shown with the relay it waits for. Its engine has no
-  // real local capabilities either, so a step counts as delegated only on
-  // the record (a relay row or a relay task id), never by capability: a
-  // step running locally (say `file_system` in the daemon) is not listed.
-  const held = new PlanEngine(moteDb.planStore).listHeldSteps(motebitId, {
-    delegatedBy: "record",
-  });
+  // local capabilities, exactly like the engine that runs this database's
+  // goals (`daemon.ts`: `scheduler.setPlanEngine(new PlanEngine(store))`),
+  // so the record lists every step that engine blocks a goal on: a Running
+  // step with a required capability, a relay row, or an unreadable row. A
+  // blocked goal never shows an empty record.
+  const held = new PlanEngine(moteDb.planStore).listHeldSteps(motebitId);
   const heldLines = formatHeldPlanSteps(held, Date.now());
 
   if (goals.length === 0) {

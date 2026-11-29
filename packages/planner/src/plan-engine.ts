@@ -185,11 +185,19 @@ export function describeHeldPlanStep(
             guidance: `Waiting for relay ${pin}: it is sent when this device is connected to it.`,
           };
     case "no_relay_recorded":
-      return {
-        status: "No relay was recorded for it on this device",
-        guidance:
-          "Waiting for its result: it settles at the relay it was submitted to, and arrives here by sync.",
-      };
+      return h.step.delegation_task_id != null && h.step.delegation_task_id !== ""
+        ? {
+            status: "No relay was recorded for it on this device",
+            guidance:
+              "Waiting for its result: it settles at the relay it was submitted to, and arrives here by sync.",
+          }
+        : {
+            // No row and no task id: nothing here says where (or whether)
+            // it was sent, so the wording claims neither.
+            status: "No relay or task was recorded for it on this device",
+            guidance:
+              "Waiting for its result: it is never resubmitted here, and it blocks its goal until its result arrives by sync.",
+          };
     case "unreadable":
       return {
         status: "Its relay record could not be read",
@@ -402,23 +410,15 @@ export class PlanEngine {
    * A step bound to the current relay is not listed: it settles or is sent
    * here. Writes nothing; nothing here ends a held step.
    *
-   * `delegatedBy` decides when a step with no readable row counts as
-   * delegated: `"capabilities"` (default) uses this engine's local
-   * capabilities, as the engine itself does; `"record"` requires a relay
-   * task id on the step, for a reader whose engine has no real local
-   * capabilities (the CLI's `goal list`), where a step running locally
-   * would otherwise read as delegated.
+   * The Running half lists exactly the steps `findUnresolvedDelegation`
+   * blocks on (delegated by this engine's capabilities, or with a row —
+   * an unreadable row counts as one), so a goal this engine holds blocked
+   * never shows an empty record. A reader must therefore build its engine
+   * with the capabilities of the engine that runs the goals.
    */
-  listHeldSteps(
-    motebitId: string,
-    opts: { delegatedBy?: "capabilities" | "record" } = {},
-  ): HeldPlanStep[] {
+  listHeldSteps(motebitId: string): HeldPlanStep[] {
     const plans = this.store.listActivePlans != null ? this.store.listActivePlans(motebitId) : [];
     const current = this.config.delegationAdapter?.relayIdentity;
-    const delegated = (s: PlanStep): boolean =>
-      opts.delegatedBy === "record"
-        ? s.delegation_task_id != null && s.delegation_task_id !== ""
-        : this.isDelegatedStep(s);
     const out: HeldPlanStep[] = [];
     for (const plan of plans) {
       for (const step of this.store.getStepsForPlan(plan.plan_id)) {
@@ -427,10 +427,13 @@ export class PlanEngine {
         const row = this.readStepRelay(step.step_id);
         let reason: HeldPlanStepReason;
         if (row === UNREADABLE_ROW) {
-          if (!delegated(step)) continue;
+          // Running: it blocks whatever its capabilities say (it counts as
+          // a row), so it is listed. Pending: never sent, listed when it is
+          // a step this engine would delegate.
+          if (!running && !this.isDelegatedStep(step)) continue;
           reason = "unreadable";
         } else if (row == null) {
-          if (!running || !delegated(step)) continue;
+          if (!running || !this.isDelegatedStep(step)) continue;
           reason = "no_relay_recorded";
         } else {
           if (sameStepRelay(stepRelayIdentityOf(row), current)) continue;

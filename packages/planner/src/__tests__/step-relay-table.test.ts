@@ -234,6 +234,39 @@ describe("the step's relay is its pin key AND its pinned public key", () => {
     });
   }
 
+  for (const [label, key] of others) {
+    it(`a Pending step whose row is {A, K1} is never first-submitted through ${label}`, async () => {
+      const store = planStore([mkStep("s1", 0)]);
+      store.recordStepRelay({
+        step_id: "s1",
+        pin_key: "relay-a.invalid",
+        public_key: "key-1",
+        recorded_at: 1,
+      });
+      const other = new Relay("relay-a.invalid", "complete", key);
+
+      await collect(engineOn(store, other).executePlan(PLAN, deps));
+
+      expect(other.submits).toEqual([]);
+      expect(store.getStep("s1")!.status).toBe(StepStatus.Pending);
+    });
+  }
+
+  it("a Pending step whose row is {A, K1} is first-submitted through {A, K1} (positive control)", async () => {
+    const store = planStore([mkStep("s1", 0)]);
+    store.recordStepRelay({
+      step_id: "s1",
+      pin_key: "relay-a.invalid",
+      public_key: "key-1",
+      recorded_at: 1,
+    });
+    const same = new Relay("relay-a.invalid", "complete", "key-1");
+
+    await collect(engineOn(store, same).executePlan(PLAN, deps));
+
+    expect(same.submits).toEqual([planStepIdempotencyKey({ plan_id: PLAN, step_id: "s1" }, 0)]);
+  });
+
   it("through {A, K1} itself the held step settles (positive control)", async () => {
     const { store, engine } = await heldAtA("held", "key-1");
     const same = new Relay("relay-a.invalid", "complete", "key-1");
@@ -926,25 +959,63 @@ describe("A1: the owner's held-step view", () => {
     expect(v).toEqual([]);
   });
 
-  it('delegatedBy "record": a Running step with no row counts as delegated only with a relay task id', () => {
+  it("a Running step whose row is unreadable is listed even with no task id and no capability (it blocks)", () => {
+    const store = planStore([
+      mkStep("s1", 0, { status: StepStatus.Running, started_at: 7, required_capabilities: [] }),
+    ]);
+    store.getStepRelay = () => {
+      throw new Error("io error");
+    };
+    const engine = new PlanEngine(store, { driverLocks: new PlanDriverLocks() });
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
+    expect(engine.listHeldSteps(MOTE).map((h) => [h.step.step_id, h.reason])).toEqual([
+      ["s1", "unreadable"],
+    ]);
+  });
+
+  it("a legacy Running delegated step with no row and no task id is listed: no relay or task recorded", () => {
     const store = planStore([
       mkStep("s1", 0, {
         status: StepStatus.Running,
         started_at: 7,
         required_capabilities: ["file_system" as never],
       }),
-      mkStep("s2", 1, {
-        status: StepStatus.Running,
-        started_at: 7,
-        required_capabilities: ["file_system" as never],
-        delegation_task_id: "task-2",
-      }),
     ]);
     const engine = new PlanEngine(store, { driverLocks: new PlanDriverLocks() });
-    expect(engine.listHeldSteps(MOTE).map((h) => h.step.step_id)).toEqual(["s1", "s2"]);
-    expect(
-      engine.listHeldSteps(MOTE, { delegatedBy: "record" }).map((h) => h.step.step_id),
-    ).toEqual(["s2"]);
+    expect(engine.findUnresolvedDelegation(GOAL, MOTE)?.step.step_id).toBe("s1");
+    const [h] = engine.listHeldSteps(MOTE);
+    expect(h?.reason).toBe("no_relay_recorded");
+    const words = describeHeldPlanStep(h!, { relayBound: false });
+    expect(words.status).toBe("No relay or task was recorded for it on this device");
+    expect(words.guidance).toMatch(/^Waiting for its result/);
+  });
+
+  it("every Running step that blocks a goal is in the record, and the record lists no other Running step", () => {
+    const steps = [
+      mkStep("rowA", 0, { status: StepStatus.Running, started_at: 1 }),
+      mkStep("noRow", 1, { status: StepStatus.Running, started_at: 1 }),
+      mkStep("task", 2, {
+        status: StepStatus.Running,
+        started_at: 1,
+        required_capabilities: [],
+        delegation_task_id: "t",
+      }),
+      mkStep("local", 3, { status: StepStatus.Running, started_at: 1, required_capabilities: [] }),
+      mkStep("unread", 4, { status: StepStatus.Running, started_at: 1, required_capabilities: [] }),
+    ];
+    for (const only of steps) {
+      const store = planStore([only]);
+      if (only.step_id === "rowA") store.recordStepRelay(row("rowA", "relay-b.invalid"));
+      if (only.step_id === "unread") {
+        store.getStepRelay = () => {
+          throw new Error("io error");
+        };
+      }
+      const engine = new PlanEngine(store, { driverLocks: new PlanDriverLocks() });
+      const blocks = engine.findUnresolvedDelegation(GOAL, MOTE) != null;
+      const listed = engine.listHeldSteps(MOTE).length > 0;
+      expect([only.step_id, listed]).toEqual([only.step_id, blocks]);
+    }
   });
 
   it("with no relay bound, the owner's words never claim a relay is connected now", () => {

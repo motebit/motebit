@@ -72,7 +72,7 @@ describe("formatHeldPlanSteps (CLI held-step record)", () => {
       [held("no_relay_recorded", null), held("unreadable", null)],
       NOW,
     ).join("\n");
-    expect(out).toContain("No relay was recorded for it on this device");
+    expect(out).toContain("No relay or task was recorded for it on this device");
     expect(out).toContain("Its relay record could not be read");
     expect(out).toContain("Waiting for its result");
     expect(out).toContain("Waiting for its relay record");
