@@ -518,8 +518,9 @@ describe("Delegation E2E", () => {
 
       expect(chunks.filter((c) => c.type === "step_delegated")).toHaveLength(0);
       expect(chunks.filter((c) => c.type === "step_completed")).toHaveLength(0);
-      // No request about this task reached the relay.
-      expect(requests.filter((r) => r.includes(taskId))).toEqual([]);
+      // Recovery sent nothing at all: no poll of this task and no fresh
+      // submission under a new key (a resubmit would mint a new task id).
+      expect(requests).toEqual([]);
 
       const heldStep = store.getStep(stepId)!;
       expect(heldStep.status).toBe(StepStatus.Running);
