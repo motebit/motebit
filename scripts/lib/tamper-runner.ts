@@ -607,7 +607,7 @@ function makePlan(root: string, pkgs: string[]): Plan {
     try {
       out = execFileSync("pnpm", ["--filter", pkg, "exec", "pwd"], {
         cwd: root,
-        env: { ...process.env, ...offlineCorepackEnv() },
+        env: packageLookupEnv(),
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -1556,17 +1556,42 @@ function groupKey(e: TamperEntry): { key: string; label: string } {
 /**
  * The network fence for a slot's package manager. A slot's HOME is fresh,
  * so corepack would look for pnpm under it, find none, and download one.
- * Corepack keeps the caller's cache (an explicit COREPACK_HOME, else the
- * caller's ~/.cache/node/corepack) and may never use the network: a
+ * Corepack keeps the caller's cache, resolved as corepack resolves it
+ * when COREPACK_HOME is unset (`$XDG_CACHE_HOME ?? $LOCALAPPDATA ??
+ * ~/.cache`, then `node/corepack`), and may never use the network: a
  * tamper run is offline by construction, whatever HOME it gets.
  */
 export function offlineCorepackEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const callerHome = base.HOME ?? base.USERPROFILE ?? "";
-  const corepackHome =
-    base.COREPACK_HOME != null && base.COREPACK_HOME !== ""
-      ? base.COREPACK_HOME
-      : join(callerHome, ".cache", "node", "corepack");
+  const set = (v: string | undefined): v is string => v != null && v !== "";
+  const callerHome = set(base.HOME) ? base.HOME : set(base.USERPROFILE) ? base.USERPROFILE : "";
+  const cacheRoot = set(base.XDG_CACHE_HOME)
+    ? base.XDG_CACHE_HOME
+    : set(base.LOCALAPPDATA)
+      ? base.LOCALAPPDATA
+      : join(callerHome, ".cache");
+  const corepackHome = set(base.COREPACK_HOME)
+    ? base.COREPACK_HOME
+    : join(cacheRoot, "node", "corepack");
   return { COREPACK_HOME: corepackHome, COREPACK_ENABLE_NETWORK: "0" };
+}
+
+/** The environment of the runner's own workspace lookup (`pnpm --filter … exec pwd`). */
+export function packageLookupEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...base, ...offlineCorepackEnv(base) };
+}
+
+/** Test-only: the caller-tree plan (its `pnpm` lookup spawns with `packageLookupEnv`). */
+export function makePlanCanary(root: string, pkgs: string[]): { pkgDirs: Map<string, string> } {
+  return makePlan(root, pkgs);
+}
+
+/** Test-only: the environment a slot's test child is spawned with. */
+export function slotEnvCanary(slot: {
+  tmp: string;
+  home: string;
+  token: string;
+}): NodeJS.ProcessEnv {
+  return slotEnv({ tmp: slot.tmp, home: slot.home, hygiene: { token: slot.token } } as Slot);
 }
 
 function slotEnv(slot: Slot): NodeJS.ProcessEnv {

@@ -1,29 +1,99 @@
 /**
  * The tamper runner's network fence for corepack: a slot's HOME is fresh,
- * so without this corepack downloads pnpm into it. The slot keeps the
- * caller's corepack cache and may never use the network.
+ * so without this corepack downloads pnpm into it. Every child the runner
+ * spawns through pnpm (a slot's test run, its own workspace lookup) keeps
+ * the caller's corepack cache and may never use the network.
  */
-import { describe, expect, it } from "vitest";
-import { offlineCorepackEnv } from "../lib/tamper-runner";
+import { execFileSync as realExecFileSync } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+
+const spawned: Array<{ cmd: string; env: NodeJS.ProcessEnv | undefined }> = [];
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    execFileSync: (cmd: string, args: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+      if (cmd === "pnpm") {
+        spawned.push({ cmd, env: opts?.env });
+        // The lookup prints the package dir: answer without running pnpm.
+        return `${join(ROOT, "packages", "planner")}\n`;
+      }
+      return (actual.execFileSync as typeof realExecFileSync)(cmd, args, opts as never);
+    },
+  };
+});
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+import {
+  makePlanCanary,
+  offlineCorepackEnv,
+  packageLookupEnv,
+  slotEnvCanary,
+} from "../lib/tamper-runner";
+
+vi.setConfig({ testTimeout: 60_000 });
 
 describe("tamper-runner offlineCorepackEnv", () => {
   it("keeps an explicit COREPACK_HOME and disables the network", () => {
-    expect(offlineCorepackEnv({ HOME: "/h", COREPACK_HOME: "/c" })).toEqual({
+    expect(offlineCorepackEnv({ HOME: "/h", COREPACK_HOME: "/c", XDG_CACHE_HOME: "/x" })).toEqual({
       COREPACK_HOME: "/c",
       COREPACK_ENABLE_NETWORK: "0",
     });
   });
 
-  it("defaults COREPACK_HOME to the caller's ~/.cache/node/corepack, never the slot's HOME", () => {
-    expect(offlineCorepackEnv({ HOME: "/users/me" })).toEqual({
-      COREPACK_HOME: "/users/me/.cache/node/corepack",
-      COREPACK_ENABLE_NETWORK: "0",
-    });
+  it("unset COREPACK_HOME: $XDG_CACHE_HOME/node/corepack first", () => {
+    expect(
+      offlineCorepackEnv({ HOME: "/h", XDG_CACHE_HOME: "/xdg", LOCALAPPDATA: "/lad" })
+        .COREPACK_HOME,
+    ).toBe("/xdg/node/corepack");
+  });
+
+  it("then $LOCALAPPDATA/node/corepack", () => {
+    expect(offlineCorepackEnv({ HOME: "/h", LOCALAPPDATA: "/lad" }).COREPACK_HOME).toBe(
+      "/lad/node/corepack",
+    );
+  });
+
+  it("then the caller's ~/.cache/node/corepack", () => {
+    expect(offlineCorepackEnv({ HOME: "/users/me" }).COREPACK_HOME).toBe(
+      "/users/me/.cache/node/corepack",
+    );
   });
 
   it("disables the network even when the caller had it on", () => {
     expect(
       offlineCorepackEnv({ HOME: "/h", COREPACK_ENABLE_NETWORK: "1" }).COREPACK_ENABLE_NETWORK,
     ).toBe("0");
+  });
+});
+
+describe("tamper-runner applies the fence where it spawns", () => {
+  it("a slot's child env: the caller's corepack cache (never the slot's HOME) and no network", () => {
+    const callerCache = offlineCorepackEnv().COREPACK_HOME;
+    const env = slotEnvCanary({ tmp: "/slot/tmp", home: "/slot/home", token: "t" });
+    expect(env.HOME).toBe("/slot/home");
+    expect(env.COREPACK_ENABLE_NETWORK).toBe("0");
+    expect(env.COREPACK_HOME).toBe(callerCache);
+    expect(env.COREPACK_HOME?.startsWith("/slot/home")).toBe(false);
+  });
+
+  it("the runner's workspace lookup env carries the fence", () => {
+    expect(packageLookupEnv({ HOME: "/h", PATH: "/bin" })).toMatchObject({
+      PATH: "/bin",
+      COREPACK_HOME: "/h/.cache/node/corepack",
+      COREPACK_ENABLE_NETWORK: "0",
+    });
+  });
+
+  it("makePlan's pnpm lookup is spawned with that env", () => {
+    spawned.length = 0;
+    const plan = makePlanCanary(ROOT, ["@motebit/planner"]);
+    expect(plan.pkgDirs.get("@motebit/planner")).toBe("packages/planner");
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.env?.COREPACK_ENABLE_NETWORK).toBe("0");
+    expect(spawned[0]!.env?.COREPACK_HOME).toBe(offlineCorepackEnv().COREPACK_HOME);
   });
 });
