@@ -607,6 +607,7 @@ function makePlan(root: string, pkgs: string[]): Plan {
     try {
       out = execFileSync("pnpm", ["--filter", pkg, "exec", "pwd"], {
         cwd: root,
+        env: { ...process.env, ...offlineCorepackEnv() },
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -1552,10 +1553,28 @@ function groupKey(e: TamperEntry): { key: string; label: string } {
   return { key: `vitest\0${pkg}\0${e.test}`, label: `${pkg} ${e.test}` };
 }
 
+/**
+ * The network fence for a slot's package manager. A slot's HOME is fresh,
+ * so corepack would look for pnpm under it, find none, and download one.
+ * Corepack keeps the caller's cache (an explicit COREPACK_HOME, else the
+ * caller's ~/.cache/node/corepack) and may never use the network: a
+ * tamper run is offline by construction, whatever HOME it gets.
+ */
+export function offlineCorepackEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const callerHome = base.HOME ?? base.USERPROFILE ?? "";
+  const corepackHome =
+    base.COREPACK_HOME != null && base.COREPACK_HOME !== ""
+      ? base.COREPACK_HOME
+      : join(callerHome, ".cache", "node", "corepack");
+  return { COREPACK_HOME: corepackHome, COREPACK_ENABLE_NETWORK: "0" };
+}
+
 function slotEnv(slot: Slot): NodeJS.ProcessEnv {
   const { tmp, home } = slot;
   return {
     ...cleanEnv(),
+    // Computed from the caller's env, before HOME is replaced below.
+    ...offlineCorepackEnv(),
     TMPDIR: tmp,
     TMP: tmp,
     TEMP: tmp,
