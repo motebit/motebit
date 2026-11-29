@@ -64,8 +64,10 @@
  *      outside packages/runtime, so `runtime.create…()` call sites pass.
  *   A3 No object literal or class in packages/ (outside packages/runtime
  *      and packages/planner), apps/ or services/ that defines
- *      `delegateStep` — by identifier, string or computed-string key — and
- *      no string `"delegateStep"` anywhere there (a computed key through a
+ *      `delegateStep` — by identifier, string or computed-string key — no
+ *      assignment to a property named `delegateStep` (`obj.delegateStep =`,
+ *      `X.prototype.delegateStep =`, `obj["delegateStep"] =`), and no
+ *      string `"delegateStep"` anywhere there (a computed key through a
  *      constant, `defineProperty`, a string index).
  *   A4 `MotebitRuntime.createSovereignDelegationAdapter` takes no URL: no
  *      parameter named *url* and no parameter type with a relay member.
@@ -148,7 +150,7 @@ const BLIND_SPOTS =
   "(3) a closure that captures a relay from somewhere other than a manager-method parameter (the managers are checked by type, not by data flow); " +
   "(4) a surface that forgets to call unbindRelay on Disconnect — held by the surface tests (apps/{web,desktop}/src/__tests__/relay-binding-switch.test.ts, apps/mobile/src/__tests__/relay-binding-attempt.test.ts); " +
   "(5) a removed-API call assembled at run time (a computed member from parts), and .js sources; " +
-  "(6) 4b: a relay plan-step adapter that never names the two classes — a hand-rolled class or object reaching a relay under a key assembled at run time (`'delegate' + 'Step'`), or the classes reached through a value the runtime hands out (`export *` from the planner, a factory returning the class) — a review item, not a gate catch; an approval row written through a store method other than `approvalStore.add`; an `invokeLocalTool` options object passed by reference is reported, never silently read; " +
+  "(6) 4b: a relay plan-step adapter that never names the two classes — a hand-rolled class or object reaching a relay under a key assembled at run time (`'delegate' + 'Step'`, in a literal, a class or an assignment alike), or the classes reached through a value the runtime hands out (`export *` from the planner, a factory returning the class) — a review item, not a gate catch; an approval row written through a store method other than `approvalStore.add`; an `invokeLocalTool` options object passed by reference is reported, never silently read; " +
   "(7) unscanned by the adapter rules: everything outside packages/, apps/ and services/ (scripts/, examples/, root config files), `__tests__/` and `*.test.*` files, `.d.ts` and .js sources (A1–A3, A5–A8), and packages/runtime and packages/planner (A1–A3, A5; packages/runtime only, for A8); " +
   "(8) A8 knows a PlanEngine only by the file's own bindings and the names planEngine / getPlanEngine(): a PlanEngine reached through another name (a parameter typed by an alias or `any`, a value returned by a function named otherwise, a destructured binding) calling setDelegationAdapter is not caught.";
 
@@ -729,6 +731,28 @@ function checkAdapterDoors(
         if (member != null) {
           violations.push(
             `${where(member)} — A3: a hand-built plan-step adapter (defines \`delegateStep\`) in ${rel.split("/")[0]}/`,
+          );
+        }
+      }
+      // A3: an adapter assembled by assignment — `obj.delegateStep = …`,
+      // `X.prototype.delegateStep = …`, `obj["delegateStep"] = …` (any
+      // assignment operator).
+      if (
+        inHandBuiltScope &&
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        n.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
+        const target = unwrap(n.left);
+        const key = ts.isPropertyAccessExpression(target)
+          ? target.name.text
+          : ts.isElementAccessExpression(target) &&
+              ts.isStringLiteralLike(target.argumentExpression)
+            ? target.argumentExpression.text
+            : undefined;
+        if (key === "delegateStep") {
+          violations.push(
+            `${where(n)} — A3: a hand-built plan-step adapter (assigns \`delegateStep\`) in ${rel.split("/")[0]}/`,
           );
         }
       }

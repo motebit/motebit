@@ -649,6 +649,32 @@ describe("check-runtime-single-relay-binding 4b r2: A3 covers packages/; A8 a Pl
     );
   });
 
+  it("A3: an adapter assembled by obj.delegateStep = … in apps/", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            "export const __planted: Record<string, unknown> = { relayIdentity: null };\n__planted.delegateStep = async () => undefined;",
+        },
+      ],
+      /apps\/web\/src\/web-app\.ts:\d+ — A3: a hand-built plan-step adapter \(assigns `delegateStep`\) in apps\//,
+    );
+  });
+
+  it("A3: an adapter assembled by X.prototype.delegateStep = … in apps/", () => {
+    expectFails(
+      [
+        {
+          file: SURFACE,
+          append:
+            "function __Planted(): void {}\n(__Planted.prototype as Record<string, unknown>).delegateStep = async () => undefined;\nvoid __Planted;",
+        },
+      ],
+      "A3: a hand-built plan-step adapter (assigns `delegateStep`) in apps/",
+    );
+  });
+
   it("A3: packages/planner, packages/runtime and test files in packages/ are not scanned", () => {
     const literal =
       "export const __planted = { relayIdentity: null, delegateStep: async () => undefined };";
