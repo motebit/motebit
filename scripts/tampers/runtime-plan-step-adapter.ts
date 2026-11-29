@@ -7,8 +7,9 @@
  *   - planner: the held-step settle check, the recovery check, the submit
  *     checks, the row written before the step_started yield, the row never
  *     overwritten, findUnresolvedDelegation reading the row, the adapter's
- *     abort (never conclusive, no failure report), the abort-aware wait, and
- *     the adapter's relay identity;
+ *     abort (never conclusive, no failure report), the abort-aware wait, the
+ *     adapter's relay identity, and a step's relay being its pin key AND its
+ *     pinned public key (`sameStepRelay`);
  *   - persistence / browser-persistence: the insert-if-absent row, the
  *     migration's table, the IndexedDB preload and cache;
  *   - runtime: bindRelay installing / unbindRelay aborting / a new
@@ -23,17 +24,23 @@
  *   - CLI: the unbound-REPL and daemon/serve capabilities bindings, serve's
  *     call site, delegate --plan's 402 text;
  *   - the gate: A1 (identifiers, runtime-exported aliases), A3 (any key,
- *     the string spelled, packages/ in scope), A6, A7, A8 (a PlanEngine's
- *     setDelegationAdapter, by the file's own bindings);
+ *     the string spelled, an assignment to the property, packages/ in
+ *     scope), A6, A7, A8 (a PlanEngine's setDelegationAdapter, by the
+ *     file's own bindings);
  *   - cold-review fixes: a re-post that finds no adapter in the gap after
  *     settleHeldStep is held, never failed (engine and runtime sweeps); a
  *     first submission's Running write and its row commit together (the
  *     engine's atomic call and row-first fallback; IndexedDB, SQLite and
- *     Expo single transactions); a row that cannot be written leaves the
- *     step un-submitted and not Running (the fallback's read-back, the
- *     submit's refusal); a Pending step held before its first submission
- *     blocks its goal (the durable mark, the in-process set, a Pending row,
- *     an unreadable row failing closed), at the runtime goal path too.
+ *     Expo single transactions);
+ *   - founder decision D1: a step whose row cannot be written fails before
+ *     it is sent (engine and runtime goal path), an optional one is
+ *     skipped, and an unconfirmable read-back (the row or the status
+ *     unreadable) holds without sending or failing; an unreadable row fails
+ *     closed;
+ *   - founder decision A1: the held-step view's reasons, filter and
+ *     since-when; the CLI record (its call site in `goal list`, its
+ *     record-only delegation test, its guidance) and the web goals panel
+ *     (its call site in `renderGoals`, its guidance).
  *
  * Not tampered, and why: the slot's listener clear and unsubscribe at
  * teardown, the adapter's loop-start abort check, its fetch refusal after
@@ -109,6 +116,12 @@ const RTD1 =
   "D1: a step whose relay row cannot be written fails before it is sent (runtime goal path)";
 const D1 = "D1: a step whose relay row cannot be written fails before it is sent";
 const A1 = "A1: the owner's held-step view";
+const STEP_RELAY = "packages/planner/src/step-relay.ts";
+const KEYED = "the step's relay is its pin key AND its pinned public key";
+const CLI_GOALS = "apps/cli/src/subcommands/goals.ts";
+const T_CLI_GOALS = "src/__tests__/goal-list-held.test.ts";
+const WEB_PANELS = "apps/web/src/ui/gated-panels.ts";
+const T_WEB_PANEL = "src/__tests__/goals-panel-held.test.ts";
 const CLI_HELD = "apps/cli/src/held-steps.ts";
 const T_CLI_HELD = "src/__tests__/held-steps.test.ts";
 const WEB_HELD = "apps/web/src/ui/held-steps.ts";
@@ -949,8 +962,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: '          if (!this.isDelegatedStep(step)) continue;\n          reason = "unreadable";\n',
-        to: '          if (this.isDelegatedStep(step) || !this.isDelegatedStep(step)) continue;\n          reason = "unreadable";\n',
+        from: '          if (!delegated(step)) continue;\n          reason = "unreadable";\n',
+        to: '          if (delegated(step) || !delegated(step)) continue;\n          reason = "unreadable";\n',
       },
     ],
     pkg: "@motebit/planner",
@@ -1008,6 +1021,98 @@ const TAMPERS: TamperEntry[] = [
     pkg: "@motebit/web",
     test: T_WEB_HELD,
     red: "buildHeldStepsSection (web goals panel) held elsewhere: plan, step, relay, since when, and reconnect guidance",
+  },
+  // ── final-head review ──
+  {
+    name: "sameStepRelay compares the pin key only (a re-keyed relay settles the step)",
+    edits: [
+      {
+        file: STEP_RELAY,
+        from: "  return a.pinKey === b.pinKey && (a.publicKey ?? null) === (b.publicKey ?? null);\n",
+        to: "  return a.pinKey === b.pinKey;\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${KEYED} with a task id: never polled through {A, K2} (settle and recovery)`,
+  },
+  {
+    name: "sameStepRelay compares the pin key only (resubmit path)",
+    edits: [
+      {
+        file: STEP_RELAY,
+        from: "  return a.pinKey === b.pinKey && (a.publicKey ?? null) === (b.publicKey ?? null);\n",
+        to: "  return a.pinKey === b.pinKey;\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${KEYED} with no task id: never resubmitted through {A, null}`,
+  },
+  {
+    name: "gate A3 forgets an adapter assembled by assignment",
+    edits: [
+      {
+        file: GATE,
+        from: '        if (key === "delegateStep") {\n',
+        to: '        if (key === "delegateStepRenamed") {\n',
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B_R2} A3: an adapter assembled by X.prototype.delegateStep = … in apps/`,
+    only: true,
+  },
+  {
+    name: "goal list renders no held-step record (its call site removed)",
+    edits: [
+      {
+        file: CLI_GOALS,
+        from: "  const heldLines = formatHeldPlanSteps(held, Date.now());\n",
+        to: "  const heldLines: string[] = held.length < 0 ? [] : [];\n",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_GOALS,
+    red: "motebit goal list: the held-step record renders a step held at a relay, with the relay it waits for",
+  },
+  {
+    name: "goal list counts delegation by capability (a local step reads as held)",
+    edits: [
+      {
+        file: CLI_GOALS,
+        from: '    delegatedBy: "record",\n',
+        to: '    delegatedBy: "capabilities",\n',
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_GOALS,
+    red: "motebit goal list: the held-step record does not list a step running locally (file_system, no row, no task id)",
+  },
+  {
+    name: "the CLI record claims a relay is connected now",
+    edits: [
+      {
+        file: CLI_HELD,
+        from: "describeHeldPlanStep(h, { relayBound: false })",
+        to: "describeHeldPlanStep(h, { relayBound: true })",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_HELD,
+    red: "formatHeldPlanSteps (CLI held-step record) held elsewhere: names the plan, the step, the relay, since when, and the reconnect guidance",
+  },
+  {
+    name: "the goals panel renders no held-step record (its call site removed)",
+    edits: [
+      {
+        file: WEB_PANELS,
+        from: "    if (heldSection != null) goalList.appendChild(heldSection);\n",
+        to: "    void heldSection;\n",
+      },
+    ],
+    pkg: "@motebit/web",
+    test: T_WEB_PANEL,
+    red: "goals panel renderGoals: the held-step record renders .goal-held with the held step when the panel opens",
   },
 ];
 
