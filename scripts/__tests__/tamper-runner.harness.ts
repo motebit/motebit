@@ -30,6 +30,7 @@ import { expect } from "vitest";
 import { cleanEnv } from "../lib/differential-tree.js";
 
 import type { RunTampersSummary, TamperEntry } from "../lib/tamper-runner";
+import { offlineCorepackEnv } from "../lib/tamper-runner";
 
 export const RUNNER = resolve(__dirname, "../lib/tamper-runner.ts");
 const FIXTURE = resolve(__dirname, "tamper-runner-fixture");
@@ -264,6 +265,11 @@ function driverEnv(fx: Fx, extra: Record<string, string> = {}): NodeJS.ProcessEn
     ...extra,
     TMPDIR: fx.tmp,
     HOME: fx.home,
+    // The driver's HOME is fake, so the runner's offline corepack fence
+    // (which keeps the CALLER's cache) would find no pnpm there: the driver
+    // inherits the real caller's corepack cache, resolved before HOME is
+    // replaced, and stays offline.
+    ...offlineCorepackEnv(),
     FX_PORT: String(fx.port),
     FX_LEAK: fx.leak,
     FX_STATE: fx.state,
