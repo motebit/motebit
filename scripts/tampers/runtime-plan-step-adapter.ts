@@ -105,13 +105,19 @@ const T_EXPO = "src/__tests__/expo-plan-step-relays.test.ts";
 const GATE4B =
   "check-runtime-single-relay-binding 4b: only the runtime builds a relay plan-step adapter";
 const T_HOLD = "src/__tests__/plan-row-write-hold.test.ts";
-const RTHOLD = "a step whose relay row cannot be written keeps its goal blocked (4b F1)";
-const PEND = "a Pending step held before its first submission keeps its goal blocked (4b F1)";
+const RTD1 =
+  "D1: a step whose relay row cannot be written fails before it is sent (runtime goal path)";
+const D1 = "D1: a step whose relay row cannot be written fails before it is sent";
+const A1 = "A1: the owner's held-step view";
+const CLI_HELD = "apps/cli/src/held-steps.ts";
+const T_CLI_HELD = "src/__tests__/held-steps.test.ts";
+const WEB_HELD = "apps/web/src/ui/held-steps.ts";
+const T_WEB_HELD = "src/__tests__/held-steps-section.test.ts";
 const GATE4B_R2 =
   "check-runtime-single-relay-binding 4b r2: A3 covers packages/; A8 a PlanEngine's setDelegationAdapter";
 
 const MAY_POST_BEFORE =
-  "          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            // A Pending step held here (its row names another relay, or\n            // cannot be read) keeps its goal blocked like a Running one.\n            if (step.status === StepStatus.Pending) this.holdUnsubmitted(step.step_id, Date.now());\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n          const hadRow";
+  "          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n          const hadRow";
 const MAY_POST_AFTER =
   "          // aborted, so it sends nothing).\n          if (!this.mayPost(step.step_id, isRepost, capturedIdentity)) {\n            yield this.boundElsewhereChunk(plan, step);\n            return;\n          }\n";
 
@@ -158,8 +164,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {\n",
-        to: "            this.store.updateStep(step.step_id, running);\n            if (Number.isNaN(0)) {\n",
+        from: "            const outcome = this.startUnderRelay(\n              step.step_id,\n              running,\n              capturedIdentity,\n              firstSubmittedAt,\n            );\n",
+        to: '            this.store.updateStep(step.step_id, running);\n            const outcome: string = "started";\n',
       },
       {
         file: ENGINE,
@@ -176,8 +182,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: "            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {\n",
-        to: "            this.store.updateStep(step.step_id, running);\n            if (Number.isNaN(0)) {\n",
+        from: "            const outcome = this.startUnderRelay(\n              step.step_id,\n              running,\n              capturedIdentity,\n              firstSubmittedAt,\n            );\n",
+        to: '            this.store.updateStep(step.step_id, running);\n            const outcome: string = "started";\n',
       },
     ],
     pkg: "@motebit/planner",
@@ -301,32 +307,6 @@ const TAMPERS: TamperEntry[] = [
     pkg: "@motebit/planner",
     test: T_TABLE,
     red: `${ORDER} a store without the atomic write gets the row FIRST, then the Running transition`,
-  },
-  {
-    name: "the fallback marks the step Running though its row was not written",
-    edits: [
-      {
-        file: ENGINE,
-        from: "    if (!this.rowNames(stepId, identity)) return false;\n",
-        to: "",
-      },
-    ],
-    pkg: "@motebit/planner",
-    test: T_TABLE,
-    red: `${ORDER} a row that cannot be written: nothing is submitted, the step is not Running, and its plan is held, not failed`,
-  },
-  {
-    name: "the engine submits a step whose row could not be written",
-    edits: [
-      {
-        file: ENGINE,
-        from: "            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt)) {\n",
-        to: "            if (!this.startUnderRelay(step.step_id, running, capturedIdentity, firstSubmittedAt) && false) {\n",
-      },
-    ],
-    pkg: "@motebit/planner",
-    test: T_TABLE,
-    red: `${ORDER} a row that cannot be written: nothing is submitted, the step is not Running, and its plan is held, not failed`,
   },
   {
     name: "the engine ignores the store's atomic write",
@@ -874,102 +854,160 @@ const TAMPERS: TamperEntry[] = [
     red: `${GATE4B_R2} A8: a planner PlanEngine's setDelegationAdapter called outside packages/runtime`,
     only: true,
   },
-  // ── round 3 (F1): a Pending step held before its first submission blocks its goal ──
+  // ── D1: a step whose relay row cannot be written fails before it is sent ──
   {
-    name: "findUnresolvedDelegation ignores held Pending steps (runtime re-plans and re-buys)",
+    name: "D1 off: a step whose row was not written is submitted anyway (runtime goal path)",
     edits: [
       {
         file: ENGINE,
-        from: "        if (step.status === StepStatus.Pending) {\n          const row = this.readStepRelay(step.step_id);\n",
-        to: "        if (step.status === StepStatus.Pending && Number.isNaN(0)) {\n          const row = this.readStepRelay(step.step_id);\n",
+        from: '            if (outcome === "not_written") {\n',
+        to: '            if (outcome === "not_written" && Number.isNaN(0)) {\n',
       },
     ],
     pkg: "@motebit/runtime",
     test: T_HOLD,
-    red: `${RTHOLD} fire 2 resumes the held plan: no second plan, step 1 not re-bought, step 2 submitted exactly once`,
+    red: `${RTD1} fire 1 fails P1 with zero submits for step 2; fire 2 re-plans; never an unknown paid outcome`,
     rebuild: ["@motebit/planner"],
   },
   {
-    name: "the row-write hold is not marked at all (runtime: the goal is re-planned)",
+    name: "D1 holds instead of failing (the round-3 shape: the goal re-buys)",
     edits: [
       {
         file: ENGINE,
-        from: "                this.holdUnsubmitted(step.step_id, firstSubmittedAt);\n",
-        to: "                void firstSubmittedAt;\n",
-      },
-    ],
-    pkg: "@motebit/runtime",
-    test: T_HOLD,
-    red: `${RTHOLD} while the row still cannot be written, the goal stays blocked: no new plan, no submit, createPlan refuses`,
-    rebuild: ["@motebit/planner"],
-  },
-  {
-    name: "the hold's durable mark is not written (a restart re-plans)",
-    edits: [
-      {
-        file: ENGINE,
-        from: "      this.store.updateStep(stepId, { started_at: at, updated_at: at });\n",
-        to: "      void at;\n",
+        from: '    return status === StepStatus.Pending ? "not_written" : "uncertain";\n',
+        to: '    return status === StepStatus.Pending ? "uncertain" : "uncertain";\n',
       },
     ],
     pkg: "@motebit/planner",
     test: T_TABLE,
-    red: `${PEND} the row-write hold is durable: a fresh engine on the same store still blocks the goal`,
+    red: `${D1} both writes fail: zero submits; the step and its plan fail; no unknown paid outcome`,
   },
   {
-    name: "findUnresolvedDelegation ignores the durable mark",
-    edits: [{ file: ENGINE, from: "            step.started_at != null ||\n", to: "" }],
-    pkg: "@motebit/planner",
-    test: T_TABLE,
-    red: `${PEND} the row-write hold is durable: a fresh engine on the same store still blocks the goal`,
-  },
-  {
-    name: "findUnresolvedDelegation ignores the in-process hold",
+    name: "an unreadable read-back is treated as no row (a Running step is failed)",
     edits: [
       {
         file: ENGINE,
-        from: "            this._heldUnsubmitted.has(step.step_id)\n",
-        to: "            Number.isNaN(0)\n",
+        from: '    if (row === UNREADABLE_ROW) return "uncertain";\n',
+        to: '    if (row === UNREADABLE_ROW) return "not_written";\n',
       },
     ],
     pkg: "@motebit/planner",
     test: T_TABLE,
-    red: `${PEND} when the step cannot be marked either, this process still blocks the goal`,
+    red: `${D1} the read-back throws after the atomic write landed: nothing sent, no failure written; the Running step blocks its goal`,
   },
   {
-    name: "findUnresolvedDelegation ignores a Pending step's row",
+    name: "an unreadable step status after a failed row write is treated as Pending (failed)",
     edits: [
       {
         file: ENGINE,
-        from: "            (row != null && (row !== UNREADABLE_ROW || this.isDelegatedStep(step))) ||\n",
-        to: "            (row === UNREADABLE_ROW && this.isDelegatedStep(step)) ||\n",
+        from: '    } catch {\n      return "uncertain";\n    }\n    return status',
+        to: '    } catch {\n      return "not_written";\n    }\n    return status',
       },
     ],
     pkg: "@motebit/planner",
     test: T_TABLE,
-    red: `${PEND} a Pending step with a row (its Running write did not land) blocks the goal, then is submitted once on resume`,
+    red: `${D1} the step's status cannot be read after a failed row write: held, not failed, nothing sent`,
   },
   {
-    name: "findUnresolvedDelegation treats an unreadable row as no row",
+    name: "a D1 failure of an optional step fails its plan",
     edits: [
       {
         file: ENGINE,
-        from: "            (row != null && (row !== UNREADABLE_ROW || this.isDelegatedStep(step))) ||\n",
-        to: "            (row != null && row !== UNREADABLE_ROW) ||\n",
+        from: '              yield { type: "step_failed", step: failedStep, error: STEP_RELAY_NOT_RECORDED };\n              if (!step.optional) {\n',
+        to: '              yield { type: "step_failed", step: failedStep, error: STEP_RELAY_NOT_RECORDED };\n              if (step.optional || !step.optional) {\n',
       },
     ],
     pkg: "@motebit/planner",
     test: T_TABLE,
-    red: `${PEND} an unreadable row fails closed: a Pending delegated step is not submitted and blocks its goal`,
+    red: `${D1} an optional step whose row cannot be written is failed and skipped; the plan goes on`,
   },
   {
-    name: "a row read error reads as no row (F3 fail-open)",
+    name: "a row read error reads as no row (F3 fail-open: a Pending step is sent)",
     edits: [
       { file: ENGINE, from: "        return UNREADABLE_ROW;\n", to: "        return null;\n" },
     ],
     pkg: "@motebit/planner",
     test: T_TABLE,
-    red: `${PEND} an unreadable row fails closed: a Pending delegated step is not submitted and blocks its goal`,
+    red: `${D1} an unreadable row fails closed: a Pending step is never sent; a Running one blocks its goal`,
+  },
+  // ── A1: the owner's held-step view ──
+  {
+    name: "the held view drops Pending steps held for another relay",
+    edits: [
+      {
+        file: ENGINE,
+        from: '          reason = running ? "held_elsewhere" : "not_yet_submitted";\n',
+        to: '          if (!running) continue;\n          reason = "held_elsewhere";\n',
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${A1} a Pending step whose row names another relay: not yet submitted, since its updated_at`,
+  },
+  {
+    name: "the held view drops unreadable rows",
+    edits: [
+      {
+        file: ENGINE,
+        from: '          if (!this.isDelegatedStep(step)) continue;\n          reason = "unreadable";\n',
+        to: "          continue;\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${A1} a Running delegated step whose row is unreadable: unreadable`,
+  },
+  {
+    name: "the held view lists steps bound to the current relay",
+    edits: [
+      {
+        file: ENGINE,
+        from: "          if (sameStepRelay(stepRelayIdentityOf(row), current)) continue;\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${A1} steps bound to the current relay, Pending steps with no row, and finished steps are not listed`,
+  },
+  {
+    name: "the held view dates a Pending step by its row, not its updated_at",
+    edits: [
+      {
+        file: ENGINE,
+        from: "          since: running ? (step.started_at ?? null) : step.updated_at,\n",
+        to: "          since: running ? (step.started_at ?? null) : (relay != null ? 1 : null),\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${A1} a Pending step whose row names another relay: not yet submitted, since its updated_at`,
+  },
+  {
+    name: "the CLI record omits the guidance line",
+    edits: [
+      {
+        file: CLI_HELD,
+        from: "    lines.push(`            ${sanitizeRelayText(guidance)}`);\n",
+        to: "    void guidance;\n",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_HELD,
+    red: "formatHeldPlanSteps (CLI held-step record) held elsewhere: names the plan, the step, the relay, since when, and the reconnect guidance",
+  },
+  {
+    name: "the web record omits the guidance line",
+    edits: [
+      {
+        file: WEB_HELD,
+        from: "    row.append(title, line, hint);\n",
+        to: "    row.append(title, line);\n",
+      },
+    ],
+    pkg: "@motebit/web",
+    test: T_WEB_HELD,
+    red: "buildHeldStepsSection (web goals panel) held elsewhere: plan, step, relay, since when, and reconnect guidance",
   },
 ];
 
