@@ -21,6 +21,7 @@ import type { PlanChunk } from "@motebit/runtime";
 import { renderMarkdown, type HireComposeRequest } from "./chat";
 import { setEmptyPulse, setEmptyRow } from "./empty-states";
 import { GOAL_VIEW_RESULT_EVENT } from "./slab-goal-artifact";
+import { buildHeldStepsSection } from "./held-steps";
 import {
   createAgentsController,
   createMemoryController,
@@ -520,13 +521,15 @@ export function initGatedPanels(ctx: WebContext, hooks: GatedPanelsHooks = {}): 
       .sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0));
 
     goalList.innerHTML = "";
+    const now = Date.now();
+    // The held-step record (design 4b A1): read-only, above the cards.
+    const heldSection = buildHeldStepsSection(ctx.app.getRuntime()?.listHeldPlanSteps() ?? [], now);
+    if (heldSection != null) goalList.appendChild(heldSection);
     if (panelGoals.length === 0) {
       goalEmpty.style.display = "";
       return;
     }
     goalEmpty.style.display = "none";
-
-    const now = Date.now();
 
     for (const goal of panelGoals) {
       const goalStatus = String(goal.status);
