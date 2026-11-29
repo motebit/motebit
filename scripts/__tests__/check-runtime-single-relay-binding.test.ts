@@ -675,6 +675,24 @@ describe("check-runtime-single-relay-binding 4b r2: A3 covers packages/; A8 a Pl
     );
   });
 
+  for (const [label, code] of [
+    ["an array destructuring target", "[__o.delegateStep] = [async () => undefined];"],
+    ["an object destructuring target", "({ x: __o.delegateStep } = { x: async () => undefined });"],
+    ["a for…of target", "for (__o.delegateStep of [async () => undefined]) void 0;"],
+  ] as const) {
+    it(`A3: delegateStep as ${label} in apps/`, () => {
+      expectFails(
+        [
+          {
+            file: SURFACE,
+            append: `const __o: Record<string, unknown> = { relayIdentity: null };\n${code}\nvoid __o;`,
+          },
+        ],
+        "A3: names the plan-step adapter member `.delegateStep` in apps/",
+      );
+    });
+  }
+
   it("A3: packages/planner, packages/runtime and test files in packages/ are not scanned", () => {
     const literal =
       "export const __planted = { relayIdentity: null, delegateStep: async () => undefined };";

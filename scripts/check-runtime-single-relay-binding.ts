@@ -66,7 +66,9 @@
  *      and packages/planner), apps/ or services/ that defines
  *      `delegateStep` — by identifier, string or computed-string key — no
  *      assignment to a property named `delegateStep` (`obj.delegateStep =`,
- *      `X.prototype.delegateStep =`, `obj["delegateStep"] =`), and no
+ *      `X.prototype.delegateStep =`, `obj["delegateStep"] =`), no other
+ *      `.delegateStep` member access (a destructuring or `for…of` target
+ *      such as `[o.delegateStep] = …`, or a read), and no
  *      string `"delegateStep"` anywhere there (a computed key through a
  *      constant, `defineProperty`, a string index).
  *   A4 `MotebitRuntime.createSovereignDelegationAdapter` takes no URL: no
@@ -755,6 +757,25 @@ function checkAdapterDoors(
             `${where(n)} — A3: a hand-built plan-step adapter (assigns \`delegateStep\`) in ${rel.split("/")[0]}/`,
           );
         }
+      }
+      // A3: any other `.delegateStep` member access — a destructuring or
+      // `for…of` target (`[o.delegateStep] = …`, `({ x: o.delegateStep } =
+      // …)`, `for (o.delegateStep of …)`) or a read that drives an adapter by
+      // hand. Product code outside the adapter homes has no reason to touch it.
+      if (
+        inHandBuiltScope &&
+        ts.isPropertyAccessExpression(n) &&
+        n.name.text === "delegateStep" &&
+        !(
+          ts.isBinaryExpression(n.parent) &&
+          n.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          n.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+          unwrap(n.parent.left) === n
+        )
+      ) {
+        violations.push(
+          `${where(n)} — A3: names the plan-step adapter member \`.delegateStep\` in ${rel.split("/")[0]}/ (a hand-built or hand-driven adapter; a destructuring or for…of target assigns it)`,
+        );
       }
       // A8: a planner PlanEngine's setDelegationAdapter called outside the
       // runtime — it skips the runtime wrapper's refusal of a relay adapter
