@@ -107,11 +107,30 @@ describe("tamper-runner applies the fence where it spawns", () => {
   });
 
   it("makePlan's pnpm lookup is spawned with that env", () => {
-    spawned.length = 0;
-    const plan = makePlanCanary(ROOT, ["@motebit/planner"]);
-    expect(plan.pkgDirs.get("@motebit/planner")).toBe("packages/planner");
-    expect(spawned).toHaveLength(1);
-    expect(spawned[0]!.env?.COREPACK_ENABLE_NETWORK).toBe("0");
-    expect(spawned[0]!.env?.COREPACK_HOME).toBe(offlineCorepackEnv().COREPACK_HOME);
+    // Same reasoning as the slotEnv test: scrub the caller's corepack settings
+    // so a lookup that spawns with the ambient env (or no fence) goes red.
+    const keys = [
+      "COREPACK_HOME",
+      "COREPACK_ENABLE_NETWORK",
+      "XDG_CACHE_HOME",
+      "LOCALAPPDATA",
+      "HOME",
+    ];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) delete process.env[k];
+      process.env.HOME = "/caller-home";
+      spawned.length = 0;
+      const plan = makePlanCanary(ROOT, ["@motebit/planner"]);
+      expect(plan.pkgDirs.get("@motebit/planner")).toBe("packages/planner");
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]!.env?.COREPACK_ENABLE_NETWORK).toBe("0");
+      expect(spawned[0]!.env?.COREPACK_HOME).toBe("/caller-home/.cache/node/corepack");
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
   });
 });

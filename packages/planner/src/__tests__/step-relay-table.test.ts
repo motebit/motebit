@@ -988,6 +988,10 @@ describe("A1: the owner's held-step view", () => {
     const words = describeHeldPlanStep(h!, { relayBound: false });
     expect(words.status).toBe("No relay or task was recorded for it on this device");
     expect(words.guidance).toMatch(/^Waiting for its result/);
+    // Nothing records that this step was sent, so the guidance must never say
+    // it was submitted to a relay — only that it is never resubmitted here.
+    expect(words.guidance).toContain("never resubmitted here");
+    expect(words.guidance).not.toMatch(/submitted to/);
   });
 
   it("every Running step that blocks a goal is in the record, and the record lists no other Running step", () => {
