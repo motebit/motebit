@@ -72,12 +72,30 @@ describe("tamper-runner offlineCorepackEnv", () => {
 
 describe("tamper-runner applies the fence where it spawns", () => {
   it("a slot's child env: the caller's corepack cache (never the slot's HOME) and no network", () => {
-    const callerCache = offlineCorepackEnv().COREPACK_HOME;
-    const env = slotEnvCanary({ tmp: "/slot/tmp", home: "/slot/home", token: "t" });
-    expect(env.HOME).toBe("/slot/home");
-    expect(env.COREPACK_ENABLE_NETWORK).toBe("0");
-    expect(env.COREPACK_HOME).toBe(callerCache);
-    expect(env.COREPACK_HOME?.startsWith("/slot/home")).toBe(false);
+    // A caller with no corepack settings of its own (inside a tamper slot
+    // the ambient env already carries the fence, which would mask a slotEnv
+    // that drops it): the fence must come from slotEnv itself.
+    const keys = [
+      "COREPACK_HOME",
+      "COREPACK_ENABLE_NETWORK",
+      "XDG_CACHE_HOME",
+      "LOCALAPPDATA",
+      "HOME",
+    ];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) delete process.env[k];
+      process.env.HOME = "/caller-home";
+      const env = slotEnvCanary({ tmp: "/slot/tmp", home: "/slot/home", token: "t" });
+      expect(env.HOME).toBe("/slot/home");
+      expect(env.COREPACK_ENABLE_NETWORK).toBe("0");
+      expect(env.COREPACK_HOME).toBe("/caller-home/.cache/node/corepack");
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
   });
 
   it("the runner's workspace lookup env carries the fence", () => {
