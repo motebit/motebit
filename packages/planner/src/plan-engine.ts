@@ -155,19 +155,35 @@ export interface HeldPlanStep {
  * Guidance never offers an action that ends a step (owner abandon is
  * deferred, design 4b §5); it says only what the step is waiting for.
  */
-export function describeHeldPlanStep(h: HeldPlanStep): { status: string; guidance: string } {
+export function describeHeldPlanStep(
+  h: HeldPlanStep,
+  opts: { relayBound?: boolean } = {},
+): { status: string; guidance: string } {
   const pin = h.pinKey ?? "unknown";
+  // A reader with no relay binding (the CLI's `goal list`) never claims a
+  // relay is "connected now": the step is waiting for its relay.
+  const bound = opts.relayBound ?? true;
   switch (h.reason) {
     case "held_elsewhere":
-      return {
-        status: `Submitted to relay ${pin}, not the relay connected now`,
-        guidance: `Waiting for this relay: reconnect relay ${pin} to settle it.`,
-      };
+      return bound
+        ? {
+            status: `Submitted to relay ${pin}, not the relay connected now`,
+            guidance: `Waiting for this relay: reconnect relay ${pin} to settle it.`,
+          }
+        : {
+            status: `Submitted to relay ${pin}`,
+            guidance: `Waiting for relay ${pin}: it settles when this device is connected to it.`,
+          };
     case "not_yet_submitted":
-      return {
-        status: `Not yet submitted; recorded for relay ${pin}`,
-        guidance: `Waiting for this relay: reconnect relay ${pin} to send it.`,
-      };
+      return bound
+        ? {
+            status: `Not yet submitted; recorded for relay ${pin}`,
+            guidance: `Waiting for this relay: reconnect relay ${pin} to send it.`,
+          }
+        : {
+            status: `Not yet submitted; recorded for relay ${pin}`,
+            guidance: `Waiting for relay ${pin}: it is sent when this device is connected to it.`,
+          };
     case "no_relay_recorded":
       return {
         status: "No relay was recorded for it on this device",
@@ -385,10 +401,24 @@ export class PlanEngine {
    *   or a Pending delegated step whose row is unreadable.
    * A step bound to the current relay is not listed: it settles or is sent
    * here. Writes nothing; nothing here ends a held step.
+   *
+   * `delegatedBy` decides when a step with no readable row counts as
+   * delegated: `"capabilities"` (default) uses this engine's local
+   * capabilities, as the engine itself does; `"record"` requires a relay
+   * task id on the step, for a reader whose engine has no real local
+   * capabilities (the CLI's `goal list`), where a step running locally
+   * would otherwise read as delegated.
    */
-  listHeldSteps(motebitId: string): HeldPlanStep[] {
+  listHeldSteps(
+    motebitId: string,
+    opts: { delegatedBy?: "capabilities" | "record" } = {},
+  ): HeldPlanStep[] {
     const plans = this.store.listActivePlans != null ? this.store.listActivePlans(motebitId) : [];
     const current = this.config.delegationAdapter?.relayIdentity;
+    const delegated = (s: PlanStep): boolean =>
+      opts.delegatedBy === "record"
+        ? s.delegation_task_id != null && s.delegation_task_id !== ""
+        : this.isDelegatedStep(s);
     const out: HeldPlanStep[] = [];
     for (const plan of plans) {
       for (const step of this.store.getStepsForPlan(plan.plan_id)) {
@@ -397,10 +427,10 @@ export class PlanEngine {
         const row = this.readStepRelay(step.step_id);
         let reason: HeldPlanStepReason;
         if (row === UNREADABLE_ROW) {
-          if (!this.isDelegatedStep(step)) continue;
+          if (!delegated(step)) continue;
           reason = "unreadable";
         } else if (row == null) {
-          if (!running || !this.isDelegatedStep(step)) continue;
+          if (!running || !delegated(step)) continue;
           reason = "no_relay_recorded";
         } else {
           if (sameStepRelay(stepRelayIdentityOf(row), current)) continue;

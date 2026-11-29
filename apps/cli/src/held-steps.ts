@@ -15,7 +15,8 @@ export function formatHeldPlanSteps(held: readonly HeldPlanStep[], now: number):
   if (held.length === 0) return [];
   const lines = [`Held delegated steps (${held.length}):`, ""];
   for (const h of held) {
-    const { status, guidance } = describeHeldPlanStep(h);
+    // `goal list` binds no relay: never "the relay connected now".
+    const { status, guidance } = describeHeldPlanStep(h, { relayBound: false });
     const since = h.since != null ? formatTimeAgo(Math.max(0, now - h.since)) : "unknown";
     const plan = sanitizeRelayText(h.plan.title);
     const step = sanitizeRelayText(h.step.description);

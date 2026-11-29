@@ -131,8 +131,9 @@ class Relay implements StepDelegationAdapter {
   constructor(
     readonly name: string,
     public mode: Mode,
+    publicKey: string | null = null,
   ) {
-    this.relayIdentity = { pinKey: name, publicKey: null };
+    this.relayIdentity = { pinKey: name, publicKey };
   }
   delegateStep(
     step: PlanStep,
@@ -178,13 +179,16 @@ function engineOn(store: InMemoryPlanStore, adapter: StepDelegationAdapter): Pla
 }
 
 /** Submit step s1 at A (in the given mode) and leave it held. */
-async function heldAtA(mode: "lost" | "held"): Promise<{
+async function heldAtA(
+  mode: "lost" | "held",
+  publicKey: string | null = null,
+): Promise<{
   store: InMemoryPlanStore;
   engine: PlanEngine;
   a: Relay;
 }> {
   const store = planStore([mkStep("s1", 0), mkStep("s2", 1)]);
-  const a = new Relay("relay-a.invalid", mode);
+  const a = new Relay("relay-a.invalid", mode, publicKey);
   const engine = engineOn(store, a);
   const first = await collect(engine.executePlan(PLAN, deps));
   expect(first.map((c) => c.type)).toContain("plan_undetermined");
@@ -194,6 +198,53 @@ async function heldAtA(mode: "lost" | "held"): Promise<{
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("the step's relay is its pin key AND its pinned public key", () => {
+  // Held under {A, K1}; a binding of the same pin key with no key or another
+  // key is another relay (a re-keyed or unpinned A), never this step's.
+  const others: Array<[string, string | null]> = [
+    ["{A, null}", null],
+    ["{A, K2}", "key-2"],
+  ];
+  for (const [label, key] of others) {
+    it(`with a task id: never polled through ${label} (settle and recovery)`, async () => {
+      const { store, engine } = await heldAtA("held", "key-1");
+      const other = new Relay("relay-a.invalid", "complete", key);
+      other.settled = true;
+      engine.setDelegationAdapter(other);
+
+      await collect(engine.resumePlan(PLAN, deps));
+      await collect(engine.recoverDelegatedSteps(MOTE, deps));
+
+      expect(other.polls).toEqual([]);
+      expect(other.submits).toEqual([]);
+      expect(store.getStep("s1")!.status).toBe(StepStatus.Running);
+    });
+
+    it(`with no task id: never resubmitted through ${label}`, async () => {
+      const { store, engine } = await heldAtA("lost", "key-1");
+      const other = new Relay("relay-a.invalid", "complete", key);
+      engine.setDelegationAdapter(other);
+
+      await collect(engine.resumePlan(PLAN, deps));
+
+      expect(other.submits).toEqual([]);
+      expect(store.getStep("s1")!.status).toBe(StepStatus.Running);
+    });
+  }
+
+  it("through {A, K1} itself the held step settles (positive control)", async () => {
+    const { store, engine } = await heldAtA("held", "key-1");
+    const same = new Relay("relay-a.invalid", "complete", "key-1");
+    same.settled = true;
+    engine.setDelegationAdapter(same);
+
+    await collect(engine.resumePlan(PLAN, deps));
+
+    expect(same.polls).toEqual(["relay-a.invalid-task-s1"]);
+    expect(store.getStep("s1")!.status).toBe(StepStatus.Completed);
+  });
 });
 
 describe("held steps across a rebind (submitted at A, now bound to B)", () => {
@@ -873,6 +924,38 @@ describe("A1: the owner's held-step view", () => {
       },
     );
     expect(v).toEqual([]);
+  });
+
+  it('delegatedBy "record": a Running step with no row counts as delegated only with a relay task id', () => {
+    const store = planStore([
+      mkStep("s1", 0, {
+        status: StepStatus.Running,
+        started_at: 7,
+        required_capabilities: ["file_system" as never],
+      }),
+      mkStep("s2", 1, {
+        status: StepStatus.Running,
+        started_at: 7,
+        required_capabilities: ["file_system" as never],
+        delegation_task_id: "task-2",
+      }),
+    ]);
+    const engine = new PlanEngine(store, { driverLocks: new PlanDriverLocks() });
+    expect(engine.listHeldSteps(MOTE).map((h) => h.step.step_id)).toEqual(["s1", "s2"]);
+    expect(
+      engine.listHeldSteps(MOTE, { delegatedBy: "record" }).map((h) => h.step.step_id),
+    ).toEqual(["s2"]);
+  });
+
+  it("with no relay bound, the owner's words never claim a relay is connected now", () => {
+    const base = viewOf([mkStep("s1", 0, { status: StepStatus.Running, started_at: 7 })], (s) =>
+      s.recordStepRelay(row("s1", "relay-b.invalid")),
+    )[0]!;
+    for (const reason of ["held_elsewhere", "not_yet_submitted"] as const) {
+      const { status, guidance } = describeHeldPlanStep({ ...base, reason }, { relayBound: false });
+      expect(`${status} ${guidance}`).not.toContain("connected now");
+      expect(guidance).toMatch(/^Waiting for relay relay-b\.invalid/);
+    }
   });
 
   it("the owner's words name the relay and offer no action that ends a step", () => {

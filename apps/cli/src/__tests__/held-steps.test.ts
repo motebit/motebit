@@ -51,13 +51,20 @@ describe("formatHeldPlanSteps (CLI held-step record)", () => {
     expect(out).toContain("plan-123  Hire for the report — step 2: Summarize the sources");
     expect(out).toContain("Submitted to relay relay-a.invalid");
     expect(out).toContain("(since 2h ago)");
-    expect(out).toContain("Waiting for this relay: reconnect relay relay-a.invalid to settle it.");
+    expect(out).toContain(
+      "Waiting for relay relay-a.invalid: it settles when this device is connected to it.",
+    );
+    // `goal list` binds no relay: it never claims one is connected now.
+    expect(out).not.toContain("connected now");
   });
 
   it("not yet submitted: names the relay it is recorded for", () => {
     const out = formatHeldPlanSteps([held("not_yet_submitted", "relay-b.invalid")], NOW).join("\n");
     expect(out).toContain("Not yet submitted; recorded for relay relay-b.invalid");
-    expect(out).toContain("reconnect relay relay-b.invalid to send it.");
+    expect(out).toContain(
+      "Waiting for relay relay-b.invalid: it is sent when this device is connected to it.",
+    );
+    expect(out).not.toContain("connected now");
   });
 
   it("no relay recorded, and unreadable: honest waiting text without a relay", () => {
