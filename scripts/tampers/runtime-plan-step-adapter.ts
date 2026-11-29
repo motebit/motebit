@@ -950,7 +950,7 @@ const TAMPERS: TamperEntry[] = [
       {
         file: ENGINE,
         from: '          if (!this.isDelegatedStep(step)) continue;\n          reason = "unreadable";\n',
-        to: "          continue;\n",
+        to: '          if (this.isDelegatedStep(step) || !this.isDelegatedStep(step)) continue;\n          reason = "unreadable";\n',
       },
     ],
     pkg: "@motebit/planner",
