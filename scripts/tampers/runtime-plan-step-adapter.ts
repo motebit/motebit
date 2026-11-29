@@ -116,6 +116,8 @@ const RTD1 =
   "D1: a step whose relay row cannot be written fails before it is sent (runtime goal path)";
 const D1 = "D1: a step whose relay row cannot be written fails before it is sent";
 const A1 = "A1: the owner's held-step view";
+const RUNNER = "scripts/lib/tamper-runner.ts";
+const T_RUNNER_OFFLINE = "scripts/__tests__/tamper-runner.offline.test.ts";
 const STEP_RELAY = "packages/planner/src/step-relay.ts";
 const KEYED = "the step's relay is its pin key AND its pinned public key";
 const CLI_GOALS = "apps/cli/src/subcommands/goals.ts";
@@ -962,8 +964,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ENGINE,
-        from: '          if (!delegated(step)) continue;\n          reason = "unreadable";\n',
-        to: '          if (delegated(step) || !delegated(step)) continue;\n          reason = "unreadable";\n',
+        from: '          if (!running && !this.isDelegatedStep(step)) continue;\n          reason = "unreadable";\n',
+        to: '          if (running || !running) continue;\n          reason = "unreadable";\n',
       },
     ],
     pkg: "@motebit/planner",
@@ -1076,17 +1078,30 @@ const TAMPERS: TamperEntry[] = [
     red: "motebit goal list: the held-step record renders a step held at a relay, with the relay it waits for",
   },
   {
-    name: "goal list counts delegation by capability (a local step reads as held)",
+    name: "goal list prints no held section when goals are scheduled",
     edits: [
       {
         file: CLI_GOALS,
-        from: '    delegatedBy: "record",\n',
-        to: '    delegatedBy: "capabilities",\n',
+        from: '  if (heldLines.length > 0) console.log(`${heldLines.join("\\n")}\\n`);\n',
+        to: "  void heldLines;\n",
       },
     ],
     pkg: "motebit",
     test: T_CLI_GOALS,
-    red: "motebit goal list: the held-step record does not list a step running locally (file_system, no row, no task id)",
+    red: "motebit goal list: the held-step record with goals scheduled, prints the goal table and then the held section",
+  },
+  {
+    name: "goal list's engine gets capabilities (a blocking step drops out of the record)",
+    edits: [
+      {
+        file: CLI_GOALS,
+        from: "  const held = new PlanEngine(moteDb.planStore).listHeldSteps(motebitId);\n",
+        to: '  const held = new PlanEngine(moteDb.planStore, {\n    localCapabilities: ["file_system" as never],\n  }).listHeldSteps(motebitId);\n',
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_GOALS,
+    red: "motebit goal list: the held-step record a Running step with a required capability and no row or task id blocks the goal runner, so it is listed",
   },
   {
     name: "the CLI record claims a relay is connected now",
@@ -1113,6 +1128,71 @@ const TAMPERS: TamperEntry[] = [
     pkg: "@motebit/web",
     test: T_WEB_PANEL,
     red: "goals panel renderGoals: the held-step record renders .goal-held with the held step when the panel opens",
+  },
+  // ── scoped review of 633abf41d ──
+  {
+    name: "the held view drops a Running step whose row is unreadable when it has no capability",
+    edits: [
+      {
+        file: ENGINE,
+        from: "          if (!running && !this.isDelegatedStep(step)) continue;\n",
+        to: "          if (!this.isDelegatedStep(step)) continue;\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${A1} a Running step whose row is unreadable is listed even with no task id and no capability (it blocks)`,
+  },
+  {
+    name: "a legacy step with no row and no task id is described as submitted to a relay",
+    edits: [
+      {
+        file: ENGINE,
+        from: '            status: "No relay or task was recorded for it on this device",\n',
+        to: '            status: "No relay was recorded for it on this device",\n',
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${A1} a legacy Running delegated step with no row and no task id is listed: no relay or task recorded`,
+  },
+  {
+    name: "mayPost compares the pin key only (a re-keyed relay first-submits the step)",
+    edits: [
+      {
+        file: ENGINE,
+        from: "    return sameStepRelay(stepRelayIdentityOf(row), identity);\n",
+        to: "    return identity != null && row.pin_key === identity.pinKey;\n",
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_TABLE,
+    red: `${KEYED} a Pending step whose row is {A, K1} is never first-submitted through {A, K2}`,
+  },
+  {
+    name: "gate A3 forgets a delegateStep member access (destructuring, for…of)",
+    edits: [
+      {
+        file: GATE,
+        from: '        n.name.text === "delegateStep" &&\n',
+        to: '        n.name.text === "delegateStepRenamed" &&\n',
+      },
+    ],
+    test: T_GATE,
+    red: `${GATE4B_R2} A3: delegateStep as a for…of target in apps/`,
+    only: true,
+  },
+  {
+    name: "a slot's env drops the corepack network fence",
+    edits: [{ file: RUNNER, from: "    ...offlineCorepackEnv(),\n", to: "" }],
+    test: T_RUNNER_OFFLINE,
+    red: "tamper-runner applies the fence where it spawns a slot's child env: the caller's corepack cache (never the slot's HOME) and no network",
+  },
+  {
+    name: "makePlan's pnpm lookup drops the corepack network fence",
+    edits: [{ file: RUNNER, from: "        env: packageLookupEnv(),\n", to: "" }],
+    test: T_RUNNER_OFFLINE,
+    red: "tamper-runner applies the fence where it spawns makePlan's pnpm lookup is spawned with that env",
   },
 ];
 
