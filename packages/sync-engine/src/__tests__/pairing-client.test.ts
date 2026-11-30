@@ -1,5 +1,17 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { PairingClient } from "../pairing-client.js";
+import {
+  buildKeyTransferPayload,
+  bytesToHex,
+  generateKeypair,
+  generateX25519Keypair,
+  hexToBytes,
+} from "@motebit/encryption";
+import {
+  PairingClient,
+  PairingSuspendedError,
+  PAIRING_SUSPENDED,
+  PAIRING_SUSPENDED_MESSAGE,
+} from "../pairing-client.js";
 
 // Mock fetch
 const mockFetch = vi.fn();
@@ -27,7 +39,7 @@ describe("PairingClient", () => {
   });
 
   describe("initiate", () => {
-    it("sends POST to /pairing/initiate with auth token", async () => {
+    it("[pairing suspended] refuses with PAIRING_SUSPENDED and sends nothing, even when the relay would answer 201", async () => {
       mockFetch.mockResolvedValue(
         mockResponse(201, {
           pairing_id: "pid-1",
@@ -36,23 +48,14 @@ describe("PairingClient", () => {
         }),
       );
 
-      const result = await client.initiate("my-auth-token");
-
-      expect(mockFetch).toHaveBeenCalledWith(
-        "https://relay.example.com/pairing/initiate",
-        expect.objectContaining({
-          method: "POST",
-          headers: expect.objectContaining({ Authorization: "Bearer my-auth-token" }),
-        }),
+      const err = await client.initiate("my-auth-token").then(
+        () => null,
+        (e: unknown) => e,
       );
-      expect(result.pairingId).toBe("pid-1");
-      expect(result.pairingCode).toBe("ABC123");
-      expect(result.expiresAt).toBeGreaterThan(0);
-    });
 
-    it("throws on failure", async () => {
-      mockFetch.mockResolvedValue(mockResponse(401, { error: "Unauthorized" }));
-      await expect(client.initiate("bad-token")).rejects.toThrow("Unauthorized");
+      expect(err).toBeInstanceOf(PairingSuspendedError);
+      expect((err as PairingSuspendedError).code).toBe(PAIRING_SUSPENDED);
+      expect(mockFetch).not.toHaveBeenCalled();
     });
   });
 
@@ -112,20 +115,131 @@ describe("PairingClient", () => {
       expect(session.status).toBe("claimed");
       expect(session.claiming_device_name).toBe("Mobile");
     });
+
+    it("[pairing suspended] drops a valid-looking relay-supplied claiming X25519 key", async () => {
+      const claimer = generateX25519Keypair();
+      mockFetch.mockResolvedValue(
+        mockResponse(200, {
+          pairing_id: "pid-1",
+          motebit_id: "mote-1",
+          status: "claimed",
+          pairing_code: "ABC123",
+          claiming_device_name: "Mobile",
+          claiming_public_key: "a".repeat(64),
+          claiming_x25519_pubkey: bytesToHex(claimer.publicKey),
+          created_at: Date.now(),
+          expires_at: Date.now() + 300000,
+        }),
+      );
+
+      const session = await client.getSession("pid-1", "my-token");
+
+      expect("claiming_x25519_pubkey" in session).toBe(false);
+      expect(session.claiming_device_name).toBe("Mobile");
+    });
   });
 
   describe("approve", () => {
-    it("sends POST and returns device info", async () => {
+    it("[pairing suspended] refuses without a key transfer and sends nothing", async () => {
       mockFetch.mockResolvedValue(mockResponse(200, { device_id: "dev-2", motebit_id: "mote-1" }));
 
-      const result = await client.approve("pid-1", "my-token");
+      await expect(client.approve("pid-1", "my-token")).rejects.toBeInstanceOf(
+        PairingSuspendedError,
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("[pairing suspended] refuses a fully built key transfer and sends nothing", async () => {
+      mockFetch.mockResolvedValue(mockResponse(200, { device_id: "dev-2", motebit_id: "mote-1" }));
+      const identity = await generateKeypair();
+      const relayKey = generateX25519Keypair();
+      const keyTransfer = await buildKeyTransferPayload(
+        identity.privateKey,
+        bytesToHex(identity.publicKey),
+        relayKey.publicKey,
+        "ABC123",
+      );
+
+      await expect(client.approve("pid-1", "my-token", keyTransfer)).rejects.toBeInstanceOf(
+        PairingSuspendedError,
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+  });
+
+  // The approve flow every surface runs (web `WebApp.approvePairing`, desktop
+  // `IdentityManager.approvePairing`, mobile `MobilePairingManager.approvePairing`):
+  // read the session, build a key transfer only when it carries a claiming
+  // X25519 key, then approve. Here the relay is the adversary: it returns a
+  // valid-looking claiming key of its own.
+  describe("[pairing suspended] the shared surface approve flow against a relay that supplies its own key", () => {
+    async function surfaceApprove(build: typeof buildKeyTransferPayload) {
+      const identity = await generateKeypair();
+      const session = await client.getSession("pid-1", "my-token");
+      let keyTransfer: Awaited<ReturnType<typeof buildKeyTransferPayload>> | undefined;
+      if (session.claiming_x25519_pubkey) {
+        keyTransfer = await build(
+          identity.privateKey,
+          bytesToHex(identity.publicKey),
+          hexToBytes(session.claiming_x25519_pubkey),
+          session.pairing_code,
+        );
+      }
+      return client.approve("pid-1", "my-token", keyTransfer);
+    }
+
+    it("builds no ciphertext, sends no approve, and tells the owner to restore from the recovery seed on a native surface", async () => {
+      const relayKey = generateX25519Keypair();
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url.endsWith("/approve")) {
+          return mockResponse(200, { device_id: "dev-2", motebit_id: "mote-1" });
+        }
+        return mockResponse(200, {
+          pairing_id: "pid-1",
+          motebit_id: "mote-1",
+          status: "claimed",
+          pairing_code: "ABC123",
+          claiming_device_name: "Mobile",
+          claiming_public_key: "a".repeat(64),
+          claiming_x25519_pubkey: bytesToHex(relayKey.publicKey),
+          created_at: Date.now(),
+          expires_at: Date.now() + 300000,
+        });
+      });
+      const build = vi.fn(buildKeyTransferPayload);
+
+      const err = await surfaceApprove(build).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(build).not.toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(mockFetch.mock.calls[0]![0]).toBe("https://relay.example.com/pairing/pid-1");
+      expect(err).toBeInstanceOf(PairingSuspendedError);
+      const message = (err as Error).message;
+      expect(message).toBe(PAIRING_SUSPENDED_MESSAGE);
+      expect(message).toMatch(/recovery seed/);
+      expect(message).toMatch(/CLI, desktop, or mobile app \(not the web app\)/);
+      expect(message).toMatch(/does not restore memories or responsibilities/);
+    });
+  });
+
+  // Device B's completion of a session approved before the suspension still
+  // reaches the relay: the suspension refuses only what sends the seed.
+  describe("updateDeviceKey", () => {
+    it("POSTs the new key to /pairing/:id/update-key", async () => {
+      mockFetch.mockResolvedValue(mockResponse(200, { ok: true }));
+
+      await client.updateDeviceKey("pid-1", "b".repeat(64));
 
       expect(mockFetch).toHaveBeenCalledWith(
-        "https://relay.example.com/pairing/pid-1/approve",
-        expect.objectContaining({ method: "POST" }),
+        "https://relay.example.com/pairing/pid-1/update-key",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ public_key: "b".repeat(64) }),
+        }),
       );
-      expect(result.deviceId).toBe("dev-2");
-      expect(result.motebitId).toBe("mote-1");
     });
   });
 
