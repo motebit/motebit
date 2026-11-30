@@ -13,8 +13,12 @@
  *    the address need not derive from the key, it must be the one registered).
  */
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { generateKeypair, bytesToHex } from "@motebit/crypto";
 import { resolveP2pPaymentRequest, selectAndRunDelegation } from "../relay-delegation.js";
+import {
+  SIGNING_PINNED_HEX,
+  isRelayMetadataUrl,
+  relayMetadataResponse,
+} from "./helpers/signed-relay-metadata.js";
 
 const RELAY_URL = "https://relay.test";
 const ATTACKER = "AttackerAddr9999999999999999999999999999999";
@@ -29,8 +33,15 @@ function stub(
   agent: Record<string, unknown> | Array<Record<string, unknown>>,
   eligibility: Record<string, unknown>,
 ) {
-  const agents = Array.isArray(agent) ? agent : [agent];
+  // Every candidate is listed at the exact-capability price the pre-flight
+  // AMOUNTS carry ($0.50), unless the fixture names its own.
+  const agents = (Array.isArray(agent) ? agent : [agent]).map((a) => ({
+    pricing: [{ capability: "web_search", unit_cost: 0.5 }],
+    ...a,
+  }));
   const fn = vi.fn(async (url: string) => {
+    // The fast path binds the pre-flight fee to the relay's signed rate.
+    if (isRelayMetadataUrl(url)) return relayMetadataResponse();
     if (url.includes("/api/v1/agents/discover")) return json(200, { agents });
     if (url.includes("/p2p-eligibility")) return json(200, eligibility);
     throw new Error(`unexpected fetch: ${url}`);
@@ -40,17 +51,17 @@ function stub(
 }
 
 async function params() {
-  const relay = await generateKeypair();
   return {
     motebitId: "alice",
     syncUrl: RELAY_URL,
     authToken: vi.fn(async (aud?: string) => `tok-${aud}`),
     capability: "web_search",
-    relayPublicKeyHex: bytesToHex(relay.publicKey),
+    relayPublicKeyHex: SIGNING_PINNED_HEX,
   };
 }
 
-const AMOUNTS = { expected_amount_micro: 500_000, expected_fee_micro: 25_000 };
+// $0.50 and its fee at the signed 0.05 rate: computeP2pFeeMicro(500_000, 0.05).
+const AMOUNTS = { expected_amount_micro: 500_000, expected_fee_micro: 26_316 };
 
 describe("payer binds every candidate before broadcast", () => {
   it("a non-local entry (hop 1) with no direct-peer key is refused — never treated as local", async () => {

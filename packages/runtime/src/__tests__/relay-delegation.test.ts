@@ -387,6 +387,8 @@ async function registeredAddress(
   return agents?.find((a) => a.motebit_id === decodeURIComponent(workerId))?.settlement_address;
 }
 
+/** The exact-capability price the fixtures rank (and are paid) on — $0.50 for web_search. */
+const WS_05 = [{ capability: "web_search", unit_cost: 0.5 }];
 const discoverOk = (agents: unknown[]) => () => jsonResponse(200, { agents });
 const listingOk = (pricing: unknown[]) => () => jsonResponse(200, { pricing });
 
@@ -457,7 +459,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          },
         ]),
         listing: () => jsonResponse(404, { message: "no listing" }),
       }),
@@ -473,7 +480,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
         // Submit 400 stops us before the timer-bound poll — we assert the build
@@ -507,7 +519,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
         submit: () => jsonResponse(200, { task_id: "task-paid" }),
@@ -536,7 +553,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
     const ledger = new PaidIntentLedger();
     const fetchStub = routedFetch({
       discover: discoverOk([
-        { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+        {
+          motebit_id: "bob",
+          settlement_address: "BobAddr",
+          settlement_modes: "p2p,relay",
+          pricing: WS_05,
+        },
       ]),
       listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       submit: () => jsonResponse(200, { task_id: "task-paid" }),
@@ -599,7 +621,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -622,7 +649,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -646,7 +678,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -666,7 +703,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
         submit: () => jsonResponse(400, { code: "TASK_P2P_FEE_AMOUNT_MISMATCH" }),
@@ -689,7 +731,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          },
         ]),
         eligibility: () =>
           jsonResponse(200, {
@@ -727,7 +774,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         eligibility: () => jsonResponse(200, { allowed: true, settlement_address: "BobAddr" }), // no amounts
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
@@ -749,7 +801,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -770,7 +827,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -797,7 +859,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -835,7 +902,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -861,7 +933,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -883,7 +960,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
       }),
@@ -905,8 +987,18 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "carol", settlement_address: "CarolAddr", settlement_modes: "p2p" }, // first
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" }, // pinned
+          {
+            motebit_id: "carol",
+            settlement_address: "CarolAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          }, // first
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p,relay",
+            pricing: WS_05,
+          }, // pinned
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
         // Submit 400 stops before the timer-bound poll; we only assert who was paid.
@@ -926,7 +1018,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" }, // eligible but NOT pinned
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          }, // eligible but NOT pinned
         ]),
       }),
     );
@@ -940,8 +1037,18 @@ describe("resolveAndSubmitP2pDelegation", () => {
   // ── First-person worker selection (unpinned ranking) ──────────────────────
   const twoCandidates = () =>
     discoverOk([
-      { motebit_id: "carol", settlement_address: "CarolAddr", settlement_modes: "p2p" }, // first
-      { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p,relay" },
+      {
+        motebit_id: "carol",
+        settlement_address: "CarolAddr",
+        settlement_modes: "p2p",
+        pricing: WS_05,
+      }, // first
+      {
+        motebit_id: "bob",
+        settlement_address: "BobAddr",
+        settlement_modes: "p2p,relay",
+        pricing: WS_05,
+      },
     ]);
 
   it("unpinned + selector → hires the ranked worker, not the first candidate", async () => {
@@ -960,20 +1067,22 @@ describe("resolveAndSubmitP2pDelegation", () => {
     expect(req.workerAddress).toBe("BobAddr"); // ranked winner, not first-candidate Carol
   });
 
-  it("unpinned + selector returns null → falls back to the first admissible (never a gate)", async () => {
+  it("unpinned + selector returns null → worker_selection_required; never the first admissible, nothing paid", async () => {
     const params = resolveParams({ selectWorker: () => null });
-    vi.stubGlobal(
-      "fetch",
-      routedFetch({
-        discover: twoCandidates(),
-        listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
-        submit: () => jsonResponse(400, { code: "TASK_P2P_FEE_AMOUNT_MISMATCH" }),
-      }),
-    );
-    await resolveAndSubmitP2pDelegation(params);
-    const build = params.buildP2pPayment as ReturnType<typeof vi.fn>;
-    const req = build.mock.calls[0]![0] as SovereignP2pPaymentRequest;
-    expect(req.workerAddress).toBe("CarolAddr"); // first admissible
+    const fetchStub = routedFetch({
+      discover: twoCandidates(),
+      listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
+      submit: () => jsonResponse(400, { code: "TASK_P2P_FEE_AMOUNT_MISMATCH" }),
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    const result = await resolveAndSubmitP2pDelegation(params);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe("worker_selection_required");
+    expect(params.buildP2pPayment).not.toHaveBeenCalled();
+    // Nothing past discovery: no eligibility, no listing, no /task.
+    expect(fetchStub.mock.calls.map((c) => String(c[0]))).toEqual([
+      "https://relay.test/api/v1/agents/discover?capability=web_search",
+    ]);
   });
 
   it("a pinned delegation bypasses the selector entirely", async () => {
@@ -994,21 +1103,28 @@ describe("resolveAndSubmitP2pDelegation", () => {
     expect(req.workerAddress).toBe("BobAddr"); // the pin, not the selector's Carol
   });
 
-  it("does not consult the selector when only one candidate is admissible", async () => {
+  it("consults the selector even when only one candidate is admissible", async () => {
     const selectWorker = vi.fn(() => "bob");
     const params = resolveParams({ selectWorker });
     vi.stubGlobal(
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
         submit: () => jsonResponse(400, { code: "TASK_P2P_FEE_AMOUNT_MISMATCH" }),
       }),
     );
     await resolveAndSubmitP2pDelegation(params);
-    expect(selectWorker).not.toHaveBeenCalled(); // nothing to rank
+    // The selector runs on every unpinned, non-empty set: it is where the
+    // owner's block and the paid-tie refusal live.
+    expect(selectWorker).toHaveBeenCalledTimes(1);
     const build = params.buildP2pPayment as ReturnType<typeof vi.fn>;
     expect((build.mock.calls[0]![0] as SovereignP2pPaymentRequest).workerAddress).toBe("BobAddr");
   });
@@ -1069,15 +1185,22 @@ describe("resolveAndSubmitP2pDelegation", () => {
             motebit_id: "carol",
             settlement_address: "CarolAddr",
             settlement_modes: "p2p",
+            pricing: WS_05,
             bonded: true,
           },
           {
             motebit_id: "bob",
             settlement_address: "BobAddr",
             settlement_modes: "p2p",
+            pricing: WS_05,
             bonded: null, // home relay explicitly unknown — must NOT become a flag
           },
-          { motebit_id: "dave", settlement_address: "DaveAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "dave",
+            settlement_address: "DaveAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         listing: listingOk([{ capability: "web_search", unit_cost: 0.5 }]),
         submit: () => jsonResponse(400, { code: "TASK_P2P_FEE_AMOUNT_MISMATCH" }),
@@ -1085,9 +1208,9 @@ describe("resolveAndSubmitP2pDelegation", () => {
     );
     await resolveAndSubmitP2pDelegation(params);
     expect(received).toEqual([
-      { motebit_id: "carol", bonded: true },
-      { motebit_id: "bob" },
-      { motebit_id: "dave" },
+      { motebit_id: "carol", unitCost: 0.5, bonded: true },
+      { motebit_id: "bob", unitCost: 0.5 },
+      { motebit_id: "dave", unitCost: 0.5 },
     ]);
   });
 
@@ -1102,7 +1225,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         eligibility: () => jsonResponse(200, { allowed: false, reason: "cold-start, no ack" }),
       }),
@@ -1122,7 +1250,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         eligibility: () => jsonResponse(404, { error: "no such endpoint" }),
       }),
@@ -1142,7 +1275,12 @@ describe("resolveAndSubmitP2pDelegation", () => {
       "fetch",
       routedFetch({
         discover: discoverOk([
-          { motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" },
+          {
+            motebit_id: "bob",
+            settlement_address: "BobAddr",
+            settlement_modes: "p2p",
+            pricing: WS_05,
+          },
         ]),
         eligibility: () => {
           throw new TypeError("fetch failed: ECONNRESET");
@@ -1267,7 +1405,7 @@ describe("resolveAndSubmitP2pDelegation", () => {
     expect(listing).not.toHaveBeenCalled();
   });
 
-  it("federated: worker_not_payable when the discovered remote candidate carries no price", async () => {
+  it("federated: a remote candidate that carries no price is free — no_routing (nothing paid here)", async () => {
     vi.stubGlobal(
       "fetch",
       routedFetch({
@@ -1288,7 +1426,7 @@ describe("resolveAndSubmitP2pDelegation", () => {
       resolveParams({ buildP2pPayment: buildFederatedProof }),
     );
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error.code).toBe("worker_not_payable");
+    if (!result.ok) expect(result.error.code).toBe("no_routing");
   });
 
   it("federated: malformed_request on a non-hex peer relay key (no broadcast)", async () => {
@@ -1352,7 +1490,14 @@ describe("selectAndRunDelegation", () => {
         if (url.includes("/api/v1/agents/discover")) {
           discovered = true;
           return jsonResponse(200, {
-            agents: [{ motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" }],
+            agents: [
+              {
+                motebit_id: "bob",
+                settlement_address: "BobAddr",
+                settlement_modes: "p2p",
+                pricing: [{ capability: "review_pr", unit_cost: 0.5 }],
+              },
+            ],
           });
         }
         if (url.includes("/p2p-eligibility"))
@@ -1387,7 +1532,14 @@ describe("selectAndRunDelegation", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.includes("/api/v1/agents/discover"))
           return jsonResponse(200, {
-            agents: [{ motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" }],
+            agents: [
+              {
+                motebit_id: "bob",
+                settlement_address: "BobAddr",
+                settlement_modes: "p2p",
+                pricing: [{ capability: "review_pr", unit_cost: 0.5 }],
+              },
+            ],
           });
         if (url.includes("/p2p-eligibility"))
           return jsonResponse(200, { allowed: false, reason: "cold-start, no ack" });

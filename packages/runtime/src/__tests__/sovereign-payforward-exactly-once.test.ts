@@ -18,6 +18,15 @@ import type {
   OutgoingTransferLookup,
 } from "@motebit/wallet-solana";
 import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "../index.js";
+import {
+  SIGNING_PINNED_HEX,
+  isRelayMetadataUrl,
+  signedRelayMetadataWithFeeRate,
+} from "./helpers/signed-relay-metadata.js";
+
+// The bound relay declares a 0 fee rate in its signed metadata, so the fee
+// leg is 0 and the wallet sees only the worker leg this file counts.
+const ZERO_FEE_METADATA = await signedRelayMetadataWithFeeRate(0);
 
 // Pay-forward is disabled in production (#887 — see sovereign-pay-forward-gate.ts);
 // this file proves the wiring that re-enabling would switch on, so it flips the
@@ -29,8 +38,10 @@ vi.mock("../sovereign-pay-forward-gate.js", async (orig) => ({
 import type { PlanStep } from "@motebit/sdk";
 import { StepStatus, asPlanId } from "@motebit/sdk";
 
-const WORKER = { id: "worker-a", addr: "AddrA", url: "https://a.test/mcp" };
-const OTHER = { id: "worker-b", addr: "AddrB", url: "https://b.test/mcp" };
+// Different prices, so the first-person selector has a decision to make (an
+// exact paid tie hires nobody): worker-a is cheaper.
+const WORKER = { id: "worker-a", addr: "AddrA", url: "https://a.test/mcp", unitCost: 0.25 };
+const OTHER = { id: "worker-b", addr: "AddrB", url: "https://b.test/mcp", unitCost: 0.3 };
 
 function step(): PlanStep {
   return {
@@ -86,6 +97,7 @@ function stubNetwork(toolCalls: string[], sessionDelayMs = 0): void {
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string, init?: RequestInit) => {
+      if (isRelayMetadataUrl(url)) return Promise.resolve(json(ZERO_FEE_METADATA));
       if (url.includes("/api/v1/market/candidates")) {
         return Promise.resolve(
           json({
@@ -95,7 +107,7 @@ function stubNetwork(toolCalls: string[], sessionDelayMs = 0): void {
               endpoint_url: w.url,
               pay_to_address: w.addr,
               pricing: [
-                { capability: "web_search", unit_cost: 250_000, currency: "USD", per: "task" },
+                { capability: "web_search", unit_cost: w.unitCost, currency: "USD", per: "task" },
               ],
               is_online: true,
             })),
@@ -183,6 +195,7 @@ describe("#887 runtime pay-forward — confirmation + durable ledger are wired",
       runtime.bindRelay({
         syncUrl: "https://relay.test",
         authToken: async () => "",
+        relayPublicKey: SIGNING_PINNED_HEX,
         tools: false,
         invokeCapability: false,
       });

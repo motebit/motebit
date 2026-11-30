@@ -116,11 +116,35 @@ import type {
   SovereignWalletRail,
 } from "@motebit/sdk";
 import { RiskLevel } from "@motebit/sdk";
+import { bytesToHex, canonicalJson, getPublicKeyBySuite, signBySuite } from "@motebit/crypto";
 
 const ME = "mote-1";
 const RELAY_A = "https://relay-a.invalid";
 const RELAY_B = "https://relay-b.invalid";
-const RELAY_KEY = "07".repeat(32);
+// A relay key that can SIGN: the paying client binds the fee it pays to the
+// relay's fee rate from metadata signed by the pinned key.
+const METADATA_SUITE = "motebit-jcs-ed25519-hex-v1" as const;
+const RELAY_PRIV = new Uint8Array(32).fill(7);
+const RELAY_KEY = bytesToHex(await getPublicKeyBySuite(RELAY_PRIV, METADATA_SUITE));
+async function signedWellKnown(relay: string, endpoint: string): Promise<Record<string, unknown>> {
+  const body = {
+    protocol_version: "1.0",
+    relay_id: `relay-${relay}`,
+    public_key: RELAY_KEY,
+    endpoint_url: endpoint,
+    suite: METADATA_SUITE,
+  };
+  const sig = await signBySuite(
+    METADATA_SUITE,
+    new TextEncoder().encode(canonicalJson(body)),
+    RELAY_PRIV,
+  );
+  return { ...body, signature: bytesToHex(sig) };
+}
+const WELL_KNOWN = {
+  A: await signedWellKnown("A", RELAY_A),
+  B: await signedWellKnown("B", RELAY_B),
+};
 const WORKER = "bob-worker";
 const WORKER_ADDR = "BobWorkerAddr1111111111111111111111111111111";
 
@@ -302,7 +326,7 @@ beforeEach(() => {
         keyFailuresLeft.set(relay, left - 1);
         return json(503, {});
       }
-      return json(200, { public_key: RELAY_KEY, relay_id: `relay-${relay}` });
+      return json(200, WELL_KNOWN[relay]);
     }
     if (path === "/api/v1/agents/discover") {
       return json(200, {

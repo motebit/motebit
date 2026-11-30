@@ -78,6 +78,7 @@ export {
   rankWorkers,
   selectWorker,
   rankWorkersWithBasis,
+  topScoreTie,
   recomputeRoutingDecision,
   WORKER_SELECTION_ALGORITHM_VERSION,
 } from "./worker-selection.js";

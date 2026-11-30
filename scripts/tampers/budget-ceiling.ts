@@ -2,13 +2,18 @@
  * Tamper checks for "a present but malformed spend ceiling never means 'no
  * ceiling'" (design: budget-ceiling-nan, rev 2.3 §4).
  *
- * Sites:
- *   - `resolveAndSubmitP2pDelegation` step 0 (packages/runtime/src/relay-delegation.ts):
- *     a present `maxTotalMicro` that is not a non-negative safe integer
- *     refuses before any request.
- *   - `checkResolvedPaymentAgainstCeiling` (same file), shared by the live 3b
- *     check and the granted dry-run quote (motebit-runtime.ts): every
- *     resolved leg a non-negative safe integer, then `total > ceiling` refuses.
+ * Sites (re-pointed by the money-path selection containments, rev 6.1: the
+ * ceiling now sits INSIDE the resolver):
+ *   - `malformedCeiling` (packages/runtime/src/relay-delegation.ts), the one
+ *     predicate `resolveAndSubmitP2pDelegation` step 0 and the resolver
+ *     (`resolveP2pPaymentRequest` step 0) both apply: a present
+ *     `maxTotalMicro` that is not a non-negative safe integer refuses before
+ *     any request.
+ *   - `checkResolvedPaymentAgainstCeiling` (same file), run by the resolver
+ *     at every priced exit (`pricedExit`) before the price binds — shared by
+ *     the live path and the granted dry-run quote, which passes
+ *     `maxTotalMicro` into the resolver (motebit-runtime.ts): every resolved
+ *     leg a non-negative safe integer, then `total > ceiling` refuses.
  *   - `motebit delegate --sovereign --budget` (apps/cli/src/subcommands/delegate.ts):
  *     parsed with `parseDollarsToMicro` before any key use.
  *   - `parseDollarsToMicro` (packages/protocol/src/money.ts): exact BigInt
@@ -48,7 +53,7 @@ const cliRefusal = (bad: string) =>
 const RED = {
   liveNegativeLeg: `${LEGS_D} a pre-flight of worker 5000000 / fee -4000000 under a 1000000 ceiling ⇒ budget_exceeded (a sum-only check passes it)`,
   liveFractionalLeg: `${LEGS_D} a pre-flight of worker 1500000.5 / fee 0 under a 2000000 ceiling ⇒ budget_exceeded (a fractional leg)`,
-  dryNanLeg: `${DRY_D} a listing unit_cost of 'abc' (a NaN leg) ⇒ code budget_exceeded`,
+  dryListing: `${DRY_D} a $2 listing under a 1000000 ceiling ⇒ code budget_exceeded, from the resolver (the ceiling is threaded into it)`,
   dryNegativeLeg: `${DRY_D} a pre-flight of worker 5000000 / fee -4000000 under a 1000000 ceiling ⇒ code budget_exceeded`,
   dryFractionalLeg: `${DRY_D} a pre-flight of worker 1500000.5 / fee 0 under a 2000000 ceiling ⇒ code budget_exceeded`,
   totalEqualsCeiling: `${BOUND_D} total == ceiling ⇒ proceeds to buildP2pPayment (the ceiling is inclusive)`,
@@ -61,18 +66,9 @@ const RED = {
 
 // --- the fixed text each entry edits -------------------------------------
 
-const GUARD = `  if (
-    params.maxTotalMicro != null &&
-    !(Number.isSafeInteger(params.maxTotalMicro) && params.maxTotalMicro >= 0)
-  ) {
-    return fail(
-      "budget_exceeded",
-      \`The budget ceiling \${String(params.maxTotalMicro)} micro is not a non-negative whole number of micro-units — refused before anything was requested; nothing was sent.\`,
-    );
-  }
-`;
-const GUARD_PREDICATE =
-  "!(Number.isSafeInteger(params.maxTotalMicro) && params.maxTotalMicro >= 0)";
+const GUARD_IF =
+  "  if (maxTotalMicro != null && !(Number.isSafeInteger(maxTotalMicro) && maxTotalMicro >= 0)) {";
+const GUARD_PREDICATE = "!(Number.isSafeInteger(maxTotalMicro) && maxTotalMicro >= 0)";
 
 const LEG_LOOP = `  for (const [name, micro] of legs) {
     if (!(Number.isSafeInteger(micro) && micro >= 0)) {
@@ -94,8 +90,10 @@ const COMPARE_BLOCK = `  if (totalMicro > maxTotalMicro) {
   }
 `;
 
-const DRY_CHECK =
-  "if (maxTotalMicro != null && !checkResolvedPaymentAgainstCeiling(req, maxTotalMicro).ok) {";
+// The dry run's ceiling is the resolver's, reached only through this spread.
+const DRY_THREAD = `          ...(maxTotalMicro != null ? { maxTotalMicro } : {}),
+        });
+        if (!resolved.ok) return { ok: false, code: resolved.error.code };`;
 
 const CLI_PARSE = `    const { parseDollarsToMicro } = await import("@motebit/protocol");
     const parsed = parseDollarsToMicro(config.budget);`;
@@ -143,7 +141,13 @@ const cli = (name: string, red: string, edits: TamperEntry["edits"]): TamperEntr
   edits,
 });
 
-const removeGuard = [{ file: RELAY_DELEGATION, from: GUARD, to: "" }];
+const removeGuard = [
+  {
+    file: RELAY_DELEGATION,
+    from: GUARD_IF,
+    to: "  if ((false as boolean) && maxTotalMicro != null) {",
+  },
+];
 const dropLegs = [{ file: RELAY_DELEGATION, from: LEG_LOOP, to: "" }];
 const legsNonNegativeOnly = [
   { file: RELAY_DELEGATION, from: LEG_PREDICATE, to: "if (!(micro >= 0)) {" },
@@ -156,11 +160,11 @@ const legsFiniteNonNegative = [
   },
 ];
 const removeCompare = [{ file: RELAY_DELEGATION, from: COMPARE_BLOCK, to: "" }];
-const dropDryCheck = [
+const dropDryThread = [
   {
     file: RUNTIME,
-    from: DRY_CHECK,
-    to: "if (maxTotalMicro != null && totalOutflowMicro > maxTotalMicro) {",
+    from: DRY_THREAD,
+    to: DRY_THREAD.replace("          ...(maxTotalMicro != null ? { maxTotalMicro } : {}),\n", ""),
   },
 ];
 
@@ -172,14 +176,14 @@ const TAMPERS: TamperEntry[] = [
     {
       file: RELAY_DELEGATION,
       from: GUARD_PREDICATE,
-      to: "!(Number.isFinite(params.maxTotalMicro) && params.maxTotalMicro >= 0)",
+      to: "!(Number.isFinite(maxTotalMicro) && maxTotalMicro >= 0)",
     },
   ]),
   live("drop >= 0 from the runtime guard", guardRed("-1"), [
     {
       file: RELAY_DELEGATION,
       from: GUARD_PREDICATE,
-      to: "!Number.isSafeInteger(params.maxTotalMicro)",
+      to: "!Number.isSafeInteger(maxTotalMicro)",
     },
   ]),
 
@@ -248,9 +252,18 @@ const TAMPERS: TamperEntry[] = [
   live("remove the compare (ceiling = total - 1)", RED.ceilingBelowTotal, removeCompare),
   live("remove the compare (ceiling 0)", RED.ceilingZero, removeCompare),
 
-  // The dry-run quote back to its own sum-only compare.
-  dry("drop the dry-run shared check (NaN leg)", RED.dryNanLeg, dropDryCheck),
-  dry("drop the dry-run shared check (negative leg)", RED.dryNegativeLeg, dropDryCheck),
+  // The dry-run quote no longer threads its ceiling into the resolver (it
+  // has no compare of its own since the move).
+  dry(
+    "drop maxTotalMicro from the dry run's resolver call (listing)",
+    RED.dryListing,
+    dropDryThread,
+  ),
+  dry(
+    "drop maxTotalMicro from the dry run's resolver call (negative leg)",
+    RED.dryNegativeLeg,
+    dropDryThread,
+  ),
 ];
 
 void runTampers(TAMPERS, { root: ROOT });
