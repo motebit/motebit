@@ -620,7 +620,8 @@ Commands:
   delegate "<prompt>"       Delegate a task to a worker agent
     --capability <cap>        Required capability (default: web_search)
     --target <id>             Skip discovery, delegate to specific agent
-    --budget <amount>         Max spend in USD (default: from listing price)
+    --budget <amount>         With --sovereign: spend ceiling in USD, fees included, checked before payment
+                              Otherwise: a discovery price hint only (default 10), not checked at payment
     --plan                    Decompose into multi-step plan, delegate each to specialists
     --sovereign               Pay agents directly via Solana wallet (no relay settlement; not with --plan: pay-forward is disabled, #887)
     --pay-new-agents          Allow paid P2P delegation to agents with no trust history (cold-start opt-in; default off)
