@@ -10,7 +10,12 @@
  * doctor` reports it as a failing check. Neither continues on a partial view.
  */
 import * as fs from "node:fs";
-import { DatabaseOpenError, openMotebitDatabase } from "@motebit/persistence";
+import {
+  DatabaseOpenError,
+  openMotebitDatabase,
+  sqliteBackupCommand,
+  sqliteRunCommand,
+} from "@motebit/persistence";
 
 /** The one-line-per-paragraph text for a refused open, or null for any other error. */
 export function databaseOpenFailureText(err: unknown): string | null {
@@ -48,7 +53,7 @@ export async function checkDatabase(dbPath: string): Promise<DatabaseCheck> {
         detail: `${err.kind}: ${err.message}`,
         ...(err.repair !== undefined
           ? {
-              remedy: `stop every motebit process, back up (sqlite3 "${dbPath}" ".backup '${dbPath}.bak'"), then run: sqlite3 "${dbPath}" "${err.repair}"`,
+              remedy: `stop every motebit process, back up (${sqliteBackupCommand(dbPath)}), then run: ${sqliteRunCommand(dbPath, err.repair)}`,
             }
           : {}),
       };

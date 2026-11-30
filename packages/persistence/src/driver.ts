@@ -94,6 +94,26 @@ function builtForAbi(cause: unknown): string | null {
   return m ? m[1]! : null;
 }
 
+/** POSIX shell single-quoting: safe for any path, including one with a `'`. */
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** A sqlite3 shell dot-command argument: double-quoted, `\` and `"` escaped. */
+function dotArg(s: string): string {
+  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/** `sqlite3 <path> ".backup <path>.bak"`, quoted for the shell and for sqlite3. */
+export function sqliteBackupCommand(path: string): string {
+  return `sqlite3 ${shellQuote(path)} ${shellQuote(`.backup ${dotArg(`${path}.bak`)}`)}`;
+}
+
+/** `sqlite3 <path> <sql>`, quoted for the shell. */
+export function sqliteRunCommand(path: string, sql: string): string {
+  return `sqlite3 ${shellQuote(path)} ${shellQuote(sql)}`;
+}
+
 function messageFor(
   kind: DatabaseOpenErrorKind,
   path: string,
@@ -127,13 +147,13 @@ function messageFor(
         return (
           head +
           "This is the shape a desktop build leaves when it created the file first. With every motebit process stopped, back up first " +
-          `(\`sqlite3 "${path}" ".backup '${path}.bak'"\`), then run \`sqlite3 "${path}" "${detail.repair}"\` and retry.`
+          `(\`${sqliteBackupCommand(path)}\`), then run \`${sqliteRunCommand(path, detail.repair)}\` and retry.`
         );
       }
       return (
         head +
         "Another motebit build (for example a desktop build) may have created or migrated this file differently. " +
-        `Keep the file, back it up (\`sqlite3 "${path}" ".backup '${path}.bak'"\`), run \`motebit doctor\`, and report the error above.`
+        `Keep the file, back it up (\`${sqliteBackupCommand(path)}\`), run \`motebit doctor\`, and report the error above.`
       );
     }
   }

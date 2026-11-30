@@ -197,6 +197,61 @@ const TAMPERS: TamperEntry[] = [
     test: "src/__tests__/db-open-refused.test.ts",
     red: "a refused database open is reported and exits non-zero every other command's open reaches main()'s handler as a clean message",
   },
+  // Follow-up: the two CLI sites that swallowed the open (main's `catch {}`).
+  {
+    name: "`motebit credentials` swallows a refused open again (relay-only list)",
+    edits: [
+      {
+        file: "apps/cli/src/subcommands/credentials.ts",
+        from: "  if (existsSync(dbPath)) {\n",
+        to:
+          "  if (\n" +
+          "    existsSync(dbPath) &&\n" +
+          "    (await openMotebitDatabase(dbPath).then(\n" +
+          "      (d) => (d.close(), true),\n" +
+          "      () => false,\n" +
+          "    ))\n" +
+          "  ) {\n",
+      },
+    ],
+    pkg: "motebit",
+    test: "src/__tests__/db-open-refused.test.ts",
+    red: "a refused database open is reported and exits non-zero motebit credentials refuses instead of listing relay-only credentials",
+  },
+  {
+    name: "`motebit grant list` swallows a refused open again (spend shown as 0)",
+    edits: [
+      {
+        file: "apps/cli/src/subcommands/grant.ts",
+        from: "  if (!existsSync(dbPath)) return spent;\n",
+        to:
+          "  if (\n" +
+          "    !existsSync(dbPath) ||\n" +
+          "    !(await openMotebitDatabase(dbPath).then(\n" +
+          "      (d) => (d.close(), true),\n" +
+          "      () => false,\n" +
+          "    ))\n" +
+          "  )\n" +
+          "    return spent;\n",
+      },
+    ],
+    pkg: "motebit",
+    test: "src/__tests__/db-open-refused.test.ts",
+    red: "a refused database open is reported and exits non-zero motebit grant list refuses instead of showing the spend as 0",
+  },
+  {
+    name: "recovery commands double-quote the path (breaks on a path with a quote)",
+    edits: [
+      {
+        file: "packages/persistence/src/driver.ts",
+        from: String.raw`  return ` + "`'${s.replace(/'/g, `'\\\\''`)}'`;",
+        to: '  return `"${s}"`;',
+      },
+    ],
+    pkg: PKG,
+    test: T9_TEST,
+    red: "the S3 recovery commands are quoted for the shell backup and repair run verbatim on a path with ' \" \\ and spaces, and the database then opens",
+  },
 ];
 
 void runTampers(TAMPERS, { root: ROOT });

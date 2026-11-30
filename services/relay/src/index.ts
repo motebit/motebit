@@ -1014,12 +1014,12 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
 
   // Strict driver — requires native better-sqlite3 (declared directly in
   // services/relay/package.json so `pnpm deploy --prod` flattens it into the
-  // runtime image). The sql.js WASM fallback in `openMotebitDatabase` is
-  // reserved for exotic-platform consumers (CLI scaffold on Nix/WSL) — a
-  // relay running on sql.js silently loses WAL + debounces writes with
-  // full-file rewrites, which is wrong for the only centralized, durability-
-  // sensitive node in the architecture. If better-sqlite3 is missing at
-  // runtime we want a loud boot-time failure, not a silent downgrade.
+  // runtime image). No database file ever falls back to sql.js any more
+  // (`openMotebitDatabase` falls back only for `:memory:`); both factories
+  // refuse a file with a typed DatabaseOpenError. If better-sqlite3 is
+  // missing at runtime this throws `native_unavailable` at boot — a loud
+  // failure, never a silent downgrade of the only centralized, durability-
+  // sensitive node in the architecture.
   // See drift-defenses #42 and docs/doctrine/settlement-rails.md.
   const moteDb: MotebitDatabase = createMotebitDatabase(dbPath);
   const eventStore = new EventStore(moteDb.eventStore);

@@ -4385,5 +4385,5 @@ export async function openMotebitDatabase(
 // The typed open refusal. Imported here, at the end, so the schema's line
 // numbers (cited by the identity-authority census) stay where they were.
 import { DatabaseOpenError } from "./driver.js";
-export { DatabaseOpenError } from "./driver.js";
+export { DatabaseOpenError, sqliteBackupCommand, sqliteRunCommand } from "./driver.js";
 export type { DatabaseOpenErrorKind, DatabaseOpenErrorDetail } from "./driver.js";

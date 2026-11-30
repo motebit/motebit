@@ -679,22 +679,24 @@ export async function handleGrantCreate(config: CliConfig): Promise<void> {
  * Read a grant's durable spend accumulator (the same SQLite store the money
  * meter writes). Read-only owner legibility (#436): the spend was recorded on
  * every metered payment but observable NOWHERE until the ceiling denial.
- * Undefined when the DB is unavailable or the grant has never spent.
+ * Undefined when the database file does not exist yet or the grant has never
+ * spent. A database that EXISTS but cannot be opened is a DatabaseOpenError
+ * that propagates (main() reports it, exit non-zero): showing "$0 spent"
+ * for a ledger that could not be read would be a false money statement.
  */
 async function readSpentMicro(grantIds: string[]): Promise<Map<string, number>> {
   const spent = new Map<string, number>();
+  const dbPath = getDbPath(undefined);
+  // No DB (fresh machine) — grants exist but nothing has ever spent.
+  if (!existsSync(dbPath)) return spent;
+  const db = await openMotebitDatabase(dbPath);
   try {
-    const db = await openMotebitDatabase(getDbPath(undefined));
-    try {
-      for (const id of grantIds) {
-        const state = db.grantSpendStore.peek(id);
-        if (state != null) spent.set(id, state.lifetime_spent_micro);
-      }
-    } finally {
-      db.close();
+    for (const id of grantIds) {
+      const state = db.grantSpendStore.peek(id);
+      if (state != null) spent.set(id, state.lifetime_spent_micro);
     }
-  } catch {
-    // No DB (fresh machine) — grants exist but nothing has ever spent.
+  } finally {
+    db.close();
   }
   return spent;
 }

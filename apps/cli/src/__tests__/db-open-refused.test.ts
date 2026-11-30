@@ -23,6 +23,9 @@ const DB = path.join(tmpDir, "motebit.db");
 process.env["MOTEBIT_DB_PATH"] = DB;
 
 import { createMotebitDatabase, DatabaseOpenError } from "@motebit/persistence";
+import type { CliConfig } from "../args.js";
+
+const ID = "did:motebit:db-refused";
 
 class Exit extends Error {
   constructor(readonly code: number | undefined) {
@@ -68,6 +71,59 @@ describe("a refused database open is reported and exits non-zero", () => {
     expect(text).toContain("schema_failed");
     expect(text).toContain("device_id");
     expect(text).toContain("ALTER TABLE events ADD COLUMN device_id TEXT");
+  });
+
+  it("motebit credentials refuses instead of listing relay-only credentials", async () => {
+    makeS3Database();
+    fs.writeFileSync(path.join(tmpDir, "config.json"), JSON.stringify({ motebit_id: ID }));
+    vi.stubEnv("MOTEBIT_SYNC_URL", "");
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const { handleCredentials } = await import("../subcommands/credentials.js");
+    const err = await handleCredentials({ json: true } as CliConfig).catch((e: unknown) => e);
+    vi.unstubAllEnvs();
+    expect(err).toBeInstanceOf(DatabaseOpenError);
+    expect((err as DatabaseOpenError).kind).toBe("schema_failed");
+  });
+
+  it("motebit credentials on a fresh machine (no database file) still lists, and creates no file", async () => {
+    fs.writeFileSync(path.join(tmpDir, "config.json"), JSON.stringify({ motebit_id: ID }));
+    vi.stubEnv("MOTEBIT_SYNC_URL", "");
+    const out: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
+    const { handleCredentials } = await import("../subcommands/credentials.js");
+    await handleCredentials({ json: true } as CliConfig);
+    vi.unstubAllEnvs();
+    expect(out.join("\n")).toContain('"credentials": []');
+    expect(fs.existsSync(DB)).toBe(false);
+  });
+
+  it("motebit grant list refuses instead of showing the spend as 0", async () => {
+    makeS3Database();
+    const { generateKeypair, bytesToHex } = await import("@motebit/encryption");
+    const kp = await generateKeypair();
+    const { mintGrantWithSchedule, handleGrantList } = await import("../subcommands/grant.js");
+    const stored = await mintGrantWithSchedule({
+      motebitId: ID,
+      publicKeyHex: bytesToHex(kp.publicKey),
+      privateKey: kp.privateKey,
+      scope: "pay_invoice",
+      subject: "billing:vendor=acme",
+      ceiling: { schema: "motebit.spend-ceiling.v1", lifetime_limit_micro: 5_000_000 },
+      cadenceMs: 86_400_000,
+      days: 7,
+      now: Date.now(),
+    });
+    fs.mkdirSync(path.join(tmpDir, "grants"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, "grants", `${stored.grant.grant_id}.json`),
+      JSON.stringify(stored),
+    );
+    const out: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
+    const err = await handleGrantList().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DatabaseOpenError);
+    expect((err as DatabaseOpenError).kind).toBe("schema_failed");
+    expect(out.join("\n")).not.toContain(stored.grant.grant_id);
   });
 
   it("every other command's open reaches main()'s handler as a clean message", async () => {

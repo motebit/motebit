@@ -18,6 +18,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
 import { createMotebitDatabase, openMotebitDatabase, type MotebitDatabase } from "../index.js";
 
 const require = createRequire(import.meta.url);
@@ -275,4 +276,37 @@ describe("a refused open closes every better-sqlite3 handle it made", () => {
     );
     expect(handles.map((h) => h.open)).toEqual([false, false]);
   });
+});
+
+// The recovery commands in the message are copy-pasted into a shell: they
+// must survive a path with spaces, quotes and backslashes.
+const HAS_SQLITE3 = spawnSync("sqlite3", ["-version"]).status === 0;
+
+describe("the S3 recovery commands are quoted for the shell", () => {
+  it.skipIf(!HAS_SQLITE3)(
+    "backup and repair run verbatim on a path with ' \" \\ and spaces, and the database then opens",
+    async () => {
+      const hostileDir = path.join(dir, `it's a "dir" \\ here`);
+      fs.mkdirSync(hostileDir);
+      const p = path.join(hostileDir, "motebit.db");
+      createMotebitDatabase(p).close();
+      const setup = new Real(p);
+      setup.exec("ALTER TABLE events DROP COLUMN device_id");
+      setup.close();
+
+      const opened = await tryOpen(p);
+      expect(opened.err?.kind).toBe("schema_failed");
+      const msg = opened.err!.message;
+      const cmds = [...msg.matchAll(/`(sqlite3 [^`]+)`/g)].map((m) => m[1]!);
+      expect(cmds).toHaveLength(2);
+      for (const cmd of cmds) {
+        const r = spawnSync("/bin/sh", ["-c", cmd], { encoding: "utf8" });
+        expect(r.status, r.stderr).toBe(0);
+      }
+      expect(fs.existsSync(`${p}.bak`)).toBe(true);
+      const repaired = await tryOpen(p);
+      expect(repaired.err).toBeUndefined();
+      repaired.db?.close();
+    },
+  );
 });
