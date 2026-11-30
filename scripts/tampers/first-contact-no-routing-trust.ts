@@ -161,6 +161,14 @@ const TAMPERS: TamperEntry[] = [
     test: TEST,
     red: `${G_D} a credentialed FirstContact subject blends from the Unknown static trust`,
   },
+  {
+    name: "routingTrustScore: FirstContact back to 0.3 (owner-set first_contact cost pinned)",
+    edits: [RESTORE_03],
+    pkg: RUNTIME,
+    test: TEST,
+    rebuild: [SEMIRING],
+    red: `${R_D} accepted cost: an owner-set first_contact routes exactly as Unknown`,
+  },
   // ── The pre-existing tests whose expected value this change moved (exact) ──
   {
     name: "credential-blend static trust at 0.3 (exact blend in agent-trust.test.ts)",

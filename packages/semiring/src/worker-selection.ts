@@ -375,9 +375,17 @@ export function selectWorker(
 /**
  * The ranking-implementation version a transcript is recomputable under
  * (docs/doctrine/routing-decision-transcript.md — the version tag is
- * load-bearing, not decorative: determinism is same-version; a change to the
- * scoring, the prior mapping, the cap rule, the seed composition, or the
- * sampler is a version bump here, never a silent edit).
+ * load-bearing, not decorative: determinism is same-version).
+ *
+ * "@1" is defined by what `recomputeRoutingDecision` reproduces from the
+ * transcript's frozen inputs: the Thompson sampler and its seed composition,
+ * the posterior-to-quality blend (strength, bond boost), the composite over
+ * the frozen axes × weights, and the tie-break. A change to any of those is a
+ * version bump here, never a silent edit. The level → `trust_axis` lookup
+ * (`routingTrustScore`), the prior mapping and the count cap are NOT part of
+ * the version: they are reads of the delegator's private ledger, frozen into
+ * the transcript as `trust_axis` / `alpha` / `beta` and never recomputed, so
+ * changing them leaves every @1 transcript verifiable.
  */
 export const WORKER_SELECTION_ALGORITHM_VERSION = "motebit-worker-selection@1";
 

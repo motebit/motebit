@@ -8,9 +8,11 @@
  * consumer in this package reads the level through `routingTrustScore`, which
  * scores `FirstContact` exactly like `Unknown`.
  *
- * Regression guards: levels that carry a bound outcome (Verified / Trusted,
- * earned through receipts or set by the owner) still raise rank, and an
- * owner-set Blocked still excludes.
+ * Regression guards: Verified / Trusted (earned through receipts or set by the
+ * owner) still raise rank, and an owner-set Blocked still excludes.
+ *
+ * Accepted cost: the lookup reads the level, not who set it, so an owner-set
+ * `first_contact` also routes as Unknown (pinned in the runtime test).
  */
 import { describe, it, expect } from "vitest";
 import { asMotebitId, AgentTrustLevel, trustLevelToScore } from "@motebit/protocol";

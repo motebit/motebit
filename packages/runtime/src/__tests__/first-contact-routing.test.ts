@@ -6,7 +6,13 @@
  * must not move the runtime's worker selection (the real
  * `firstPersonWorkerSelector` call site, exploit and explore) nor lift the
  * caller in the agent graph's trust maps (profile edges, receipt-edge trust,
- * credential-issuer weighting). Owner-set levels still count.
+ * credential-issuer weighting). Owner-set Verified / Trusted / Blocked still
+ * count.
+ *
+ * Accepted cost, pinned below: the lookup reads the level, not who set it, so
+ * an OWNER-set `first_contact` (a downgrade via `/agents trust <id>
+ * first_contact` → `setAgentTrustLevel`) also routes as Unknown — trust axis
+ * 0.1, where it was 0.3 before this containment.
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -87,6 +93,22 @@ describe("first contact confers no routing trust (runtime)", () => {
     await inboundCalls(rt, "B", 1);
     await rt.setAgentTrustLevel("B", AgentTrustLevel.Verified);
     expect(await select(rt)).toBe("B");
+  });
+
+  it("accepted cost: an owner-set first_contact routes exactly as Unknown", async () => {
+    const rt = makeRuntime();
+    await inboundCalls(rt, "B", 1);
+    await rt.setAgentTrustLevel("B", AgentTrustLevel.Verified);
+    expect(await select(rt)).toBe("B");
+    // The owner downgrades B to first_contact (the CLI `/agents trust` path).
+    await rt.setAgentTrustLevel("B", AgentTrustLevel.FirstContact);
+    expect((await rt.getAgentTrust("B"))?.trust_level).toBe(AgentTrustLevel.FirstContact);
+    // Selection: B now ranks as if it had no row, so the cheaper A wins.
+    expect(await select(rt)).toBe("A");
+    // Agent graph: B's edge trust is exactly the Unknown score (not 0.3).
+    const snapshot = await rt.getAgentGraph().getGraphSnapshot();
+    const edge = snapshot.edges.find((e) => e.from === SELF && e.to === "B");
+    expect(edge!.weight.trust).toBe(UNKNOWN_SCORE);
   });
 
   it("guard: an owner-set Blocked level still excludes the worker", async () => {

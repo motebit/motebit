@@ -46,6 +46,11 @@ export {
  * Trusted / Blocked keep their protocol scores. The level enum, the wire, and
  * `TRUST_LEVEL_SCORES` (interop law) are unchanged — this is a selection-side
  * lookup, not a rewrite of the level.
+ *
+ * Cost, accepted deliberately: the lookup reads the level, not who set it, so
+ * an OWNER-set `first_contact` (e.g. a downgrade via `/agents trust <id>
+ * first_contact` → `setAgentTrustLevel`) also routes as Unknown (trust axis
+ * 0.1, was 0.3). Owner-set Verified / Trusted / Blocked are unaffected.
  */
 export function routingTrustScore(level: AgentTrustLevel | string | null | undefined): number {
   if (level == null || level === (AgentTrustLevel.FirstContact as string)) {
