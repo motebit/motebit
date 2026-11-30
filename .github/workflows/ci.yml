@@ -838,7 +838,18 @@ jobs:
     # main-branch cargo cache PR runs restore from (a cache a PR run saves is
     # visible only to that PR). Linux and Windows stay in release-desktop.yml;
     # macOS compile and test is the cheap guard.
-    runs-on: macos-latest
+    #
+    # Runner: macos-15-intel (x64), not macos-latest (arm64). On 2026-11-30
+    # GitHub cancelled this job four times with "The job was not acquired by
+    # Runner of type hosted even after multiple attempts" and the notice
+    # "capacity constraints … macOS arm64", so CI on main could not go green
+    # and every CI-gated deploy stayed blocked. What this job proves is
+    # unchanged on x64: the crate compiles, its tests pass, and the Tauri CLI's
+    # npm-to-Rust version-mismatch and frontendDist checks run. What it no
+    # longer proves per PR is a native arm64 build; release-desktop.yml still
+    # builds the aarch64-apple-darwin release target before any desktop
+    # release. Revert to macos-latest when arm64 capacity is reliable.
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       # A smaller, faster cached target/: no incremental artifacts (useless on
@@ -889,9 +900,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             apps/desktop/src-tauri/target/
-          key: desktop-rust-macos-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          key: desktop-rust-macos-x64-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
           restore-keys: |
-            desktop-rust-macos-
+            desktop-rust-macos-x64-
 
       - name: Install dependencies
         if: steps.scope.outputs.run == 'true'
