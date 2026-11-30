@@ -19,7 +19,9 @@
  * `route` that produced the score as its provenance ("why this worker").
  *
  * The three axes carry one signal each:
- *   - trust       = the earned categorical level (`trustLevelToScore`), with a
+ *   - trust       = the earned categorical level (`routingTrustScore`: FirstContact
+ *                   scores as Unknown — contact without a bound outcome confers
+ *                   no routing trust), with a
  *                   0.1 cold-start floor so an UNKNOWN-but-capable worker is
  *                   still hireable — you cannot have earned trust before you
  *                   have worked together.
@@ -50,7 +52,8 @@ import type {
   RoutingDecisionTranscript,
   TranscriptCandidate,
 } from "@motebit/protocol";
-import { AgentTrustLevel, trustLevelToScore, WeightedDigraph } from "@motebit/protocol";
+import { AgentTrustLevel, WeightedDigraph } from "@motebit/protocol";
+import { routingTrustScore } from "./trust-algebra.js";
 import { RouteWeightSemiring, rankReachableAgents, type RouteWeight } from "./agent-network.js";
 import { thompsonDraw } from "./thompson.js";
 
@@ -330,7 +333,7 @@ export function rankWorkers(
     // absent OR base strength is 0).
     const trust = explore
       ? exploratoryQuality(c, explore, capability)
-      : trustLevelToScore(c.trustRecord?.trust_level ?? AgentTrustLevel.Unknown);
+      : routingTrustScore(c.trustRecord?.trust_level);
     const reliability = explore ? trust : reliabilityOf(c.trustRecord, capability);
     graph.setEdge(selfId, c.motebit_id, {
       trust,
@@ -452,7 +455,7 @@ export function rankWorkersWithBasis(
       }
       return {
         ...shared,
-        trust_axis: trustLevelToScore(c.trustRecord?.trust_level ?? AgentTrustLevel.Unknown),
+        trust_axis: routingTrustScore(c.trustRecord?.trust_level),
         reliability_axis: reliabilityOf(c.trustRecord, capability),
       };
     })

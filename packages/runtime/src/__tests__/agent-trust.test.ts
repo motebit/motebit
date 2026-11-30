@@ -291,8 +291,11 @@ describe("MotebitRuntime bumpTrustFromReceipt", () => {
     expect(snapshot.nodes.length).toBeGreaterThanOrEqual(2);
     const edge = snapshot.edges.find((e) => e.to === "remote-1");
     expect(edge).toBeDefined();
-    // Trust should be at least the static FirstContact score (0.3)
-    expect(edge!.weight.trust).toBeGreaterThanOrEqual(0.3);
+    // Trust should be at least the static routing score of the level. Three
+    // receipts leave the row at FirstContact, which routes as Unknown (0.1 —
+    // containment under arc A's default-deny); the credentials blend upward
+    // from there.
+    expect(edge!.weight.trust).toBeGreaterThanOrEqual(0.1);
   });
 
   // INVARIANT — direct-witness-only trust writes (anti delegation-laundering).
