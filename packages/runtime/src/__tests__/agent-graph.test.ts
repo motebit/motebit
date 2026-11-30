@@ -92,13 +92,15 @@ describe("AgentGraphManager.addReceiptEdges — async store + latency wiring", (
     // Sanity: Verified should not be the 0.1 placeholder
     expect(verifiedEdge!.weight.trust).toBeGreaterThan(0.15);
 
-    // verified-agent → first-contact-agent edge: should reflect FirstContact trust
+    // verified-agent → first-contact-agent edge: FirstContact routes as
+    // Unknown (containment under arc A's default-deny — contact with no bound
+    // outcome confers no routing trust; see routingTrustScore).
     const firstContactEdge = snapshot.edges.find(
       (e) => e.from === "verified-agent" && e.to === "first-contact-agent",
     );
     expect(firstContactEdge).toBeDefined();
-    const firstContactScore = trustLevelToScore(AgentTrustLevel.FirstContact);
-    expect(firstContactEdge!.weight.trust).toBeCloseTo(firstContactScore, 5);
+    const firstContactScore = trustLevelToScore(AgentTrustLevel.Unknown);
+    expect(firstContactEdge!.weight.trust).toBe(firstContactScore);
   });
 
   it("falls back to 0.1 for unknown agents (not in the trust store)", async () => {
@@ -199,7 +201,8 @@ describe("AgentGraphManager.addReceiptEdges — async store + latency wiring", (
     const leafEdge = snapshot.edges.find((e) => e.to === "leaf");
     expect(topEdge!.weight.trust).toBeCloseTo(trustLevelToScore(AgentTrustLevel.Trusted), 5);
     expect(midEdge!.weight.trust).toBeCloseTo(trustLevelToScore(AgentTrustLevel.Verified), 5);
-    expect(leafEdge!.weight.trust).toBeCloseTo(trustLevelToScore(AgentTrustLevel.FirstContact), 5);
+    // FirstContact routes as Unknown (default-deny containment).
+    expect(leafEdge!.weight.trust).toBe(trustLevelToScore(AgentTrustLevel.Unknown));
   });
 
   it("handles a null trust store and null latency store gracefully", async () => {
