@@ -207,8 +207,8 @@ const TAMPERS: TamperEntry[] = [
     [
       {
         file: PERSISTENCE,
-        from: "    const payload = storedPayloadSql(entry);\n    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];\n    const tail = [entry.version_clock,",
-        to: `    ${PLAIN}\n    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];\n    const tail = [entry.version_clock,`,
+        from: "    // An event naming no node has the plain `?` expression.\n    const payload = storedPayloadSql(entry);\n",
+        to: `    // An event naming no node has the plain \`?\` expression.\n    ${PLAIN}\n`,
       },
     ],
     COMPACTION,
@@ -218,8 +218,8 @@ const TAMPERS: TamperEntry[] = [
     [
       {
         file: PERSISTENCE,
-        from: "    const payload = storedPayloadSql(entry);\n    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];\n    // entry.motebit_id",
-        to: `    ${PLAIN}\n    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];\n    // entry.motebit_id`,
+        from: "    // The payload is decided in the same statement (see append).\n    const payload = storedPayloadSql(entry);\n",
+        to: `    // The payload is decided in the same statement (see append).\n    ${PLAIN}\n`,
       },
     ],
     "appendWithClock after a delete stores an event naming the node redacted",
