@@ -225,12 +225,12 @@ const TAMPERS: TamperEntry[] = [
     "appendWithClock after a delete stores an event naming the node redacted",
   ),
   {
-    name: "rule: tombstone lookup also counts the whole log (reviewer's COUNT(*) scan)",
+    name: "rule: the write-path check also scans the log's payloads (a COUNT(*) log scan, the pre-tombstone shape)",
     edits: [
       {
         file: RULE,
         from: '"EXISTS (SELECT 1 FROM deleted_memory_nodes WHERE motebit_id = ? AND node_id = ?)"',
-        to: '"(SELECT COUNT(*) FROM events) >= 0 AND EXISTS (SELECT 1 FROM deleted_memory_nodes WHERE motebit_id = ? AND node_id = ?)"',
+        to: "\"(SELECT COUNT(*) FROM events WHERE payload LIKE '%delete_requested%') >= 0 AND EXISTS (SELECT 1 FROM deleted_memory_nodes WHERE motebit_id = ? AND node_id = ?)\"",
       },
     ],
     rebuild: ["@motebit/event-log"],
