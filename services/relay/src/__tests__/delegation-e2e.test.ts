@@ -8,7 +8,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { SyncRelay } from "../index.js";
 import { PlanEngine, InMemoryPlanStore, RelayDelegationAdapter } from "@motebit/planner";
-import type { PlanChunk } from "@motebit/planner";
+import type { PlanChunk, PlanStepRelayIdentity } from "@motebit/planner";
+import { relayPinKey } from "@motebit/runtime";
 import { DeviceCapability, StepStatus, PlanStatus } from "@motebit/sdk";
 import type { ExecutionReceipt, MotebitId, DeviceId, AgentTask } from "@motebit/sdk";
 import type { MotebitLoopDependencies } from "@motebit/ai-core";
@@ -96,6 +97,22 @@ function createDispatcherBridge() {
 /** Register the worker in discovery so the relay routes matching steps to it. */
 let registerWorker: (capabilities: string[]) => Promise<void>;
 
+/** Every request the adapters sent to the relay, as `METHOD /path`. */
+let relayRequests: string[] = [];
+
+/**
+ * The relay identity a runtime binding to `syncUrl` carries, built as the
+ * runtime builds it (`relayIdentityOf` in `@motebit/runtime`'s
+ * relay-binding.ts): the URL's pin key and the relay's pinned public key.
+ * The runtime-owned plan-step adapter hands this to its
+ * `RelayDelegationAdapter` as `relayIdentity` (design 4b §2).
+ */
+function bindingRelayIdentity(syncUrl: string, publicKeyHex: string): PlanStepRelayIdentity {
+  const pinKey = relayPinKey(syncUrl);
+  if (pinKey == null) throw new Error(`unpinnable relay URL: ${syncUrl}`);
+  return { pinKey, publicKey: publicKeyHex };
+}
+
 // === Tests ===
 
 describe("Delegation E2E", () => {
@@ -142,11 +159,13 @@ describe("Delegation E2E", () => {
 
     // Route RelayDelegationAdapter's fetch calls through the in-process Hono relay
     originalFetch = globalThis.fetch;
+    relayRequests = [];
     vi.stubGlobal("fetch", (input: string | Request | URL, init?: RequestInit) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       // Strip the fake origin, keep the path
       const path = url.replace("http://relay", "");
+      relayRequests.push(`${(init?.method ?? "GET").toUpperCase()} ${path}`);
       return relay.app.request(path, init);
     });
   });
@@ -298,44 +317,95 @@ describe("Delegation E2E", () => {
     expect(taskRequestMsg!.task!.required_capabilities).toContain("stdio_mcp");
   });
 
-  it("recovery via pollTaskResult: orphaned step resolved on reconnect", async () => {
-    const store = new InMemoryPlanStore();
-    const dispatcher = createDispatcherBridge();
+  // Recovery (design runtime-relay-binding 4b §2 "Steps carry their relay"):
+  // `recoverDelegatedSteps` polls a held step only through an adapter whose
+  // `relayIdentity` is the relay the step's row names. The orphan is made the
+  // way production makes it: the engine's own first submission, through an
+  // adapter carrying the binding's relay identity, writes the row and the
+  // Running transition; the result frame never arrives (the step is held);
+  // the worker's receipt lands while the delegator is away; a fresh engine
+  // and adapter on the same store recover on "reconnect".
 
-    const adapter = new RelayDelegationAdapter({
+  /** A relay-delegation adapter to this relay, carrying `relayIdentity`. */
+  function relayAdapter(relayIdentity: PlanStepRelayIdentity | null): RelayDelegationAdapter {
+    const dispatcher = createDispatcherBridge();
+    return new RelayDelegationAdapter({
       syncUrl: "http://relay",
       motebitId: MOTEBIT_ID,
+      relayIdentity,
       authToken: async () => API_TOKEN,
       sendRaw: () => {},
       onCustomMessage: dispatcher.onCustomMessage,
+      maxDelegationRetries: 0,
     });
+  }
 
-    const engine = new PlanEngine(store, {
+  const RECOVERY_STEPS = [
+    {
+      description: "Remote task",
+      prompt: "do remote thing",
+      required_capabilities: ["file_system"],
+    },
+  ];
+
+  /**
+   * A delegated step held Running by a first submission through an adapter
+   * of `submittedUnder`, whose result frame was lost, with the worker's
+   * completed receipt already on the relay.
+   */
+  async function orphanSubmittedThroughEngine(submittedUnder: PlanStepRelayIdentity) {
+    const store = new InMemoryPlanStore();
+    const deps = makeMockDeps(RECOVERY_STEPS);
+    // The worker is its own motebit: the relay routes the step to it
+    // (#890 r6: only the executor the relay handed a task to may answer it).
+    await registerWorker(["file_system"]);
+
+    const first = new PlanEngine(store, {
       localCapabilities: [],
-      delegationAdapter: adapter,
+      delegationAdapter: relayAdapter(submittedUnder),
+      delegationTimeoutMs: 200,
     });
-
-    // Create a plan and manually set up an orphaned Running step (simulating crash mid-delegation)
-    const deps = makeMockDeps([
-      {
-        description: "Remote task",
-        prompt: "do remote thing",
-        required_capabilities: ["file_system"],
-      },
-    ]);
-    const { plan } = await engine.createPlan(
+    const { plan } = await first.createPlan(
       "goal-recovery",
       MOTEBIT_ID,
       { goalPrompt: "test" },
       deps,
     );
-    const steps = store.getStepsForPlan(plan.plan_id);
-    const stepId = steps[0]!.step_id;
+    const firstChunks: PlanChunk[] = [];
+    for await (const chunk of first.executePlan(plan.plan_id, deps)) firstChunks.push(chunk);
+    expect(firstChunks.map((c) => c.type)).toContain("plan_undetermined");
 
-    // The worker is its own motebit: the relay routes the step to its socket
-    // (#890 r6: only the executor the relay handed a task to may answer it).
+    const step = store.getStepsForPlan(plan.plan_id)[0]!;
+    expect(step.status).toBe(StepStatus.Running);
+    const taskId = step.delegation_task_id!;
+    expect(taskId).toBeTruthy();
+    // The row the engine wrote names the relay it submitted through.
+    expect(store.getStepRelay(step.step_id)).toMatchObject({
+      pin_key: submittedUnder.pinKey,
+      public_key: submittedUnder.publicKey,
+    });
+
+    await postRecoveryReceipt(taskId);
+    return { store, deps, plan, stepId: step.step_id, taskId };
+  }
+
+  /**
+   * The same orphan with NO relay row: the crash state set by hand (it
+   * arrived by sync, or predates the table), its task submitted directly.
+   */
+  async function orphanWithNoRow() {
+    const store = new InMemoryPlanStore();
+    const deps = makeMockDeps(RECOVERY_STEPS);
+    const creator = new PlanEngine(store, { localCapabilities: [] });
+    const { plan } = await creator.createPlan(
+      "goal-recovery",
+      MOTEBIT_ID,
+      { goalPrompt: "test" },
+      deps,
+    );
+    const stepId = store.getStepsForPlan(plan.plan_id)[0]!.step_id;
+
     await registerWorker(["file_system"]);
-    // Submit a task to the relay (as if delegation had started before crash)
     const taskRes = await relay.app.request(`/agent/${MOTEBIT_ID}/task`, {
       method: "POST",
       headers: jsonAuthWithIdempotency(),
@@ -346,36 +416,120 @@ describe("Delegation E2E", () => {
       }),
     });
     const { task_id: taskId } = (await taskRes.json()) as { task_id: string };
-
-    // Simulate the crash state: step is Running with delegation_task_id
     store.updateStep(stepId, {
       status: StepStatus.Running,
       started_at: Date.now(),
       delegation_task_id: taskId,
     });
+    expect(store.getStepRelay(stepId)).toBeNull();
 
-    // Worker completed while we were "crashed" — receipt already on relay
+    await postRecoveryReceipt(taskId);
+    return { store, deps, plan, stepId, taskId };
+  }
+
+  /** The worker completed while the delegator was away. */
+  async function postRecoveryReceipt(taskId: string): Promise<void> {
     const receipt = await makeReceipt(taskId, "completed", "Recovery result");
-    await relay.app.request(`/agent/${MOTEBIT_ID}/task/${taskId}/result`, {
+    const res = await relay.app.request(`/agent/${MOTEBIT_ID}/task/${taskId}/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...AUTH_HEADER },
       body: JSON.stringify(receipt),
     });
+    expect(res.status).toBe(200);
+  }
 
-    // On "reconnect": recoverDelegatedSteps polls the relay and resolves the orphaned step
-    const recoveryChunks: PlanChunk[] = [];
-    for await (const chunk of engine.recoverDelegatedSteps(MOTEBIT_ID, deps)) {
-      recoveryChunks.push(chunk);
-    }
+  /** "Reconnect": a fresh engine and adapter on the same store recover. */
+  async function recoverThrough(
+    store: InMemoryPlanStore,
+    deps: SensitivityCleared<MotebitLoopDependencies>,
+    relayIdentity: PlanStepRelayIdentity,
+  ) {
+    const engine = new PlanEngine(store, {
+      localCapabilities: [],
+      delegationAdapter: relayAdapter(relayIdentity),
+    });
+    const before = relayRequests.length;
+    const chunks: PlanChunk[] = [];
+    for await (const chunk of engine.recoverDelegatedSteps(MOTEBIT_ID, deps)) chunks.push(chunk);
+    return { engine, chunks, requests: relayRequests.slice(before) };
+  }
 
-    expect(recoveryChunks.filter((c) => c.type === "step_delegated")).toHaveLength(1);
-    expect(recoveryChunks.filter((c) => c.type === "step_completed")).toHaveLength(1);
+  it("recovery via pollTaskResult: orphaned step resolved on reconnect", async () => {
+    const here = bindingRelayIdentity("http://relay", relay.relayIdentity.publicKeyHex);
+    const { store, deps, stepId, taskId } = await orphanSubmittedThroughEngine(here);
 
-    // Step should be Completed in store
+    const { chunks, requests } = await recoverThrough(store, deps, here);
+
+    expect(chunks.filter((c) => c.type === "step_delegated")).toHaveLength(1);
+    expect(chunks.filter((c) => c.type === "step_completed")).toHaveLength(1);
+    // Recovery polled the relay for this task (the observable the held
+    // cases below assert is absent).
+    expect(requests).toContain(`GET /agent/${MOTEBIT_ID}/task/${taskId}`);
+
     const updatedStep = store.getStep(stepId)!;
     expect(updatedStep.status).toBe(StepStatus.Completed);
     expect(updatedStep.result_summary).toBe("Recovery result");
   });
+
+  // The same orphan is held — never polled, never resolved — when its row is
+  // missing or names a relay other than the recovering adapter's. The
+  // recovering adapter's URL still reaches this relay, which holds the
+  // completed receipt, so a wrongful poll would be seen in `relayRequests`
+  // and would resolve the step. For the "other relay" rows the first
+  // submission's adapter carries the other identity while its URL also
+  // reaches this relay: the engine decides on the identity alone, never the
+  // URL, so this is the row a submission at that relay would have written.
+  const heldCases: Array<{
+    name: string;
+    expectedReason: "no_relay_recorded" | "held_elsewhere";
+    setup: (here: PlanStepRelayIdentity) => Promise<{
+      store: InMemoryPlanStore;
+      deps: SensitivityCleared<MotebitLoopDependencies>;
+      stepId: string;
+      taskId: string;
+    }>;
+  }> = [
+    {
+      name: "no relay row",
+      expectedReason: "no_relay_recorded",
+      setup: () => orphanWithNoRow(),
+    },
+    {
+      name: "a row naming another relay (another pin key)",
+      expectedReason: "held_elsewhere",
+      setup: (here) =>
+        orphanSubmittedThroughEngine(
+          bindingRelayIdentity("http://other-relay.invalid", here.publicKey!),
+        ),
+    },
+    {
+      name: "a row naming the same URL under another pinned key",
+      expectedReason: "held_elsewhere",
+      setup: (here) =>
+        orphanSubmittedThroughEngine({ pinKey: here.pinKey, publicKey: "ab".repeat(32) }),
+    },
+  ];
+  for (const { name, expectedReason, setup } of heldCases) {
+    it(`recovery holds an orphaned step with ${name}: not polled, stays Running`, async () => {
+      const here = bindingRelayIdentity("http://relay", relay.relayIdentity.publicKeyHex);
+      const { store, deps, stepId, taskId } = await setup(here);
+
+      const { engine, chunks, requests } = await recoverThrough(store, deps, here);
+
+      expect(chunks.filter((c) => c.type === "step_delegated")).toHaveLength(0);
+      expect(chunks.filter((c) => c.type === "step_completed")).toHaveLength(0);
+      // Recovery sent nothing at all: no poll of this task and no fresh
+      // submission under a new key (a resubmit would mint a new task id).
+      expect(requests).toEqual([]);
+
+      const heldStep = store.getStep(stepId)!;
+      expect(heldStep.status).toBe(StepStatus.Running);
+      expect(heldStep.delegation_task_id).toBe(taskId);
+      expect(engine.listHeldSteps(MOTEBIT_ID).map((h) => [h.step.step_id, h.reason])).toEqual([
+        [stepId, expectedReason],
+      ]);
+    });
+  }
 
   // No worker ever answers and the relay keeps the task pending, so nothing
   // confirms how it ended: the step ends UNDETERMINED (the task may still

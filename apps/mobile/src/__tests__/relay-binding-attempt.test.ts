@@ -24,6 +24,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const hoisted = vi.hoisted(() => ({
   registerResult: { ok: true, created: false, registered_at: 1 } as unknown,
+  /** Every socket adapter built, newest last, with its frame listeners. */
+  sockets: [] as Array<{
+    listeners: Set<(msg: { type: string; [k: string]: unknown }) => void>;
+  }>,
 }));
 
 vi.mock("@motebit/sync-engine", async () => {
@@ -38,10 +42,19 @@ vi.mock("@motebit/sync-engine", async () => {
     getLastError = vi.fn(() => null);
   }
   class WebSocketEventStoreAdapter {
+    readonly listeners = new Set<(msg: { type: string; [k: string]: unknown }) => void>();
+    constructor() {
+      hoisted.sockets.push(this);
+    }
     connect = vi.fn();
     disconnect = vi.fn();
     onEvent = vi.fn(() => vi.fn());
-    onCustomMessage = vi.fn(() => vi.fn());
+    onCustomMessage = vi.fn((cb: (msg: { type: string; [k: string]: unknown }) => void) => {
+      this.listeners.add(cb);
+      return () => {
+        this.listeners.delete(cb);
+      };
+    });
     sendRaw = vi.fn();
   }
   const inert = () =>
@@ -424,4 +437,128 @@ describe("mobile: one delegation relay binding per attempt", () => {
     expect(requests.slice(mark)).toEqual([]);
     ctrl.stopSync();
   }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// Design runtime-relay-binding 4b §2/§4 (mobile): the plan-step adapter is the
+// runtime's, built from the attempt's binding with `fetch: session.fetch`.
+// ---------------------------------------------------------------------------
+
+interface EngineHandle {
+  store: {
+    savePlan(p: unknown): void;
+    saveStep(s: unknown): void;
+    getStep(
+      id: string,
+    ): { status: string; delegation_task_id?: string; retry_count: number } | null;
+  };
+  engine: {
+    executePlan(planId: string, deps: unknown): AsyncGenerator<{ type: string }>;
+    setDelegationAdapter(a: unknown): void;
+  };
+}
+
+function engineOf(runtime: MotebitRuntime): EngineHandle {
+  const rt = runtime as unknown as {
+    planStore: EngineHandle["store"];
+    planEngine: EngineHandle["engine"];
+  };
+  return { store: rt.planStore, engine: rt.planEngine };
+}
+
+function seedStep(runtime: MotebitRuntime, planId: string): EngineHandle {
+  const h = engineOf(runtime);
+  h.store.savePlan({
+    plan_id: planId,
+    goal_id: `goal-${planId}`,
+    motebit_id: ME,
+    title: "Hire",
+    status: "active",
+    created_at: Date.now(),
+    updated_at: Date.now(),
+    current_step_index: 0,
+    total_steps: 1,
+    sensitivity: "personal",
+  });
+  h.store.saveStep({
+    step_id: `${planId}-s1`,
+    plan_id: planId,
+    ordinal: 0,
+    description: "remote",
+    prompt: "do it",
+    depends_on: [],
+    optional: false,
+    required_capabilities: ["stdio_mcp"],
+    status: "pending",
+    result_summary: null,
+    error_message: null,
+    tool_calls_made: 0,
+    started_at: null,
+    completed_at: null,
+    retry_count: 0,
+    updated_at: 0,
+  });
+  return h;
+}
+
+const planPosts = (): Req[] =>
+  requests.filter((r) => r.method === "POST" && r.path === `/agent/${ME}/task`);
+
+describe("mobile: the runtime's plan-step adapter follows the attempt's socket (design 4b)", () => {
+  it("a token-expiry reconnect keeps the installed adapter, and a step's wait hears the rebuilt socket", async () => {
+    hoisted.sockets.length = 0;
+    const runtime = makeRuntime();
+    const h = engineOf(runtime);
+    const installs = vi.spyOn(h.engine, "setDelegationAdapter");
+    const ctrl = controllerFor(runtime);
+    await ctrl.startSync(RELAY_A);
+    await cycle(ctrl);
+    expect(installs.mock.calls.filter((c) => c[0] != null)).toHaveLength(1);
+
+    seedStep(runtime, "p-refresh");
+    const types: string[] = [];
+    let done = false;
+    void (async () => {
+      for await (const c of h.engine.executePlan("p-refresh", {})) types.push(c.type);
+      done = true;
+    })();
+    await vi.waitFor(() => expect(planPosts()).toHaveLength(1));
+
+    await cycle(ctrl); // the socket is rebuilt (token expiry); the attempt rebinds
+    expect(installs.mock.calls.filter((c) => c[0] != null)).toHaveLength(1);
+    const newest = hoisted.sockets[hoisted.sockets.length - 1]!;
+    for (const l of [...newest.listeners]) {
+      l({ type: "task_result", task_id: "task-A-1", receipt: receipt("task-A-1") });
+    }
+    await vi.waitFor(() => expect(done).toBe(true));
+
+    expect(types).toContain("plan_completed");
+    expect(planPosts()).toHaveLength(1);
+    ctrl.stopSync();
+  }, 20_000);
+
+  it("an in-flight step across Relay OFF: no retry, rotation or new submission reaches A (regression guard: session.fetch)", async () => {
+    taskStatus = "running";
+    const runtime = makeRuntime();
+    const h = engineOf(runtime);
+    const ctrl = controllerFor(runtime);
+    await ctrl.startSync(RELAY_A);
+    await cycle(ctrl);
+
+    seedStep(runtime, "p-off");
+    void (async () => {
+      for await (const _c of h.engine.executePlan("p-off", {})) {
+        // drain
+      }
+    })();
+    await vi.waitFor(() => expect(planPosts()).toHaveLength(1));
+    ctrl.stopSync();
+    const at = requests.length;
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(requests.slice(at).filter((r) => /^\/agent\//.test(r.path))).toEqual([]);
+    const s = h.store.getStep("p-off-s1")!;
+    expect(s.status).toBe("running");
+    expect(s.retry_count).toBe(0);
+  }, 20_000);
 });

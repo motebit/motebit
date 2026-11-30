@@ -103,6 +103,19 @@ export async function startReplRelay(opts: ReplRelayOptions): Promise<CliEventPu
         tools: true,
         invokeCapability: true,
       });
+    } else {
+      // No key and no operator token for this relay: no delegation path can
+      // authenticate. Bind the configured relay for the hardware-attestation
+      // capabilities read only (design runtime-relay-binding 4b §3.5) —
+      // `tools: false, invokeCapability: false` registers no delegation tool
+      // and no tap, and the binding has no token to send.
+      runtime.bindRelay({
+        ...shared,
+        syncUrl,
+        authToken: () => Promise.resolve(""),
+        tools: false,
+        invokeCapability: false,
+      });
     }
   }
 

@@ -1,6 +1,5 @@
 import {
   MotebitRuntime,
-  RelayDelegationAdapter,
   executeRemoteCommand,
   cmdSelfTest,
   PLANNING_TASK_ROUTER,
@@ -20,6 +19,7 @@ import type {
   StreamChunk,
   StorageAdapters,
   PlanChunk,
+  PlanStepTransport,
   UserInputForwardResult,
 } from "@motebit/runtime";
 import {
@@ -3902,23 +3902,16 @@ export class UnbootedWebApp {
     // consumer below reaches the socket through this, never a captured one.
     let currentWs = wsAdapter;
 
-    // Wire delegation adapter so PlanEngine can delegate steps to capable
-    // devices. Same staleness fix: a fresh-token provider that re-mints per
-    // call, honoring the requested audience (defaults to the prior "sync").
-    //
-    // ONE adapter for the session, following the current socket: a step in
-    // flight waits (up to 300s) for its task_result on the listeners it
-    // registered, and a refresh (every 270s) replaces the socket under it.
-    // Its listeners live here and `onRelayFrame` feeds them from whichever
-    // socket is current; were they bound to the socket that submitted, the
-    // result would arrive on a retired socket, the step would time out, and
-    // the retry would submit — and pay for — the task a second time (#816).
+    // The plan-step transport for this session (design runtime-relay-binding
+    // 4b §2): the runtime builds the plan-step adapter from the binding below
+    // and reads these hooks per frame and request — never a URL or a token
+    // held here. Frames reach the runtime through this session's listener
+    // set, fed by `onRelayFrame` from whichever socket is current, so a token
+    // refresh (every 270s) never strands a step's wait on a retired socket
+    // (#816). A re-Connect to the same relay keeps the runtime's adapter and
+    // swaps in the new session's hooks.
     const delegationListeners = new Set<CustomMessageCallback>();
-    const delegationAdapter = new RelayDelegationAdapter({
-      syncUrl: relayUrl,
-      motebitId: this._motebitId,
-      authToken: (audience?: TokenAudience) =>
-        this.createSyncToken(audience ?? "sync").then((t) => t ?? ""),
+    const planSteps: PlanStepTransport = {
       sendRaw: (data: string) => currentWs.sendRaw(data),
       onCustomMessage: (cb) => {
         delegationListeners.add(cb);
@@ -3927,8 +3920,7 @@ export class UnbootedWebApp {
         };
       },
       getExplorationDrive: () => this.runtime?.getPrecision().explorationDrive,
-    });
-    this.runtime.setDelegationAdapter(delegationAdapter);
+    };
 
     // Enable interactive delegation — lets the AI transparently delegate
     // tasks to remote agents during conversation.
@@ -3963,6 +3955,9 @@ export class UnbootedWebApp {
         acknowledgeNoHistoryRisk: () => loadColdStartOptIn(),
         tools: true,
         invokeCapability: true,
+        // Plan steps delegate through this binding too: the runtime builds
+        // their adapter from it and aborts it on Disconnect or a switch.
+        planSteps,
       });
     }
 

@@ -35,6 +35,9 @@ import { InMemoryPlanStore } from "../types.js";
 import { RelayDelegationAdapter } from "../delegation-adapter.js";
 import { PlanDriverLocks } from "../plan-lease.js";
 
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
+
 const MOTE = "mote-890";
 const PLAN = "plan-890" as PlanId;
 const deps = {} as SensitivityCleared<MotebitLoopDependencies>;
@@ -92,7 +95,19 @@ function planStore(steps: PlanStep[]): InMemoryPlanStore {
     current_step_index: 0,
     total_steps: steps.length,
   });
-  for (const s of steps) store.saveStep(s);
+  for (const s of steps) {
+    store.saveStep(s);
+    // A Running step here models one this runtime submitted to TEST_RELAY
+    // (design 4b: it has a step relay row).
+    if (s.status === StepStatus.Running) {
+      store.recordStepRelay({
+        step_id: s.step_id,
+        pin_key: TEST_RELAY.pinKey,
+        public_key: TEST_RELAY.publicKey,
+        recorded_at: 1,
+      });
+    }
+  }
   return store;
 }
 
@@ -152,6 +167,7 @@ function relay() {
 
 function relayAdapter(): RelayDelegationAdapter {
   return new RelayDelegationAdapter({
+    relayIdentity: TEST_RELAY,
     syncUrl: "http://relay",
     motebitId: MOTE,
     sendRaw: () => {},
@@ -235,7 +251,7 @@ describe("#890 r3 finding 1: offline at submit is resolved by re-posting under t
       mkStep("s1", 0, { status: StepStatus.Running, started_at: Date.now() }),
     ]);
     const engine = new PlanEngine(store, {
-      delegationAdapter: { delegateStep },
+      delegationAdapter: { delegateStep, relayIdentity: TEST_RELAY },
       localCapabilities: [],
       enableReflection: false,
     });
@@ -276,6 +292,7 @@ describe("#890 r3 finding 4: lease mechanics that must bite", () => {
     let intruder: boolean | null = null;
     const store = planStore([mkStep("s1", 0), mkStep("s2", 1)]);
     const adapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: (step) => {
         clock += 900;
         if (step.step_id === "s2") {
@@ -303,6 +320,7 @@ describe("#890 r3 finding 4: lease mechanics that must bite", () => {
     const calls: string[] = [];
     const store = planStore([mkStep("s1", 0), mkStep("s2", 1)]);
     const adapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: (step) => {
         calls.push(step.step_id);
         clock += 5_000; // this step outlived the lease…
@@ -329,6 +347,7 @@ describe("#890 r3 finding 4: lease mechanics that must bite", () => {
     let intruder: boolean | null = null;
     const store = planStore([mkStep("s1", 0)]);
     const adapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: (step) => {
         clock += 5_000; // well inside 3× the 10 s delegation timeout
         intruder = store.acquirePlanLease(PLAN, "intruder", clock, 1_000);
@@ -360,6 +379,7 @@ describe("#890 r3 finding 4: lease mechanics that must bite", () => {
     let polls = 0;
     const calls: string[] = [];
     const adapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: (step) => {
         calls.push(step.step_id);
         return Promise.resolve(ok(step, `t-${step.step_id}`));
@@ -428,6 +448,7 @@ describe("#890 r3 finding 4: lease mechanics that must bite", () => {
     const submitted = new Promise<void>((r) => (childSubmitted = r));
     const polled: string[] = [];
     const adapter: StepDelegationAdapter = {
+      relayIdentity: TEST_RELAY,
       delegateStep: async (step, _t, onTaskSubmitted) => {
         onTaskSubmitted?.("t-child");
         childSubmitted();

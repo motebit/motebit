@@ -217,7 +217,7 @@ describe("Relay OFF drops every live relay handle", () => {
     ctrl.stopSync();
   });
 
-  it("OFF disables the runtime's interactive delegation and clears the plan adapter", async () => {
+  it("OFF disables the runtime's interactive delegation and clears the plan adapter (unbind aborts it)", async () => {
     const runtime = makeRuntime();
     const ctrl = new MobileSyncController(makeDeps(runtime));
     await connectAndRunFirstCycle(ctrl);
@@ -226,8 +226,11 @@ describe("Relay OFF drops every live relay handle", () => {
 
     // delegate_to_agent / discover_agents / retrieve_task_result are gone
     // (pinned at the runtime by disable-interactive-delegation.test.ts).
+    // The plan-step adapter is the runtime's, built from the binding: the
+    // unbind removes and aborts it (design 4b §2), and the controller never
+    // installs one of its own.
     expect(runtime.unbindRelay).toHaveBeenCalled();
-    expect(runtime.setDelegationAdapter).toHaveBeenLastCalledWith(undefined);
+    expect(runtime.setDelegationAdapter).not.toHaveBeenCalled();
   });
 });
 

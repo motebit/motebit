@@ -40,12 +40,17 @@ import { bindOperatorTokenForTest } from "./bind-operator-token-for-test.js";
 import { DeviceCapability, StepStatus } from "@motebit/sdk";
 import type { PlanStep, PlanId } from "@motebit/sdk";
 import {
-  createHttpPollingDelegationAdapter,
   describeDelegateSubmit402,
   describeSovereignDelegationRefusal,
+  planStep402Remedy,
 } from "../subcommands/delegate.js";
 import { handleSlashCommand, type ReplContext } from "../index.js";
 import type { MotebitRuntime } from "@motebit/runtime";
+import {
+  MotebitRuntime as RealMotebitRuntime,
+  NullRenderer,
+  createInMemoryStorage,
+} from "@motebit/runtime";
 import type { MotebitDatabase } from "@motebit/persistence";
 import { parseCliArgs, type CliConfig } from "../args.js";
 
@@ -317,14 +322,23 @@ async function planStepError(body: string): Promise<{ message: string; posts: nu
       return new Response(parsed, { status: 402 });
     }),
   );
-  const adapter = createHttpPollingDelegationAdapter({
-    relayUrl: "http://relay.test",
-    motebitId: "mote-1",
-    submitHeaders: {},
-    queryHeaders: async () => ({}),
+  // The runtime builds `delegate --plan`'s polling adapter from the binding
+  // (design 4b §3.4); the CLI hands it only its 402 remedy text.
+  const runtime = new RealMotebitRuntime(
+    { motebitId: "mote-1", tickRateHz: 0 },
+    { storage: createInMemoryStorage(), renderer: new NullRenderer() },
+  );
+  runtime.bindRelay({
+    syncUrl: "http://relay.test",
+    authToken: async () => "",
+    tools: false,
+    invokeCapability: false,
+  });
+  const adapter = runtime.createPollingDelegationAdapter({
     pollIntervalMs: 1,
     conflictBackoffMs: 1,
-  });
+    describePaymentRequired: planStep402Remedy,
+  })!;
   try {
     await adapter.delegateStep(step, 50);
   } catch (err: unknown) {

@@ -7,6 +7,7 @@ import type {
 } from "@motebit/sdk";
 import type { TokenAudience } from "@motebit/sdk";
 import type { StepDelegationAdapter } from "./plan-engine.js";
+import type { PlanStepRelayIdentity } from "./step-relay.js";
 
 export interface StepResult {
   status: string;
@@ -22,8 +23,26 @@ export interface CollaborativeDelegationAdapter {
 }
 
 export interface RelayDelegationConfig {
-  syncUrl: string;
+  /**
+   * The relay's base URL, or a resolver read per request (the runtime-owned
+   * adapter reads it from the current binding snapshot and throws once the
+   * binding it was built for has ended; design 4b §2).
+   */
+  syncUrl: string | (() => string);
   motebitId: string;
+  /**
+   * The relay this adapter submits to (`StepDelegationAdapter.relayIdentity`).
+   * Absent ⇒ null: the adapter may first-submit but never settles a held step.
+   */
+  relayIdentity?: PlanStepRelayIdentity | null;
+  /**
+   * Aborted when the binding this adapter was built for ends (unbind, or a
+   * new generation). After abort no new submission, retry or key rotation
+   * starts, a pending wait for a result frame ends at once, and the error is
+   * never conclusive — the step is held (undetermined), never failed. A
+   * failure seen after abort is not reported to `onDelegationFailure`.
+   */
+  signal?: AbortSignal;
   /**
    * Mints the bearer for one relay call, given the audience that call's route
    * verifies: `task:submit` for the submission, `task:query` for the poll.
@@ -64,10 +83,26 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
    * one — while the key lives in the relay's idempotency window.
    */
   readonly resubmitsIdempotently = true;
+  readonly relayIdentity: PlanStepRelayIdentity | null;
 
-  constructor(private config: RelayDelegationConfig) {}
+  constructor(private config: RelayDelegationConfig) {
+    this.relayIdentity = config.relayIdentity ?? null;
+  }
+
+  /** True once the binding this adapter was built for has ended. */
+  private get aborted(): boolean {
+    return this.config.signal?.aborted === true;
+  }
+
+  /** The relay URL, read per request; throws once the binding has ended. */
+  private relayUrl(): string {
+    if (this.aborted) throw abortedError();
+    const u = this.config.syncUrl;
+    return typeof u === "function" ? u() : u;
+  }
 
   private relayFetch(input: string, init?: RequestInit): Promise<Response> {
+    if (this.aborted) return Promise.reject(abortedError());
     return (this.config.fetch ?? fetch)(input, init);
   }
 
@@ -111,6 +146,8 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
     let attempts = 0;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      // The binding ended: no new submission or retry starts (design 4b §2).
+      if (this.aborted) throw new DelegationUndeterminedError(step.description, abortedError());
       attempts++;
       try {
         const result = await this.attemptDelegation(
@@ -127,6 +164,10 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
         // Undetermined: the task may have been admitted and may still
         // complete. Not a failure — no demotion, no retry, no new task.
         if (err instanceof DelegationUndeterminedError) throw err;
+        // The binding ended mid-attempt: whatever this attempt saw, no
+        // retry, rotation or trust report follows — the step is held, never
+        // failed (an abort is never conclusive).
+        if (this.aborted) throw new DelegationUndeterminedError(step.description, err);
         lastError = err instanceof Error ? err : new Error(String(err));
         const failedAgentId = this.extractFailedAgentId(lastError);
 
@@ -175,7 +216,8 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
     idempotencyKey: string,
     onTaskSubmitted?: (taskId: string) => void,
   ): Promise<DelegatedStepResult> {
-    const { syncUrl, motebitId } = this.config;
+    const { motebitId } = this.config;
+    const syncUrl = this.relayUrl();
 
     const body: Record<string, unknown> = {
       prompt: step.prompt,
@@ -331,9 +373,18 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
 
   /** Resolves with the task's receipt from a task_result frame, or null after `ms`. */
   private waitForResultFrame(taskId: string, ms: number): Promise<ExecutionReceipt | null> {
-    const { onCustomMessage } = this.config;
+    const { onCustomMessage, signal } = this.config;
+    if (this.aborted) return Promise.resolve(null);
     return new Promise<ExecutionReceipt | null>((resolve, reject) => {
+      // The binding ended: stop waiting now (detached; never a frame from
+      // whatever is bound next).
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve(null);
+      };
       const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
         unsubscribe();
         resolve(null);
       }, ms);
@@ -343,6 +394,7 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
         if (msg.task_id !== taskId) return;
 
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         unsubscribe();
 
         const receipt = msg.receipt as ExecutionReceipt | undefined;
@@ -352,6 +404,7 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
         }
         resolve(receipt);
       });
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -370,8 +423,9 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
     | { kind: "not_found" }
     | { kind: "unreachable" }
   > {
-    const { syncUrl, motebitId } = this.config;
+    const { motebitId } = this.config;
     try {
+      const syncUrl = this.relayUrl();
       const resp = await this.relayFetch(`${syncUrl}/agent/${motebitId}/task/${taskId}`, {
         headers: await this.buildHeaders("task:query"),
       });
@@ -414,9 +468,10 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
   }
 
   async pollTaskResult(taskId: string, stepId: string): Promise<DelegatedStepResult | null> {
-    const { syncUrl, motebitId } = this.config;
+    const { motebitId } = this.config;
 
     try {
+      const syncUrl = this.relayUrl();
       const resp = await this.relayFetch(`${syncUrl}/agent/${motebitId}/task/${taskId}`, {
         headers: await this.buildHeaders("task:query"),
       });
@@ -542,6 +597,14 @@ export function isDelegationUndetermined(err: unknown): boolean {
     if ((e as { undetermined?: unknown }).undetermined === true) return true;
   }
   return false;
+}
+
+/**
+ * The binding a runtime-owned adapter was built for has ended. Never
+ * conclusive: the step it stops is held, never failed (design 4b §2).
+ */
+function abortedError(): Error {
+  return new Error("plan-step relay binding ended (unbound or rebound to another relay)");
 }
 
 function conclusive(message: string): DelegationError {

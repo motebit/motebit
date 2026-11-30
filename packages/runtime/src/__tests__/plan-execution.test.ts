@@ -424,7 +424,11 @@ describe("MotebitRuntime plan execution with custom PlanStoreAdapter", () => {
 });
 
 describe("#890: executePlan never re-plans a goal whose delegated step has an unknown paid outcome", () => {
-  function heldPlan(planStore: InMemoryPlanStore, taskId: string | null): void {
+  function heldPlan(
+    planStore: InMemoryPlanStore,
+    taskId: string | null,
+    startedAt: number = Date.now() - 1000,
+  ): void {
     planStore.savePlan({
       plan_id: "plan-held",
       goal_id: "goal-890",
@@ -451,13 +455,23 @@ describe("#890: executePlan never re-plans a goal whose delegated step has an un
       result_summary: null,
       error_message: "Submission unconfirmed",
       tool_calls_made: 0,
-      started_at: Date.now() - 1000,
+      started_at: startedAt,
       completed_at: null,
       retry_count: 0,
       updated_at: Date.now(),
       ...(taskId != null ? { delegation_task_id: taskId } : {}),
     });
+    // Submitted by this runtime to HELD_RELAY: it has a step relay row
+    // (design 4b §3.3). A step with no row is held unpolled (step-relay-table).
+    planStore.recordStepRelay({
+      step_id: "step-held",
+      pin_key: HELD_RELAY,
+      public_key: null,
+      recorded_at: startedAt,
+    });
   }
+
+  const HELD_RELAY = "https://relay-held.invalid";
 
   function runtimeWith(planStore: InMemoryPlanStore): {
     runtime: MotebitRuntime;
@@ -475,9 +489,35 @@ describe("#890: executePlan never re-plans a goal whose delegated step has an un
         ai: provider,
       },
     );
+    // The relay the step was submitted to, bound with plan-step hooks (the
+    // runtime builds the adapter, design 4b §2). `poll` answers a task query;
+    // `delegateStep` counts submissions.
     const delegateStep = vi.fn();
     const poll = vi.fn().mockResolvedValue(null);
-    runtime.setDelegationAdapter({ delegateStep, pollTaskResult: poll });
+    const relayFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        delegateStep(url);
+        return new Response(JSON.stringify({ task_id: "t-new" }), { status: 201 });
+      }
+      const parts = String(url).split("/");
+      const r = (await poll(parts[parts.length - 1], "step-held")) as {
+        receipt?: unknown;
+      } | null;
+      return new Response(
+        JSON.stringify({ task: { status: "running" }, receipt: r?.receipt ?? null }),
+      );
+    });
+    runtime.bindRelay({
+      syncUrl: HELD_RELAY,
+      authToken: async () => "",
+      tools: false,
+      invokeCapability: false,
+      planSteps: {
+        sendRaw: () => {},
+        onCustomMessage: () => () => {},
+        fetch: relayFetch as unknown as typeof fetch,
+      },
+    });
     return { runtime, provider, delegateStep, poll };
   }
 
@@ -502,7 +542,9 @@ describe("#890: executePlan never re-plans a goal whose delegated step has an un
 
   it("holds a step with no task id without polling, and never delegates it again", async () => {
     const planStore = new InMemoryPlanStore();
-    heldPlan(planStore, null);
+    // Past the relay's idempotency window: a re-post could admit a new task,
+    // so the step holds (a step inside the window re-posts under its key).
+    heldPlan(planStore, null, Date.now() - 21 * 60 * 60 * 1000);
     const { runtime, delegateStep, poll } = runtimeWith(planStore);
 
     const chunks = await collectChunks(runtime.executePlan("goal-890", "Hire for it"));
@@ -520,7 +562,7 @@ describe("#890: executePlan never re-plans a goal whose delegated step has an un
       step_id: "step-held",
       task_id: "task-held",
       result_text: "the work",
-      receipt: { status: "completed", result: "the work" },
+      receipt: { task_id: "task-held", status: "completed", result: "the work" },
     });
 
     const chunks = await collectChunks(runtime.executePlan("goal-890", "Hire for it"));

@@ -5,7 +5,7 @@
  * memory edges, identities, devices, and audit log.
  */
 
-const DB_VERSION = 9;
+const DB_VERSION = 10;
 
 export function openMotebitDB(dbName = "motebit"): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -185,6 +185,14 @@ export function openMotebitDB(dbName = "motebit"): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains("sync_skipped_totals")) {
         db.createObjectStore("sync_skipped_totals", { keyPath: "cursor_key" });
+      }
+      // The step relay table (v10; design runtime-relay-binding 4b §3.3):
+      // the relay a delegated plan step was first submitted to, keyed by
+      // step_id. Local, never synced; a held step with no row is held and
+      // keeps blocking its goal. Sibling of persistence migration #55 and
+      // the mobile migration.
+      if (!db.objectStoreNames.contains("plan_step_relays")) {
+        db.createObjectStore("plan_step_relays", { keyPath: "step_id" });
       }
     };
 

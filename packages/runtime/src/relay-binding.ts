@@ -25,6 +25,7 @@
 import type { TokenAudience } from "@motebit/protocol";
 import type { ApprovalRelayIdentity } from "@motebit/ai-core";
 import { relayPinKey } from "./relay-key-pin.js";
+import type { PlanStepTransport } from "./plan-step-adapter.js";
 
 export interface RelayBinding {
   /** The relay's base URL. */
@@ -53,6 +54,14 @@ export interface RelayBinding {
   tools: boolean;
   /** The deterministic tap path (`invokeCapability`). */
   invokeCapability: boolean;
+  /**
+   * The surface's plan-step transport hooks (design 4b §2; never a URL or a
+   * token). Present ⇒ the runtime builds and installs the plan engine's
+   * relay adapter from this binding (`plan-step-adapter.ts`); absent ⇒ no
+   * relay plan-step adapter is installed (one installed is removed and
+   * aborted). Does not change the generation.
+   */
+  planSteps?: PlanStepTransport;
 }
 
 /** One call's view of the binding: every field, plus the generation it carries. */

@@ -25,6 +25,9 @@ import type { PlanChunk } from "../plan-engine.js";
 import { InMemoryPlanStore } from "../types.js";
 import { RelayDelegationAdapter, DelegationUndeterminedError } from "../delegation-adapter.js";
 
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
+
 const PLAN = "plan-r5" as PlanId;
 const deps = {} as SensitivityCleared<MotebitLoopDependencies>;
 
@@ -73,6 +76,7 @@ const step: PlanStep = {
 
 function adapter(): RelayDelegationAdapter {
   return new RelayDelegationAdapter({
+    relayIdentity: TEST_RELAY,
     syncUrl: "http://relay",
     motebitId: "m",
     sendRaw: () => {},

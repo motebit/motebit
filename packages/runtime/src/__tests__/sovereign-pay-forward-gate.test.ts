@@ -52,7 +52,7 @@ describe("#887 sovereign pay-forward gate", () => {
 
     let thrown: unknown;
     try {
-      runtime.createSovereignDelegationAdapter("https://relay.test");
+      runtime.createSovereignDelegationAdapter();
     } catch (err: unknown) {
       thrown = err;
     }

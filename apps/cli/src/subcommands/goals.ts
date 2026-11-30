@@ -10,6 +10,8 @@
 import { openMotebitDatabase } from "@motebit/persistence";
 import { EventStore } from "@motebit/event-log";
 import { createGoalsEmitter, sessionlessGoalSensitivity } from "@motebit/runtime";
+import { PlanEngine } from "@motebit/planner";
+import { formatHeldPlanSteps } from "../held-steps.js";
 import type { CliConfig } from "../args.js";
 import { loadFullConfig } from "../config.js";
 import { getDbPath } from "../runtime-factory.js";
@@ -109,10 +111,21 @@ export async function handleGoalList(config: CliConfig): Promise<void> {
   const dbPath = getDbPath(config.dbPath);
   const moteDb = await openMotebitDatabase(dbPath);
   const goals = moteDb.goalStore.list(motebitId);
+  // The held-step record (design 4b A1). This command binds no relay, so a
+  // step is listed against "no relay bound here": every step held at, or
+  // for, a relay is shown with the relay it waits for. Its engine has no
+  // local capabilities, exactly like the engine that runs this database's
+  // goals (`daemon.ts`: `scheduler.setPlanEngine(new PlanEngine(store))`),
+  // so the record lists every step that engine blocks a goal on: a Running
+  // step with a required capability, a relay row, or an unreadable row. A
+  // blocked goal never shows an empty record.
+  const held = new PlanEngine(moteDb.planStore).listHeldSteps(motebitId);
+  const heldLines = formatHeldPlanSteps(held, Date.now());
 
   if (goals.length === 0) {
     moteDb.close();
     console.log("No goals scheduled.");
+    if (heldLines.length > 0) console.log(`\n${heldLines.join("\n")}\n`);
     return;
   }
 
@@ -141,6 +154,7 @@ export async function handleGoalList(config: CliConfig): Promise<void> {
   }
   moteDb.close();
   console.log();
+  if (heldLines.length > 0) console.log(`${heldLines.join("\n")}\n`);
 }
 
 export async function handleGoalOutcomes(config: CliConfig): Promise<void> {

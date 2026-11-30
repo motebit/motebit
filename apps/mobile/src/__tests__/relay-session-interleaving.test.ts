@@ -481,12 +481,27 @@ function makeRuntime(): FakeRuntime & Record<string, unknown> {
       rt.adapter = a;
       if (a?.config) h.record({ kind: "act", what: "setDelegationAdapter", url: a.config.syncUrl });
     },
-    bindRelay(c: { syncUrl: string }) {
+    bindRelay(c: {
+      syncUrl: string;
+      authToken: (aud: string) => Promise<string>;
+      planSteps?: { fetch?: typeof fetch };
+    }) {
       rt.interactive = c;
       h.record({ kind: "act", what: "bindRelay", url: c.syncUrl });
+      // The runtime builds the plan-step adapter from the binding (design 4b
+      // §2): modelled as the binding's URL and token source with the
+      // surface's fetch. NOT modelled: the runtime's own abort on unbind —
+      // so this harness still proves the session's kill-switch fetch alone.
+      if (c.planSteps != null) {
+        rt.adapter = {
+          config: { syncUrl: c.syncUrl, authToken: c.authToken, fetch: c.planSteps.fetch },
+        };
+        h.record({ kind: "act", what: "setDelegationAdapter", url: c.syncUrl });
+      }
     },
     unbindRelay() {
       rt.interactive = null;
+      rt.adapter = undefined;
     },
     /** Polls with the adapter captured at its start, as a recovery does. */
     async *recoverDelegatedSteps() {

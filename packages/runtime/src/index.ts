@@ -23,6 +23,8 @@ export {
   RELAY_CHANGED_RESULT,
 } from "./relay-binding.js";
 export type { RelayBinding, RelayBindingSnapshot } from "./relay-binding.js";
+// The runtime-owned plan-step adapter's inputs (design 4b §2): hooks, never a relay.
+export type { PlanStepTransport, PollingPlanStepOptions } from "./plan-step-adapter.js";
 export type { ApprovalRelayIdentity } from "@motebit/ai-core";
 export type {
   RelayKeyPinStorage,
@@ -108,7 +110,11 @@ export type {
   PlanChunk,
   StepDelegationAdapter,
   CollaborativeDelegationAdapter,
+  HeldPlanStep,
+  HeldPlanStepReason,
+  PlanStepRelayIdentity,
 } from "@motebit/planner";
+export { describeHeldPlanStep } from "@motebit/planner";
 export type { PlanStoreAdapter } from "@motebit/planner";
 export { RelayDelegationAdapter } from "@motebit/planner";
 export type { RelayDelegationConfig } from "@motebit/planner";

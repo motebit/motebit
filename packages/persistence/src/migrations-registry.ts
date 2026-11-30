@@ -758,4 +758,24 @@ export const PERSISTENCE_MIGRATIONS: readonly Migration[] = [
       "ALTER TABLE approval_queue ADD COLUMN relay_bound INTEGER DEFAULT NULL",
     ],
   },
+  {
+    version: 55,
+    description:
+      "plan_step_relays — the relay a delegated plan step was first submitted to (pin key + pinned public key)",
+    statements: [
+      // Written by the plan engine with the step's first submission, from
+      // the adapter it captured (planner step-relay.ts). A held step is
+      // resubmitted or polled only through an adapter of the same relay; a
+      // step with no row (synced, or held before this table existed) is
+      // held and keeps blocking its goal. Insert-if-absent, never
+      // overwritten. Local private state, never on a wire (not a column
+      // of plan_steps, which syncs with a fixed column list).
+      `CREATE TABLE IF NOT EXISTS plan_step_relays (
+        step_id TEXT PRIMARY KEY,
+        pin_key TEXT NOT NULL,
+        public_key TEXT,
+        recorded_at INTEGER NOT NULL
+      )`,
+    ],
+  },
 ];

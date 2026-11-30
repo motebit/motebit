@@ -16,6 +16,9 @@ import {
 import { DeviceCapability, StepStatus } from "@motebit/sdk";
 import type { ExecutionReceipt, MotebitId, DeviceId, PlanStep, PlanId } from "@motebit/sdk";
 
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
+
 type Frame = { type: string; [key: string]: unknown };
 
 function receipt(taskId: string, status: "completed" | "failed" = "completed", by = "worker") {
@@ -103,6 +106,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 function makeAdapter(onDelegationFailure?: (...a: unknown[]) => void) {
   const listeners = new Set<(m: Frame) => void>();
   const adapter = new RelayDelegationAdapter({
+    relayIdentity: TEST_RELAY,
     syncUrl: "http://relay",
     motebitId: "me",
     sendRaw: () => {},

@@ -37,6 +37,7 @@ vi.mock("@motebit/browser-persistence", () => ({
 
 import { SpatialSyncController } from "../sync-controller";
 import type { SpatialSyncControllerDeps } from "../sync-controller";
+import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "@motebit/runtime";
 
 // ---------------------------------------------------------------------------
 // Fake relay
@@ -150,9 +151,21 @@ const realSetTimeout = globalThis.setTimeout;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function makeRuntime(): any {
+  // The relay binding and the plan-step adapter are a REAL runtime's (design
+  // runtime-relay-binding 4b §2): `setDelegationAdapter` watches what it
+  // installs on its plan engine.
+  const real = new MotebitRuntime(
+    { motebitId: "m-123", tickRateHz: 0 },
+    { storage: createInMemoryStorage(), renderer: new NullRenderer() },
+  );
+  const engine = (real as unknown as { planEngine: { setDelegationAdapter(a: unknown): void } })
+    .planEngine;
   return {
     getToolRegistry: () => ({ list: () => [] }),
-    setDelegationAdapter: vi.fn(),
+    setDelegationAdapter: vi.spyOn(engine, "setDelegationAdapter"),
+    bindRelay: (b: Parameters<MotebitRuntime["bindRelay"]>[0]) => real.bindRelay(b),
+    unbindRelay: () => real.unbindRelay(),
+    getDelegationRelay: () => real.getDelegationRelay(),
     connectSync: vi.fn(),
     startSync: vi.fn(),
     sync: { onStatusChange: vi.fn(() => () => {}), stop: vi.fn() },

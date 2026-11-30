@@ -22,6 +22,9 @@ import type { PlanChunk } from "../plan-engine.js";
 import { InMemoryPlanStore } from "../types.js";
 import { RelayDelegationAdapter } from "../delegation-adapter.js";
 
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
+
 const PLAN = "plan-r4" as PlanId;
 const deps = {} as SensitivityCleared<MotebitLoopDependencies>;
 
@@ -112,6 +115,7 @@ describe("#890 r4: a rotation is recorded on the step and forgets the old task",
     const s = store();
     const engine = new PlanEngine(s, {
       delegationAdapter: new RelayDelegationAdapter({
+        relayIdentity: TEST_RELAY,
         syncUrl: "http://relay",
         motebitId: "m",
         sendRaw: () => {},

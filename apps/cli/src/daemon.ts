@@ -43,7 +43,8 @@ import type {
   McpServerConfig as McpServerAdapterConfig,
   ServedPrincipal,
 } from "@motebit/mcp-server";
-import { PlanEngine, RelayDelegationAdapter } from "@motebit/planner";
+import { PlanEngine } from "@motebit/planner";
+import { bindRelayForCapabilitiesRead } from "./capabilities-relay-binding.js";
 import { GoalScheduler } from "./scheduler.js";
 import { applyMotebitYaml, resolveYamlPath } from "./subcommands/up.js";
 import { formatDiagnostic } from "./yaml-config.js";
@@ -726,41 +727,18 @@ export async function handleRun(config: CliConfig): Promise<void> {
 
     wsAdapter.connect();
 
-    // Wire RelayDelegationAdapter so PlanEngine can delegate steps to other motebits.
-    // Use a token factory to mint fresh signed tokens for long-lived daemons (5-min expiry).
-    if (privKeyBytes) {
-      const privateKeyForDelegation = privKeyBytes;
-      const tokenFactory = async (audience = "task:submit"): Promise<string> => {
-        if (!fullConfig.device_id) return operator?.token ?? "";
-        try {
-          return (
-            await mintAudienceToken(
-              { mid: motebitId, did: fullConfig.device_id, aud: audience },
-              privateKeyForDelegation,
-            )
-          ).token;
-        } catch {
-          return operator?.token ?? "";
-        }
-      };
-
-      const delegationAdapter = new RelayDelegationAdapter({
-        syncUrl: operator?.relayUrl ?? syncUrl,
-        motebitId,
-        authToken: tokenFactory,
-        sendRaw: (data: string) => wsAdapter!.sendRaw(data),
-        onCustomMessage: (cb) => wsAdapter!.onCustomMessage(cb),
-        getExplorationDrive: () => runtime.getPrecision().explorationDrive,
-        routingStrategy: config.routingStrategy,
-        onDelegationFailure: (step, _attempt, error, failedAgentId) => {
-          console.warn(
-            `Delegation failed for step "${step.description}"${failedAgentId ? ` (agent: ${failedAgentId.slice(0, 8)}...)` : ""}: ${error}`,
-          );
-        },
-      });
-      runtime.setDelegationAdapter(delegationAdapter);
-      console.log("Delegation: enabled (RelayDelegationAdapter wired)");
-    }
+    // Bind the configured relay for the hardware-attestation capabilities
+    // read only (design runtime-relay-binding 4b §3.5): no delegation tool,
+    // no tap, no plan-step adapter — goals stay adapterless (the scheduler
+    // drives its own PlanEngine). The plan-step adapter that used to be
+    // wired here was dead: nothing drove the runtime's plan engine.
+    bindRelayForCapabilitiesRead(runtime, {
+      syncUrl,
+      operator,
+      motebitId,
+      deviceId: fullConfig.device_id,
+      privateKey: () => privKeyBytes,
+    });
 
     // Register with agent discovery registry so other motebits can find this
     // daemon — signed as THIS motebit (bootstrap → register → listing →
@@ -1561,6 +1539,17 @@ export async function handleServe(config: CliConfig): Promise<void> {
     // (`relay-operator-token.ts`); every use below sends it to
     // `operator.relayUrl`. Unbound or unset: each use behaves as with none.
     const operator = operatorTokenFor(syncUrl, SERVE_TOKEN_SOURCES, config);
+
+    // Bind the configured relay for the hardware-attestation capabilities
+    // read only (design runtime-relay-binding 4b §3.5): no delegation tool,
+    // no tap, no plan-step adapter.
+    bindRelayForCapabilitiesRead(runtime, {
+      syncUrl,
+      operator,
+      motebitId,
+      deviceId: loadFullConfig().device_id,
+      privateKey: () => servePrivateKey,
+    });
 
     // The relay event transport (#927, #928): credentials per request, E2E
     // with the key this process already holds — the socket's catch-up below,

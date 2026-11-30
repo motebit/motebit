@@ -49,6 +49,9 @@ import { InMemoryPlanStore } from "../types.js";
 import { DelegationUndeterminedError } from "../delegation-adapter.js";
 import { PlanDriverLocks } from "../plan-lease.js";
 
+/** The relay a test adapter submits to (design 4b: every adapter reports one). */
+const TEST_RELAY = { pinKey: "relay.invalid", publicKey: null } as const;
+
 type FirstOutcome =
   | "success"
   | "failure"
@@ -115,6 +118,7 @@ interface Submission {
 const CRASH = Symbol("crash");
 
 class FakeRelay implements StepDelegationAdapter {
+  readonly relayIdentity = TEST_RELAY;
   readonly submissions: Submission[] = [];
   readonly violations: string[] = [];
   /** The fire currently running (1-based). */
