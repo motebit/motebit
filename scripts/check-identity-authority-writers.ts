@@ -261,6 +261,13 @@ const WRITERS: readonly Writer[] = [
   },
   {
     file: R + "migrations.ts",
+    verb: "UPDATE",
+    table: "pairing_sessions",
+    count: 1,
+    principal: MIGRATION + " (v62: clear key_transfer_payload of expired or denied sessions)",
+  },
+  {
+    file: R + "migrations.ts",
     verb: "DELETE",
     table: "relay_credentials",
     count: 1,
@@ -829,9 +836,9 @@ const WRITERS: readonly Writer[] = [
     file: R + "pairing.ts",
     verb: "UPDATE",
     table: "pairing_sessions",
-    count: 3,
+    count: 4,
     principal:
-      "claim (knowledge of the pairing code, pending only), approve/deny (`session.motebit_id !== device.motebitId` → 403)",
+      "claim (knowledge of the pairing code, pending only), approve/deny (`session.motebit_id !== device.motebitId` → 403; deny also clears key_transfer_payload); sweepExpiredKeyTransfers (the relay's task-cleanup loop, no request — clears key_transfer_payload of expired/denied sessions only)",
   },
   {
     file: R + "agents.ts",
