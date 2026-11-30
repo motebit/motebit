@@ -625,7 +625,7 @@ Every memory carries a sensitivity level that controls how long it's retained an
 | Financial | 90 days    | Blocked |
 | Secret    | 30 days    | Blocked |
 
-Sensitive memories can only be accessed through governed channels. When a sensitive memory is deleted, a signed deletion certificate is produced — a record that the delete operation ran on that memory, at that time, under the retention policy, without revealing what was removed. It records the operation, not physical erasure: copies in backups, on other devices, or in storage residue are outside what it claims.
+Sensitive memories can only be accessed through governed channels. When a sensitive memory is deleted, a signed deletion certificate is produced — a record that the delete operation ran on that memory, at that time, under the retention policy, without revealing what was removed. It records the operation, not physical erasure: copies in the device's event log, in backups, on other devices, or in storage residue are outside what it claims.
 
 ---
 
@@ -7487,7 +7487,7 @@ When a memory is deleted, the privacy layer produces a signed `DeletionCertifica
 - `kind`, `target_id`, `sensitivity`, `reason`, `deleted_at`
 - `subject_signature` — the motebit's Ed25519 signature over the canonical certificate (operator, delegate and guardian signature blocks are admitted per the reason), verifiable with `verifyDeletionCertificate` from `@motebit/crypto`
 
-The certificate is an audit artifact: a signed record that the delete operation ran on that memory, at `deleted_at`, for the stated `reason`. The memory no longer appears through the store's interface. The certificate does not claim the bytes are physically unrecoverable: deleted content can remain in SQLite free pages and the write-ahead log until those pages are reused or the database is vacuumed, and in existing backups, replicas, copies already synced to other devices or peers, and the storage layer below the database. See [`retention-policy.md`](https://github.com/motebit/motebit/blob/main/docs/doctrine/retention-policy.md) § "What a deletion certificate attests".
+The certificate is an audit artifact: a signed record that the delete operation ran on that memory, at `deleted_at`, for the stated `reason`. The memory node is gone from the memory tables. The certificate does not claim the content is gone: it stays in the device's own event log (the `memory_formed` event's payload) until the horizon advances, in conversation messages and derived memories, in SQLite free pages and the write-ahead log until those pages are reused or the database is vacuumed, in existing backups and replicas, in copies already synced to other devices or peers, and in the storage layer below the database. See [`retention-policy.md`](https://github.com/motebit/motebit/blob/main/docs/doctrine/retention-policy.md) § "What a deletion certificate attests".
 
 ## Injection defense
 
@@ -9037,9 +9037,9 @@ This is not a permissions matrix imposed from outside. It is a physical gradient
 
 ### 5.4 — Deletion as Surface Healing
 
-When information is removed from the interior — a memory deleted, a record purged — the boundary heals. The surface tension closes the opening through which the information was extracted. The deletion certificate — a SHA-256 hash of what was removed, timestamped and signed — is the scar. The proof that the surface was opened, the information extracted, and the boundary restored.
+When information is removed from the interior — a memory deleted, a record purged — the boundary heals. The surface tension closes the opening through which the information was extracted. The deletion certificate — the record's id, the time, and the reason, signed — is the scar. It names what was removed without carrying it, not even as a hash: the signed record that the surface was opened and the deletion ran. It records the operation, not the disappearance of every copy.
 
-Deletion is not forgetting. Forgetting is thermodynamic decay (§III.3.2) — natural, passive, energy-driven. Deletion is surgical — an active operation that removes a specific structure from the interior and certifies the removal. The distinction matters: you cannot undo a deletion (the certificate is the proof), but you can re-learn what was forgotten (the memory can be re-deposited through new interaction).
+Deletion is not forgetting. Forgetting is thermodynamic decay (§III.3.2) — natural, passive, energy-driven. Deletion is surgical — an active operation that removes a specific structure from the interior and certifies the removal. The distinction matters: you cannot undo a deletion (the certificate is the record), but you can re-learn what was forgotten (the memory can be re-deposited through new interaction).
 
 ---
 

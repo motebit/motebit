@@ -152,9 +152,9 @@ This is not a permissions matrix imposed from outside. It is a physical gradient
 
 ### 5.4 — Deletion as Surface Healing
 
-When information is removed from the interior — a memory deleted, a record purged — the boundary heals. The surface tension closes the opening through which the information was extracted. The deletion certificate — a SHA-256 hash of what was removed, timestamped and signed — is the scar. The proof that the surface was opened, the information extracted, and the boundary restored.
+When information is removed from the interior — a memory deleted, a record purged — the boundary heals. The surface tension closes the opening through which the information was extracted. The deletion certificate — the record's id, the time, and the reason, signed — is the scar. It names what was removed without carrying it, not even as a hash: the signed record that the surface was opened and the deletion ran. It records the operation, not the disappearance of every copy.
 
-Deletion is not forgetting. Forgetting is thermodynamic decay (§III.3.2) — natural, passive, energy-driven. Deletion is surgical — an active operation that removes a specific structure from the interior and certifies the removal. The distinction matters: you cannot undo a deletion (the certificate is the proof), but you can re-learn what was forgotten (the memory can be re-deposited through new interaction).
+Deletion is not forgetting. Forgetting is thermodynamic decay (§III.3.2) — natural, passive, energy-driven. Deletion is surgical — an active operation that removes a specific structure from the interior and certifies the removal. The distinction matters: you cannot undo a deletion (the certificate is the record), but you can re-learn what was forgotten (the memory can be re-deposited through new interaction).
 
 ---
 
