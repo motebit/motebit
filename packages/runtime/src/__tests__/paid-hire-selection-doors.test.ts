@@ -66,7 +66,9 @@ function adapters(storage = createInMemoryStorage()): PlatformAdapters {
   return { storage, renderer: new NullRenderer(), ai };
 }
 
-async function grantAndTick(): Promise<{ grant: StandingDelegation; token: DelegationToken }> {
+async function grantAndTick(
+  lifetimeMicro = 100_000_000,
+): Promise<{ grant: StandingDelegation; token: DelegationToken }> {
   const grant = await signStandingDelegation(
     {
       grant_id: "grant-doors-1",
@@ -81,7 +83,7 @@ async function grantAndTick(): Promise<{ grant: StandingDelegation; token: Deleg
       not_before: null,
       expires_at: NOW + 90 * 24 * HOUR,
       max_token_ttl_ms: HOUR,
-      spend_ceiling: { schema: "motebit.spend-ceiling.v1", lifetime_limit_micro: 100_000_000 },
+      spend_ceiling: { schema: "motebit.spend-ceiling.v1", lifetime_limit_micro: lifetimeMicro },
     },
     CLERK.privateKey,
   );
@@ -212,9 +214,14 @@ const BLOCKED = { trust_level: AgentTrustLevel.Blocked };
 
 async function granted(
   runtime: MotebitRuntime,
-  opts: { dryRun: boolean; targetWorkerId?: string; maxTotalMicro?: number },
+  opts: {
+    dryRun: boolean;
+    targetWorkerId?: string;
+    maxTotalMicro?: number;
+    lifetimeMicro?: number;
+  },
 ): Promise<{ ok: boolean; code?: string; workerMotebitId?: string }> {
-  const { grant, token } = await grantAndTick();
+  const { grant, token } = await grantAndTick(opts.lifetimeMicro);
   const r = await runtime.executeGrantedDelegation({
     capability: CAP,
     prompt: "survey",
@@ -341,6 +348,26 @@ describe("F5 at executeGrantedDelegation — no transcript for a hire that stopp
     const r = await granted(runtime, { dryRun: false, maxTotalMicro: 1_000_000 });
     expect(r).toEqual({ ok: false, code: "budget_exceeded" });
     expect(built).toHaveLength(0);
+    expect(runtime.getRecentRoutingTranscripts()).toHaveLength(0);
+  });
+
+  it("a ranked dry-run quote the grant meter denies leaves no transcript", async () => {
+    stubRelay([
+      { id: "bob", cost: 2 },
+      { id: "carol", cost: 2 },
+    ]);
+    const { runtime } = await runtimeWith({
+      carol: {
+        trust_level: AgentTrustLevel.Trusted,
+        interaction_count: 20,
+        successful_tasks: 20,
+        failed_tasks: 0,
+      },
+    });
+    // A $1 lifetime ceiling under a $2 quote: the dry meter refuses it.
+    const r = await granted(runtime, { dryRun: true, lifetimeMicro: 1_000_000 });
+    expect(r.ok).toBe(false);
+    expect(r.code).not.toBe("worker_selection_required");
     expect(runtime.getRecentRoutingTranscripts()).toHaveLength(0);
   });
 });

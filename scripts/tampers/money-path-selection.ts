@@ -82,6 +82,12 @@ const bc = entry("@motebit/runtime", BC_TEST);
 const egbc = entry("@motebit/runtime", EGBC_TEST);
 const pic = entry("@motebit/runtime", PIC_TEST);
 const planner = entry("@motebit/planner", PLANNER_TEST);
+const payforward = entry(
+  "@motebit/runtime",
+  "src/__tests__/sovereign-payforward-exactly-once.test.ts",
+);
+const PAYFWD =
+  "runtime pay-forward — the fee leg is wired to the pinned relay's signed, capped rate";
 const cli = entry("motebit", CLI_TEST);
 
 /** `if (X) {` → `if ((false as boolean) && X) {` (the branch never runs). */
@@ -129,6 +135,7 @@ const RESOLVER_VALIDATION = `  const ceilingRefusal = malformedCeiling(params.ma
   if (ceilingRefusal != null) return ceilingRefusal;
 `;
 const DRY_THREAD = `          ...(maxTotalMicro != null ? { maxTotalMicro } : {}),
+          logger: this._logger,
         });
         if (!resolved.ok) return { ok: false, code: resolved.error.code };`;
 const RECHECK_CODE =
@@ -440,6 +447,57 @@ const TAMPERS: TamperEntry[] = [
         file: RD,
         from: FALLBACK_LIST,
         to: `${FALLBACK_LIST}\n      p2p.error.code !== "worker_selection_required" &&`,
+      },
+    ],
+  ),
+
+  // ── Review round 1 (F1, M1, M3, M4) ───────────────────────────────────
+  sel(
+    "accept a discovery set that lists one worker twice",
+    "C1 — one entry per worker, or no hire a discovery set listing one worker twice ⇒ worker_selection_required, before the selector runs",
+    [off(RD, "    if (duplicateId != null) {")],
+  ),
+  sel(
+    "add relay_fee_rate_above_cap to the relay-mode fallback list",
+    `${NAMED} relay_fee_rate_above_cap ⇒ surfaced; no /task, no degrade`,
+    [
+      {
+        file: RD,
+        from: FALLBACK_LIST,
+        to: `${FALLBACK_LIST}\n      p2p.error.code !== "relay_fee_rate_above_cap" &&`,
+      },
+    ],
+  ),
+  doors(
+    "mint the dry-run quote's transcript before the meter verdict",
+    `${F5_EGD} a ranked dry-run quote the grant meter denies leaves no transcript`,
+    [
+      {
+        file: RT,
+        from: '        if (!verdict.allowed) return { ok: false, code: verdict.denial ?? "money_meter_denied" };',
+        to: '        await mintCommitted();\n        if (!verdict.allowed) return { ok: false, code: verdict.denial ?? "money_meter_denied" };',
+      },
+    ],
+  ),
+  payforward(
+    "the pay-forward fee leg ignores the signed-rate refusal",
+    `${PAYFWD} a signed rate above the cap refuses before any money moves`,
+    [
+      {
+        file: RT,
+        from: "        if (!rate.ok) throw new Error(rate.error.message);\n        return { treasuryAddress: base58Encode(hexToBytes(pinned)), feeRate: rate.feeRate };",
+        to: "        return {\n          treasuryAddress: base58Encode(hexToBytes(pinned)),\n          feeRate: rate.ok ? rate.feeRate : 0,\n        };",
+      },
+    ],
+  ),
+  payforward(
+    "the pay-forward fee leg pays a treasury not derived from the pinned key",
+    `${PAYFWD} at the signed rate, the fee leg pays the PINNED key's treasury the protocol fee`,
+    [
+      {
+        file: RT,
+        from: "base58Encode(hexToBytes(pinned))",
+        to: '"TreasuryFromAFetchedValue111111111111111111"',
       },
     ],
   ),

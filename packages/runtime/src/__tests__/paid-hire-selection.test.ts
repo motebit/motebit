@@ -26,6 +26,7 @@ import {
   SIGNING_PINNED_HEX,
   isRelayMetadataUrl,
   relayMetadataResponse,
+  signedRelayMetadataWithFeeRate,
 } from "./helpers/signed-relay-metadata.js";
 
 const RELAY = "https://relay.test";
@@ -46,9 +47,13 @@ const agent = (id: string, unitCost: number): Agent => ({
 });
 
 /** A relay listing `agents`; the listing prices each at its discovery price. */
-function stubRelay(agents: Agent[], opts: { listing?: unknown[] } = {}) {
+function stubRelay(
+  agents: Agent[],
+  opts: { listing?: unknown[]; metadata?: Record<string, unknown> } = {},
+) {
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
-    if (isRelayMetadataUrl(url)) return relayMetadataResponse();
+    if (isRelayMetadataUrl(url))
+      return opts.metadata != null ? json(200, opts.metadata) : relayMetadataResponse();
     if (url.includes("/api/v1/agents/discover"))
       return json(200, { agents: agents.map((a) => ({ ...a, settlement_modes: "p2p" })) });
     const id = /\/api\/v1\/agents\/([^/?]+)\//.exec(url)?.[1];
@@ -139,6 +144,48 @@ describe("C1 — the selector chooses every unpinned paid hire", () => {
   });
 });
 
+describe("C1 — one entry per worker, or no hire", () => {
+  // The review probe's shape: X at $50, B at $1, X again at $0.000001. The
+  // ranking keys candidates by id and the payer takes an entry by id, so a
+  // duplicated id lets the price ranked and the price paid differ.
+  const dupSet = (): Agent[] => [agent("X", 50), agent("B", 1), agent("X", 0.000001)];
+
+  it("a discovery set listing one worker twice ⇒ worker_selection_required, before the selector runs", async () => {
+    const fetchFn = stubRelay(dupSet());
+    const selectWorker = vi.fn(() => "X");
+    const logger = { warn: vi.fn() };
+    const r = await resolveP2pPaymentRequest(base({ selectWorker, logger }));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.code).toBe("worker_selection_required");
+    expect(selectWorker).not.toHaveBeenCalled();
+    expect(urls(fetchFn)).toEqual([`${RELAY}/api/v1/agents/discover?capability=${CAP}`]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "delegation.worker_selection_refused",
+      expect.objectContaining({ reason: "duplicate_worker_in_discovery", worker: "X" }),
+    );
+  });
+
+  it("a duplicated PINNED worker is refused too (never one of its two prices)", async () => {
+    stubRelay(dupSet());
+    const r = await resolveP2pPaymentRequest(base({ targetWorkerId: "X" }));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.code).toBe("worker_selection_required");
+  });
+
+  it("the live path builds nothing for a duplicated set", async () => {
+    stubRelay(dupSet());
+    const build = vi.fn(async (req: SovereignP2pPaymentRequest) => proofOf(req));
+    const r = await resolveAndSubmitP2pDelegation({
+      ...base(),
+      selectWorker: () => "X",
+      buildP2pPayment: build,
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.code).toBe("worker_selection_required");
+    expect(build).not.toHaveBeenCalled();
+  });
+});
+
 describe("C1 — a pin overrides the ranking, never the owner's block", () => {
   it("a blocked pin ⇒ worker_blocked, before any network read", async () => {
     const fetchFn = stubRelay([agent("bob", 0.5)]);
@@ -218,6 +265,18 @@ describe("C1 — named refusals never reach the relay /task (no relay-mode degra
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error.code).toBe("worker_blocked");
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("relay_fee_rate_above_cap ⇒ surfaced; no /task, no degrade", async () => {
+    const fetchFn = stubRelay([agent("bob", 0.5)], {
+      metadata: await signedRelayMetadataWithFeeRate(0.98),
+    });
+    const onRouteDegrade = vi.fn();
+    const r = await selectAndRunDelegation({ ...selectBase(), onRouteDegrade });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.code).toBe("relay_fee_rate_above_cap");
+    expect(taskPosts(fetchFn)).toHaveLength(0);
+    expect(onRouteDegrade).not.toHaveBeenCalled();
   });
 
   it("price_mismatch ⇒ surfaced; no /task, no degrade", async () => {

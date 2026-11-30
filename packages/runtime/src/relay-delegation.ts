@@ -1881,6 +1881,8 @@ export interface ResolveP2pPaymentRequestParams {
    * binds. The live path and the dry-run quote share this one placement.
    */
   maxTotalMicro?: number;
+  /** Structured logger for named refusals (optional). */
+  logger?: { warn(message: string, context?: Record<string, unknown>): void };
   /** Abort early. */
   signal?: AbortSignal;
 }
@@ -2032,6 +2034,29 @@ export async function resolveP2pPaymentRequest(
       }
       return true;
     });
+
+    // ONE entry per worker, or no hire. The ranking keys candidates by
+    // `motebit_id` and the payer takes an entry by `motebit_id`, so a set
+    // that lists one worker twice (at two prices) lets the price ranked and
+    // the price paid be different entries. An honest relay dedupes; a set
+    // that does not is refused whole, before the selector runs.
+    const seenIds = new Set<string>();
+    const duplicateId = admissible.find((a) => {
+      if (seenIds.has(a.motebit_id)) return true;
+      seenIds.add(a.motebit_id);
+      return false;
+    })?.motebit_id;
+    if (duplicateId != null) {
+      params.logger?.warn("delegation.worker_selection_refused", {
+        reason: "duplicate_worker_in_discovery",
+        capability,
+        worker: duplicateId,
+      });
+      return fail(
+        "worker_selection_required",
+        `Discovery listed worker "${duplicateId}" more than once for "${capability}" — refusing to choose who is paid from an ambiguous set. Pin a worker to hire. Nothing was sent.`,
+      );
+    }
 
     // RANKABLE among the admissible: the price rule (exactPrice). A candidate
     // is ranked on the price it will be paid — its entry for the EXACT
@@ -2691,6 +2716,7 @@ export async function resolveAndSubmitP2pDelegation(
     //     and before the price binds — one placement shared with the dry-run
     //     quote.
     ...(params.maxTotalMicro != null ? { maxTotalMicro: params.maxTotalMicro } : {}),
+    logger: params.logger,
     ...(params.signal ? { signal: params.signal } : {}),
   });
   if (!resolved.ok) return { ok: false, error: resolved.error };

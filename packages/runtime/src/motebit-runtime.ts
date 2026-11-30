@@ -7293,6 +7293,7 @@ export class MotebitRuntime {
           isWorkerBlocked,
           ...(ack === true ? { acknowledgeNoHistoryRisk: true } : {}),
           ...(maxTotalMicro != null ? { maxTotalMicro } : {}),
+          logger: this._logger,
         });
         if (!resolved.ok) return { ok: false, code: resolved.error.code };
         const req = resolved.paymentRequest;

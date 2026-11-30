@@ -92,6 +92,7 @@ const COMPARE_BLOCK = `  if (totalMicro > maxTotalMicro) {
 
 // The dry run's ceiling is the resolver's, reached only through this spread.
 const DRY_THREAD = `          ...(maxTotalMicro != null ? { maxTotalMicro } : {}),
+          logger: this._logger,
         });
         if (!resolved.ok) return { ok: false, code: resolved.error.code };`;
 
