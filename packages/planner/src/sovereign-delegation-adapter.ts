@@ -351,6 +351,27 @@ export class SovereignDelegationAdapter implements StepDelegationAdapter {
       throw new Error("No candidates found for sovereign delegation");
     }
 
+    // ONE entry per worker, or no hire. The selector keys candidates by
+    // `motebit_id` and the payer takes an entry by `motebit_id`, so a set
+    // that lists one worker twice (at two prices) lets the price ranked and
+    // the price paid be different entries. Refused whole, before the
+    // selector runs — the same rule as the runtime's resolver.
+    const seenIds = new Set<string>();
+    const duplicateId = candidates.find((c) => {
+      if (seenIds.has(c.motebit_id)) return true;
+      seenIds.add(c.motebit_id);
+      return false;
+    })?.motebit_id;
+    if (duplicateId != null) {
+      this.config.logger?.warn("delegation.worker_selection_refused", {
+        reason: "duplicate_worker_in_discovery",
+        worker: duplicateId,
+      });
+      throw terminal(
+        `worker_selection_required: discovery listed worker "${duplicateId}" more than once — refusing to choose who is paid from an ambiguous set. No money moved.`,
+      );
+    }
+
     // The relay's order is an INPUT SET, never the choice: the delegator's
     // own selector picks (docs/doctrine/first-person-worker-routing.md).
     // Each candidate is ranked on the price it will be paid — its per-task

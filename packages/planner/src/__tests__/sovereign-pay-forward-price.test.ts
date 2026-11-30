@@ -164,6 +164,51 @@ describe("SovereignDelegationAdapter — pays the ranked price, in micro-units, 
     ]);
   });
 
+  it("a discovery set listing one worker twice is refused before the selector runs: nothing is paid", async () => {
+    // The review probe's shape: x at $50, b at $1, x again at $0.000001. A
+    // selector keyed by id keeps the last x (cheapest) and picks it; the
+    // payer would take the first x and pay $50.
+    const entry = (id: string, cost: number, addr: string) => ({
+      motebit_id: id,
+      composite: 0.5,
+      endpoint_url: `https://${addr}.test/mcp`,
+      pay_to_address: addr,
+      pricing: [{ capability: CAP, unit_cost: cost, currency: "USD", per: "task" }],
+      is_online: true,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.includes("/api/v1/market/candidates")) {
+          return {
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                candidates: [
+                  entry("xworker", 50, "x50"),
+                  entry("bworker", 1, "b"),
+                  entry("xworker", 0.000001, "xcheap"),
+                ],
+              }),
+          } as unknown as Response;
+        }
+        throw new Error("worker offline in this test");
+      }),
+    );
+    const c = config(0.05);
+    const selectWorker = vi.fn(() => "xworker");
+    const logger = { warn: vi.fn() };
+    await expect(
+      new SovereignDelegationAdapter({ ...c, selectWorker, logger }).delegateStep(makeStep(), 1000),
+    ).rejects.toThrow(/worker_selection_required/);
+    expect(selectWorker).not.toHaveBeenCalled();
+    expect(sends(c)).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "delegation.worker_selection_refused",
+      expect.objectContaining({ reason: "duplicate_worker_in_discovery", worker: "xworker" }),
+    );
+  });
+
   it("a signed rate above the cap refuses before ANY money moves", async () => {
     stubDiscovery([{ capability: CAP, unit_cost: 2, currency: "USD", per: "task" }]);
     const c = config(0.06);

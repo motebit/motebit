@@ -457,6 +457,11 @@ const TAMPERS: TamperEntry[] = [
     "C1 — one entry per worker, or no hire a discovery set listing one worker twice ⇒ worker_selection_required, before the selector runs",
     [off(RD, "    if (duplicateId != null) {")],
   ),
+  planner(
+    "the pay-forward adapter accepts a discovery set that lists one worker twice",
+    `${ADAPT} a discovery set listing one worker twice is refused before the selector runs: nothing is paid`,
+    [off(ADAPTER, "    if (duplicateId != null) {")],
+  ),
   sel(
     "add relay_fee_rate_above_cap to the relay-mode fallback list",
     `${NAMED} relay_fee_rate_above_cap ⇒ surfaced; no /task, no degrade`,
