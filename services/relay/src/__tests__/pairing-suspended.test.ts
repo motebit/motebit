@@ -17,7 +17,14 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { SyncRelay } from "../index.js";
 // eslint-disable-next-line no-restricted-imports -- tests need direct keypair generation
 import { generateKeypair, createSignedToken, bytesToHex } from "@motebit/encryption";
-import { AUTH_HEADER, createTestRelay } from "./test-helpers.js";
+import {
+  AUTH_HEADER,
+  TEST_RELAY_NETWORK,
+  X402_TEST_CONFIG,
+  createTestRelay,
+} from "./test-helpers.js";
+import { createSyncRelay } from "../index.js";
+import { buildRelayConfigFromEnv, MINIMAL_VALID_RELAY_ENV } from "../relay-config.js";
 
 interface Enrolled {
   motebitId: string;
@@ -25,10 +32,13 @@ interface Enrolled {
   token: (aud: "device:auth" | "sync") => Promise<string>;
 }
 
-async function enrol(relay: SyncRelay): Promise<Enrolled> {
+async function enrol(
+  relay: SyncRelay,
+  operator: Record<string, string> = AUTH_HEADER,
+): Promise<Enrolled> {
   const identityRes = await relay.app.request("/identity", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...AUTH_HEADER },
+    headers: { "Content-Type": "application/json", ...operator },
     body: JSON.stringify({ owner_id: "test-owner" }),
   });
   expect(identityRes.status).toBeLessThan(300);
@@ -36,7 +46,7 @@ async function enrol(relay: SyncRelay): Promise<Enrolled> {
   const kp = await generateKeypair();
   const deviceRes = await relay.app.request("/device/register", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...AUTH_HEADER },
+    headers: { "Content-Type": "application/json", ...operator },
     body: JSON.stringify({
       motebit_id,
       device_name: "Desktop",
@@ -217,5 +227,133 @@ describe("[pairing suspended] the explicit opt-out a pairing fixture uses", () =
     } finally {
       await relay.close();
     }
+  });
+});
+
+// L1 — the production boot composition, not the test harness: `server.ts`
+// boots `createSyncRelay(buildRelayConfigFromEnv(env, deps))`. Only the
+// network-touching fields are replaced (as money-env-strict-boot does);
+// whatever the builder decides about pairing is kept.
+describe("[pairing suspended] the production boot path (buildRelayConfigFromEnv → createSyncRelay)", () => {
+  it("a production-shaped env boots a relay that refuses /pairing/initiate with 503 PAIRING_SUSPENDED", async () => {
+    const cfg = buildRelayConfigFromEnv(
+      { ...MINIMAL_VALID_RELAY_ENV },
+      { getShuttingDown: () => false },
+    );
+    expect(cfg.pairingSuspended).not.toBe(false);
+    const relay = await createSyncRelay({
+      ...cfg,
+      x402: X402_TEST_CONFIG,
+      x402ChainReader: null,
+      ...TEST_RELAY_NETWORK,
+      drainGraceMs: 10,
+    });
+    try {
+      const e = await enrol(relay, { Authorization: `Bearer ${cfg.apiToken!}` });
+      const res = await relay.app.request("/pairing/initiate", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${await e.token("device:auth")}` },
+      });
+      await expectSuspended(res);
+    } finally {
+      await relay.close();
+    }
+  });
+});
+
+// L2 — the refusal precedes auth: an unauthenticated or badly authenticated
+// caller is told pairing is suspended, never 401.
+describe("[pairing suspended] the refusal comes before auth", () => {
+  let relay: SyncRelay;
+  beforeEach(async () => {
+    relay = await createTestRelay();
+  });
+  afterEach(async () => {
+    await relay.close();
+  });
+
+  const cases: Array<[string, Record<string, string>]> = [
+    ["no auth header", {}],
+    ["a bad token", { Authorization: "Bearer not.a.valid-token" }],
+  ];
+  for (const [label, headers] of cases) {
+    it(`POST /pairing/initiate with ${label} answers 503 PAIRING_SUSPENDED`, async () => {
+      const res = await relay.app.request("/pairing/initiate", { method: "POST", headers });
+      await expectSuspended(res);
+    });
+
+    it(`POST /pairing/:id/approve with ${label} answers 503 PAIRING_SUSPENDED`, async () => {
+      const res = await relay.app.request("/pairing/pid-x/approve", { method: "POST", headers });
+      await expectSuspended(res);
+    });
+  }
+});
+
+// L3 — on the default (suspended) relay, Device B's doors behave as on main.
+describe("[pairing suspended] claim and update-key are untouched on the default relay", () => {
+  let relay: SyncRelay;
+  beforeEach(async () => {
+    relay = await createTestRelay();
+  });
+  afterEach(async () => {
+    await relay.close();
+  });
+
+  it("POST /pairing/claim claims a pending session (200, status claimed)", async () => {
+    const e = await enrol(relay);
+    const now = Date.now();
+    relay.moteDb.db
+      .prepare(
+        `INSERT INTO pairing_sessions (pairing_id, motebit_id, initiator_device_id, pairing_code, status, created_at, expires_at)
+         VALUES ('pid-c', ?, ?, 'GHJ456', 'pending', ?, ?)`,
+      )
+      .run(e.motebitId, e.deviceId, now, now + 300_000);
+
+    const res = await relay.app.request("/pairing/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pairing_code: "GHJ456",
+        device_name: "Mobile",
+        public_key: "b".repeat(64),
+        x25519_pubkey: "c".repeat(64),
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(sessionRow(relay, "pid-c")?.status).toBe("claimed");
+  });
+
+  it("POST /pairing/:id/update-key completes a transfer approved before the suspension (200, key written)", async () => {
+    const e = await enrol(relay);
+    const approved = await enrol(relay);
+    const identityKey = "d".repeat(64);
+    const now = Date.now();
+    relay.moteDb.db
+      .prepare(
+        `INSERT INTO pairing_sessions (pairing_id, motebit_id, initiator_device_id, pairing_code, status,
+           approved_device_id, key_transfer_payload, created_at, expires_at)
+         VALUES ('pid-u', ?, ?, 'KMN567', 'approved', ?, ?, ?, ?)`,
+      )
+      .run(
+        e.motebitId,
+        e.deviceId,
+        approved.deviceId,
+        JSON.stringify({ ...KEY_TRANSFER, identity_pubkey_check: identityKey }),
+        now,
+        now + 300_000,
+      );
+
+    const res = await relay.app.request("/pairing/pid-u/update-key", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ public_key: identityKey }),
+    });
+
+    expect(res.status).toBe(200);
+    const row = relay.moteDb.db
+      .prepare("SELECT public_key FROM devices WHERE device_id = ?")
+      .get(approved.deviceId) as { public_key: string };
+    expect(row.public_key).toBe(identityKey);
   });
 });

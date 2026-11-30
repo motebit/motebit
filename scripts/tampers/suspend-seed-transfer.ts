@@ -154,4 +154,67 @@ TAMPERS.push(
   ),
 );
 
+// Guard tests L1–L3 (cold-review follow-up).
+const RELAY_CONFIG = "services/relay/src/relay-config.ts";
+const BOOT =
+  "[pairing suspended] the production boot path (buildRelayConfigFromEnv → createSyncRelay)";
+const BEFORE_AUTH = "[pairing suspended] the refusal comes before auth";
+const DEVICE_B = "[pairing suspended] claim and update-key are untouched on the default relay";
+
+TAMPERS.push(
+  relayEntry(
+    "L1: the production config builder opens pairing",
+    RELAY_CONFIG,
+    '    emergencyFreeze: parseBoolEnv("MOTEBIT_EMERGENCY_FREEZE", false, env),\n',
+    '    emergencyFreeze: parseBoolEnv("MOTEBIT_EMERGENCY_FREEZE", false, env),\n    pairingSuspended: false,\n',
+    `${BOOT} a production-shaped env boots a relay that refuses /pairing/initiate with 503 PAIRING_SUSPENDED`,
+  ),
+  relayEntry(
+    "L2: initiate refusal moved after the 401 check",
+    PAIRING,
+    RELAY_GUARD +
+      '    const device = await verifyPairingAuth(c.req.header("authorization"));\n' +
+      "    if (!device) {\n" +
+      '      throw new HTTPException(401, { message: "Signed device token required for pairing" });\n' +
+      "    }\n",
+    '    const device = await verifyPairingAuth(c.req.header("authorization"));\n' +
+      "    if (!device) {\n" +
+      '      throw new HTTPException(401, { message: "Signed device token required for pairing" });\n' +
+      "    }\n" +
+      RELAY_GUARD,
+    `${BEFORE_AUTH} POST /pairing/initiate with no auth header answers 503 PAIRING_SUSPENDED`,
+  ),
+  relayEntry(
+    "L2: approve refusal moved after the 401 check",
+    PAIRING,
+    '  app.post("/pairing/:pairingId/approve", async (c) => {\n' +
+      RELAY_GUARD +
+      '    const device = await verifyPairingAuth(c.req.header("authorization"));\n' +
+      "    if (!device) {\n" +
+      '      throw new HTTPException(401, { message: "Signed device token required" });\n' +
+      "    }\n",
+    '  app.post("/pairing/:pairingId/approve", async (c) => {\n' +
+      '    const device = await verifyPairingAuth(c.req.header("authorization"));\n' +
+      "    if (!device) {\n" +
+      '      throw new HTTPException(401, { message: "Signed device token required" });\n' +
+      "    }\n" +
+      RELAY_GUARD,
+    `${BEFORE_AUTH} POST /pairing/:id/approve with a bad token answers 503 PAIRING_SUSPENDED`,
+  ),
+  relayEntry(
+    "L3: refusal added to claim",
+    PAIRING,
+    '  app.post("/pairing/claim", async (c) => {\n',
+    '  app.post("/pairing/claim", async (c) => {\n' + RELAY_GUARD,
+    `${DEVICE_B} POST /pairing/claim claims a pending session (200, status claimed)`,
+  ),
+  relayEntry(
+    "L3: refusal added to update-key",
+    PAIRING,
+    '  app.post("/pairing/:pairingId/update-key", async (c) => {\n',
+    '  app.post("/pairing/:pairingId/update-key", async (c) => {\n' + RELAY_GUARD,
+    `${DEVICE_B} POST /pairing/:id/update-key completes a transfer approved before the suspension (200, key written)`,
+  ),
+);
+
 void runTampers(TAMPERS, { root: ROOT });
