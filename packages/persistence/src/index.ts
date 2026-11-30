@@ -5,9 +5,6 @@ import type { DatabaseDriver, PreparedStatement } from "./driver.js";
 import { PERSISTENCE_MIGRATIONS } from "./migrations-registry.js";
 export type { DatabaseDriver, PreparedStatement, RunResult } from "./driver.js";
 export { SqlJsDriver } from "./sqljs-driver.js";
-import { DatabaseOpenError } from "./database-open-error.js";
-export { DatabaseOpenError } from "./database-open-error.js";
-export type { DatabaseOpenErrorKind, DatabaseOpenErrorDetail } from "./database-open-error.js";
 export { PERSISTENCE_MIGRATIONS } from "./migrations-registry.js";
 import { SqliteAuditChainStore } from "./sqlite-audit-chain-store.js";
 export { SqliteAuditChainStore };
@@ -4384,3 +4381,9 @@ export async function openMotebitDatabase(
     throw err;
   }
 }
+
+// The typed open refusal. Imported here, at the end, so the schema's line
+// numbers (cited by the identity-authority census) stay where they were.
+import { DatabaseOpenError } from "./driver.js";
+export { DatabaseOpenError } from "./driver.js";
+export type { DatabaseOpenErrorKind, DatabaseOpenErrorDetail } from "./driver.js";

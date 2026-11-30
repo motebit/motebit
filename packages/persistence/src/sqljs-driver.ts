@@ -1,6 +1,6 @@
 import type { DatabaseDriver, PreparedStatement, RunResult } from "./driver.js";
 import type { SqlJsDatabase } from "sql.js";
-import { DatabaseOpenError } from "./database-open-error.js";
+import { DatabaseOpenError } from "./driver.js";
 
 /**
  * SqlJsDriver — pure WASM SQLite driver using sql.js. IN-MEMORY ONLY.
