@@ -76,7 +76,8 @@ const TAMPERS: TamperEntry[] = [
   pay(
     "registerPolicy dropped",
     T2("amount 10527"),
-    edit(PAY, "  client.registerPolicy(\n", "  void (\n"),
+    // The policy is built (its arguments still evaluate) but never registered.
+    edit(PAY, "  client.registerPolicy(\n", "  ((_unregistered: unknown) => _unregistered)(\n"),
   ),
   pay(
     "the extensions guard dropped",
