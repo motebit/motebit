@@ -34,6 +34,13 @@ import {
   isSensitivityLevel,
 } from "@motebit/sdk";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
+import {
+  CONTENT_EVENTS_SQL,
+  DELETE_RECORD_SQL,
+  payloadForStorageSync,
+  redactPayloadForDeletedNode,
+  rowDeletesNode,
+} from "@motebit/event-log";
 import type { MemoryStorageAdapter, MemoryQuery } from "@motebit/memory-graph";
 import { computeDecayedConfidence } from "@motebit/memory-graph";
 import type { IdentityStorage, DeviceRegistration } from "@motebit/core-identity";
@@ -399,13 +406,33 @@ export class SqliteEventStore implements EventStoreAdapter {
     );
   }
 
+  /**
+   * The serialized payload to store: redacted when it carries the content
+   * of a node this log records as deleted (a `delete_requested` memory
+   * record), so a deleted memory's content never re-enters the log — by
+   * sync pull, replay or a late consolidation log (deleted-memory.ts).
+   */
+  private storedPayload(
+    entry: Pick<EventLogEntry, "motebit_id" | "event_type" | "payload">,
+  ): string {
+    const stored = payloadForStorageSync(entry.event_type, entry.payload, (nodeId) =>
+      (
+        this.db.prepare(DELETE_RECORD_SQL).all(entry.motebit_id, nodeId) as {
+          event_type: string;
+          payload: string;
+        }[]
+      ).some((row) => rowDeletesNode(row, nodeId)),
+    );
+    return JSON.stringify(stored);
+  }
+
   async append(entry: EventLogEntry): Promise<void> {
     this.stmtAppend.run(
       entry.event_id,
       entry.motebit_id,
       entry.device_id ?? null,
       entry.event_type,
-      JSON.stringify(entry.payload),
+      this.storedPayload(entry),
       entry.version_clock,
       entry.timestamp,
       entry.tombstoned ? 1 : 0,
@@ -418,7 +445,7 @@ export class SqliteEventStore implements EventStoreAdapter {
       entry.motebit_id,
       entry.device_id ?? null,
       entry.event_type,
-      JSON.stringify(entry.payload),
+      this.storedPayload(entry),
       entry.motebit_id, // for the subquery WHERE clause
       entry.timestamp,
       entry.tombstoned ? 1 : 0,
@@ -620,8 +647,9 @@ export class SqliteEventStore implements EventStoreAdapter {
   }
 
   async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
-    // Deletion propagation: erase the content of stored memory_formed
-    // events for an erased node (see EventStoreAdapter doc). JS-parse
+    // Deletion redaction (local DeleteManager and relay propagation): erase
+    // the content an erased node left in stored memory_formed /
+    // memory_consolidated events (see EventStoreAdapter doc). JS-parse
     // rather than SQL JSON1 so the operation is driver-agnostic
     // (better-sqlite3 and sql.js run it identically). Transactional —
     // the select + rewrites land atomically. Encrypted payloads are
@@ -629,37 +657,28 @@ export class SqliteEventStore implements EventStoreAdapter {
     let changed = 0;
     this.db.transaction(() => {
       // Prefilter on a substring of the serialized node_id so a long-lived
-      // motebit's full formation history isn't parsed per deletion. node_id
-      // is a UUID, so false positives are ~zero; the JS `payload.node_id ===
-      // nodeId` check below remains the authority. Driver-agnostic (no JSON1).
-      const rows = this.db
-        .prepare(
-          "SELECT event_id, payload FROM events WHERE motebit_id = ? AND event_type = 'memory_formed' AND payload LIKE '%' || ? || '%'",
-        )
-        .all(motebitId, nodeId) as {
+      // motebit's full memory history isn't parsed per deletion. node_id
+      // is a UUID, so false positives are ~zero; `redactPayloadForDeletedNode`
+      // (memory_formed.content + memory_consolidated.reason) remains the
+      // authority. Driver-agnostic (no JSON1).
+      const rows = this.db.prepare(CONTENT_EVENTS_SQL).all(motebitId, nodeId) as {
         event_id: string;
+        event_type: string;
         payload: string;
       }[];
-      const update = this.db.prepare("UPDATE events SET payload = ? WHERE event_id = ?");
+      const update = this.db.prepare(
+        "UPDATE events SET payload = ? WHERE event_id = ? AND motebit_id = ?",
+      );
       for (const row of rows) {
-        let payload: Record<string, unknown>;
+        let payload: unknown;
         try {
-          payload = JSON.parse(row.payload) as Record<string, unknown>;
+          payload = JSON.parse(row.payload);
         } catch {
           continue;
         }
-        if (payload._encrypted === true) continue;
-        if (payload.node_id !== nodeId) continue;
-        if (payload.content === "[REDACTED]" && payload.redacted_reason === "deleted") continue;
-        update.run(
-          JSON.stringify({
-            ...payload,
-            content: "[REDACTED]",
-            redacted: true,
-            redacted_reason: "deleted",
-          }),
-          row.event_id,
-        );
+        const redacted = redactPayloadForDeletedNode(row.event_type, payload, nodeId);
+        if (redacted === null) continue;
+        update.run(JSON.stringify(redacted), row.event_id, motebitId);
         changed++;
       }
     });

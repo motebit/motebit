@@ -1,5 +1,11 @@
 import type { EventLogEntry, EventType } from "@motebit/sdk";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
+import {
+  deletedMemoryNodeId,
+  memoryNodeIdsCarried,
+  payloadForStorageSync,
+  redactPayloadForDeletedNode,
+} from "@motebit/event-log";
 import { idbRequest } from "./idb.js";
 
 /** Undecryptable-event rows kept per sync cursor key (#868; spec memory-delta §3.6). */
@@ -12,7 +18,7 @@ export class IdbEventStore implements EventStoreAdapter {
     const tx = this.db.transaction("events", "readwrite");
     const store = tx.objectStore("events");
     try {
-      await idbRequest(store.add(entry));
+      await idbRequest(store.add(await this.storedEntry(store, entry)));
     } catch (err: unknown) {
       // Idempotency: ignore ConstraintError (duplicate event_id)
       if (err instanceof DOMException && err.name === "ConstraintError") return;
@@ -77,7 +83,7 @@ export class IdbEventStore implements EventStoreAdapter {
     });
 
     const clock = latestClock + 1;
-    const fullEntry = { ...entry, version_clock: clock };
+    const fullEntry = await this.storedEntry(store, { ...entry, version_clock: clock });
     try {
       await idbRequest(store.add(fullEntry));
     } catch (err: unknown) {
@@ -274,6 +280,65 @@ export class IdbEventStore implements EventStoreAdapter {
       };
       req.onerror = () =>
         reject(req.error ?? new Error("IDB truncateBeforeHorizon request failed"));
+    });
+  }
+
+  /**
+   * The entry to store, read in the same transaction as the add (the
+   * tombstone check): an event that carries the content of a node this log
+   * records as deleted is stored redacted (deleted-memory.ts in
+   * @motebit/event-log), so it never re-enters the log by sync pull,
+   * replay or a late consolidation log.
+   */
+  private async storedEntry(store: IDBObjectStore, entry: EventLogEntry): Promise<EventLogEntry> {
+    if (memoryNodeIdsCarried(entry.event_type, entry.payload).length === 0) return entry;
+    const deleted = await this.deletedNodeIds(store, entry.motebit_id);
+    return {
+      ...entry,
+      payload: payloadForStorageSync(entry.event_type, entry.payload, (id) =>
+        deleted.has(id),
+      ) as EventLogEntry["payload"],
+    };
+  }
+
+  /** Node ids this motebit's log records as deleted (`delete_requested`, target memory). */
+  private async deletedNodeIds(store: IDBObjectStore, motebitId: string): Promise<Set<string>> {
+    const range = IDBKeyRange.bound([motebitId, -Infinity], [motebitId, Infinity]);
+    const rows = (await idbRequest(store.index("motebit_clock").getAll(range))) as EventLogEntry[];
+    const ids = new Set<string>();
+    for (const e of rows) {
+      const id = deletedMemoryNodeId(e.event_type, e.payload);
+      if (id !== null) ids.add(id);
+    }
+    return ids;
+  }
+
+  async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
+    // Deletion redaction: erase the content an erased node left in this
+    // log (memory_formed.content, memory_consolidated.reason), keeping the
+    // envelope, ids and version_clock. One readwrite transaction.
+    const tx = this.db.transaction("events", "readwrite");
+    const store = tx.objectStore("events");
+    const index = store.index("motebit_clock");
+    const range = IDBKeyRange.bound([motebitId, -Infinity], [motebitId, Infinity]);
+    let changed = 0;
+    return new Promise((resolve, reject) => {
+      const req = index.openCursor(range);
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          const entry = cursor.value as EventLogEntry;
+          const redacted = redactPayloadForDeletedNode(entry.event_type, entry.payload, nodeId);
+          if (redacted !== null) {
+            cursor.update({ ...entry, payload: redacted });
+            changed++;
+          }
+          cursor.continue();
+        } else {
+          resolve(changed);
+        }
+      };
+      req.onerror = () => reject(req.error ?? new Error("IDB redactMemoryContent request failed"));
     });
   }
 

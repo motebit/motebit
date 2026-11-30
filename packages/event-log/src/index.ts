@@ -1,8 +1,24 @@
 import type { EventLogEntry, DeletionCertificate, HorizonSubject } from "@motebit/protocol";
-import { EventType } from "@motebit/protocol";
 export type { EventFilter, EventStoreAdapter } from "@motebit/protocol";
 import type { EventFilter, EventStoreAdapter } from "@motebit/protocol";
 import { signHorizonCertAsIssuer } from "@motebit/crypto";
+import {
+  deletedMemoryNodeId,
+  memoryNodeIdsCarried,
+  payloadForStorageSync,
+  redactPayloadForDeletedNode,
+} from "./deleted-memory.js";
+export {
+  REDACTED_SENTINEL,
+  MEMORY_CONTENT_EVENT_TYPES,
+  redactPayloadForDeletedNode,
+  memoryNodeIdsCarried,
+  deletedMemoryNodeId,
+  payloadForStorageSync,
+  DELETE_RECORD_SQL,
+  CONTENT_EVENTS_SQL,
+  rowDeletesNode,
+} from "./deleted-memory.js";
 
 /**
  * Signer for an `append_only_horizon` deletion certificate. Whichever
@@ -28,8 +44,24 @@ export class InMemoryEventStore implements EventStoreAdapter {
     }
     this.seenIds.add(entry.event_id);
     // Event log is append-only — no updates, no deletes
-    this.events.push({ ...entry });
+    this.events.push({ ...entry, payload: this.storedPayload(entry) });
     return Promise.resolve();
+  }
+
+  /** The payload to store: redacted when it carries a node this log records as deleted. */
+  private storedPayload(
+    entry: Pick<EventLogEntry, "motebit_id" | "event_type" | "payload">,
+  ): EventLogEntry["payload"] {
+    if (memoryNodeIdsCarried(entry.event_type, entry.payload).length === 0) return entry.payload;
+    const deleted = new Set<string>();
+    for (const e of this.events) {
+      if (e.motebit_id !== entry.motebit_id) continue;
+      const id = deletedMemoryNodeId(e.event_type, e.payload);
+      if (id !== null) deleted.add(id);
+    }
+    return payloadForStorageSync(entry.event_type, entry.payload, (id) =>
+      deleted.has(id),
+    ) as EventLogEntry["payload"];
   }
 
   query(filter: EventFilter): Promise<EventLogEntry[]> {
@@ -67,7 +99,7 @@ export class InMemoryEventStore implements EventStoreAdapter {
     const clock =
       moteEvents.length === 0 ? 1 : Math.max(...moteEvents.map((e) => e.version_clock)) + 1;
     this.seenIds.add(entry.event_id);
-    this.events.push({ ...entry, version_clock: clock });
+    this.events.push({ ...entry, payload: this.storedPayload(entry), version_clock: clock });
     return Promise.resolve(clock);
   }
 
@@ -109,25 +141,18 @@ export class InMemoryEventStore implements EventStoreAdapter {
   }
 
   redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
-    // Deletion propagation: erase the content of stored memory_formed
-    // events for an erased node. Joins the sanctioned deletion-shaped
-    // mutation family (tombstone / compact / truncateBeforeHorizon);
-    // the DeleteRequested event is the surviving audit record.
-    // Encrypted payloads are opaque ciphertext — skipped by design.
+    // Deletion redaction: erase the content an erased node left in this
+    // log (`memory_formed.content`, `memory_consolidated.reason` — see
+    // deleted-memory.ts). Joins the sanctioned deletion-shaped mutation
+    // family (tombstone / compact / truncateBeforeHorizon); the
+    // DeleteRequested event is the surviving audit record. Encrypted
+    // payloads are opaque ciphertext — skipped by design.
     let changed = 0;
     for (const e of this.events) {
       if (e.motebit_id !== motebitId) continue;
-      if (e.event_type !== EventType.MemoryFormed) continue;
-      const payload = e.payload as Record<string, unknown> | undefined;
-      if (!payload || payload._encrypted === true) continue;
-      if (payload.node_id !== nodeId) continue;
-      if (payload.content === "[REDACTED]" && payload.redacted_reason === "deleted") continue;
-      e.payload = {
-        ...payload,
-        content: "[REDACTED]",
-        redacted: true,
-        redacted_reason: "deleted",
-      };
+      const redacted = redactPayloadForDeletedNode(e.event_type, e.payload, nodeId);
+      if (redacted === null) continue;
+      e.payload = redacted;
       changed++;
     }
     return Promise.resolve(changed);

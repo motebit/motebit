@@ -187,6 +187,23 @@ function normalizeDeletionReason(deletedBy: string): DeletionReason {
   }
 }
 
+/**
+ * A memory delete refused because the event store cannot redact the
+ * node's content from its event log (`EventStoreAdapter.redactMemoryContent`
+ * absent). Thrown before anything is written: no `DeleteRequested`, no
+ * certificate, no erase — a signed certificate would claim content gone
+ * that the log still holds.
+ */
+export class MemoryRedactionUnavailableError extends Error {
+  readonly code = "MEMORY_REDACTION_UNAVAILABLE" as const;
+  constructor(readonly nodeId: string) {
+    super(
+      `Memory delete refused: the event store cannot redact memory content (node ${nodeId}); no certificate signed`,
+    );
+    this.name = "MemoryRedactionUnavailableError";
+  }
+}
+
 export class DeleteManager {
   constructor(
     private memoryGraph: MemoryGraph,
@@ -197,23 +214,42 @@ export class DeleteManager {
     private conversationStore: ConversationStoreAdapter | null = null,
   ) {}
 
+  /** Redact `nodeId`'s content from the event log; fail closed when the store cannot. */
+  private async redactEventContent(nodeId: string): Promise<void> {
+    const result = await this.eventStore.redactMemoryEvents(this.motebitId, nodeId);
+    if (!result.supported) throw new MemoryRedactionUnavailableError(nodeId);
+  }
+
   /**
    * Erase a memory and emit a signed `mutable_pruning` deletion
    * certificate. Decision 7: the underlying storage operation is
    * physical erase, not tombstone. Decision 5: the cert is signed by
    * the subject motebit's identity key.
    *
-   * Order: emit `DeleteRequested` (intent) → sign cert (completion
+   * Order: redact the node's content from the event log → emit
+   * `DeleteRequested` (intent) → redact again → sign cert (completion
    * receipt) → erase bytes → audit. The intent event is the user-
    * facing audit row "I asked"; the cert is the cryptographic receipt
    * "it was done." Both axes survive memory erasure because they live
    * in `append_only_horizon` space.
+   *
+   * The event log carries the node's content too (`memory_formed.content`,
+   * `memory_consolidated.reason`), so it is redacted BEFORE the cert is
+   * signed: a certificate never exists for a delete whose event content
+   * survived. The first redaction is the capability probe — an event store
+   * that cannot redact fails the delete closed with
+   * `MemoryRedactionUnavailableError` before anything is written (no
+   * intent, no cert, no erase). The second runs after the intent is
+   * recorded; from then on the store's tombstone check redacts any event
+   * carrying this node's content at write time (sync pull, replay).
    */
   async deleteMemory(nodeId: string, deletedBy: string): Promise<DeletionCertificate> {
     const node = await this.memoryGraph.getNode(nodeId);
     const sensitivity = node?.sensitivity ?? SensitivityLevel.None; // write-tier-gate: exempt tier label on a deletion intent
     const reason = normalizeDeletionReason(deletedBy);
     const deletedAt = Date.now();
+
+    await this.redactEventContent(nodeId);
 
     await this.eventStore.appendWithClock({
       event_id: crypto.randomUUID(),
@@ -223,6 +259,9 @@ export class DeleteManager {
       payload: { target_type: "memory", target_id: nodeId, reason, sensitivity },
       tombstoned: false,
     });
+
+    // Anything appended between the probe and the intent record.
+    await this.redactEventContent(nodeId);
 
     const certBody: Extract<DeletionCertificate, { kind: "mutable_pruning" }> = {
       kind: "mutable_pruning",

@@ -36,6 +36,14 @@ import {
 } from "@motebit/sdk";
 import type { PlanStoreAdapter } from "@motebit/planner";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
+import {
+  CONTENT_EVENTS_SQL,
+  DELETE_RECORD_SQL,
+  memoryNodeIdsCarried,
+  payloadForStorageSync,
+  redactPayloadForDeletedNode,
+  rowDeletesNode,
+} from "@motebit/event-log";
 import type { MemoryStorageAdapter, MemoryQuery } from "@motebit/memory-graph";
 import { computeDecayedConfidence } from "@motebit/memory-graph";
 import type { IdentityStorage, DeviceRegistration } from "@motebit/core-identity";
@@ -131,6 +139,56 @@ export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 export class TauriEventStore implements EventStoreAdapter {
   constructor(private invoke: InvokeFn) {}
 
+  /**
+   * The serialized payload to store: redacted when it carries the content
+   * of a node this log records as deleted (deleted-memory.ts in
+   * @motebit/event-log), so a deleted memory's content never re-enters the
+   * log by sync pull, replay or a late consolidation log.
+   */
+  private async storedPayload(entry: EventLogEntry): Promise<string> {
+    const deleted = new Set<string>();
+    for (const nodeId of memoryNodeIdsCarried(entry.event_type, entry.payload)) {
+      const rows = await dbQuery<{ event_type: string; payload: string }>(
+        this.invoke,
+        DELETE_RECORD_SQL,
+        [entry.motebit_id, nodeId],
+      );
+      if (rows.some((row) => rowDeletesNode(row, nodeId))) deleted.add(nodeId);
+    }
+    return JSON.stringify(
+      payloadForStorageSync(entry.event_type, entry.payload, (id) => deleted.has(id)),
+    );
+  }
+
+  async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
+    // Deletion redaction: erase the content an erased node left in this
+    // log (memory_formed.content, memory_consolidated.reason), keeping the
+    // envelope, ids and version_clock. LIKE prefilter; the JS rule decides.
+    const rows = await dbQuery<{ event_id: string; event_type: string; payload: string }>(
+      this.invoke,
+      CONTENT_EVENTS_SQL,
+      [motebitId, nodeId],
+    );
+    let changed = 0;
+    for (const row of rows) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload);
+      } catch {
+        continue;
+      }
+      const redacted = redactPayloadForDeletedNode(row.event_type, payload, nodeId);
+      if (redacted === null) continue;
+      await dbExecute(
+        this.invoke,
+        "UPDATE events SET payload = ? WHERE event_id = ? AND motebit_id = ?",
+        [JSON.stringify(redacted), row.event_id, motebitId],
+      );
+      changed++;
+    }
+    return changed;
+  }
+
   async append(entry: EventLogEntry): Promise<void> {
     await dbExecute(
       this.invoke,
@@ -141,7 +199,7 @@ export class TauriEventStore implements EventStoreAdapter {
         entry.motebit_id,
         entry.device_id ?? null,
         entry.event_type,
-        JSON.stringify(entry.payload),
+        await this.storedPayload(entry),
         entry.version_clock,
         entry.timestamp,
         entry.tombstoned ? 1 : 0,
