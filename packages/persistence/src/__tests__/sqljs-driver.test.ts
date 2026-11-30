@@ -4,7 +4,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { SqlJsDriver } from "../sqljs-driver.js";
-import { createMotebitDatabaseFromDriver, type MotebitDatabase } from "../index.js";
+import {
+  createMotebitDatabase,
+  createMotebitDatabaseFromDriver,
+  DatabaseOpenError,
+  type MotebitDatabase,
+} from "../index.js";
 import { EventType, SensitivityLevel } from "@motebit/sdk";
 import type {
   EventLogEntry,
@@ -324,106 +329,78 @@ describe("sql.js driver (in-memory)", () => {
   });
 });
 
-describe("sql.js driver (file-backed)", () => {
+// sql.js cannot read a -wal and persists only by writing the whole database
+// back over the file, which destroys what other processes committed. The
+// driver is in-memory only: a file path is refused and nothing is written.
+describe("sql.js driver refuses a file path", () => {
   let tmpDir: string;
-  let dbPath: string;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "motebit-sqljs-test-"));
-    dbPath = path.join(tmpDir, "test.db");
   });
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("persists data across open/close cycles", async () => {
-    // Write data
-    const driver1 = await SqlJsDriver.open(dbPath);
-    const mdb1 = createMotebitDatabaseFromDriver(driver1);
-    mdb1.stateSnapshot.saveState("motebit-1", '{"attention":0.5}');
-    mdb1.close();
-
-    // Verify file was created
-    expect(fs.existsSync(dbPath)).toBe(true);
-
-    // Reopen and read
-    const driver2 = await SqlJsDriver.open(dbPath);
-    const mdb2 = createMotebitDatabaseFromDriver(driver2);
-    const loaded = mdb2.stateSnapshot.loadState("motebit-1");
-    expect(loaded).toBe('{"attention":0.5}');
-    mdb2.close();
+  it("throws DatabaseOpenError for a new file path and creates no file", async () => {
+    const dbPath = path.join(tmpDir, "test.db");
+    const err = await SqlJsDriver.open(dbPath).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DatabaseOpenError);
+    expect((err as DatabaseOpenError).path).toBe(dbPath);
+    expect(fs.existsSync(dbPath)).toBe(false);
   });
 
-  it("persists events across open/close cycles", async () => {
-    // Write events
-    const driver1 = await SqlJsDriver.open(dbPath);
-    const mdb1 = createMotebitDatabaseFromDriver(driver1);
-    await mdb1.eventStore.append({
-      event_id: "evt-1",
-      motebit_id: "motebit-1",
-      timestamp: Date.now(),
-      event_type: EventType.MemoryFormed,
-      payload: { persisted: true },
-      version_clock: 1,
-      tombstoned: false,
-    });
-    mdb1.close();
+  it("throws DatabaseOpenError for an existing database file and leaves its bytes alone", async () => {
+    const dbPath = path.join(tmpDir, "existing.db");
+    createMotebitDatabase(dbPath).close();
+    const before = fs.readFileSync(dbPath);
+    await expect(SqlJsDriver.open(dbPath)).rejects.toBeInstanceOf(DatabaseOpenError);
+    expect(fs.readFileSync(dbPath).equals(before)).toBe(true);
+  });
+});
 
-    // Reopen and verify
-    const driver2 = await SqlJsDriver.open(dbPath);
-    const mdb2 = createMotebitDatabaseFromDriver(driver2);
-    const events = await mdb2.eventStore.query({ motebit_id: "motebit-1" });
-    expect(events).toHaveLength(1);
-    expect(events[0]!.payload).toEqual({ persisted: true });
-    mdb2.close();
+// === Migration ordering regression (file-backed, better-sqlite3) ===
+//
+// initSchema runs BEFORE the migration block. A SCHEMA_INDEXES entry that
+// references a column added by a later migration crashes the open on any
+// production DB at the older user_version, because the CREATE TABLE IF NOT
+// EXISTS in SCHEMA_TABLES is a no-op on a pre-existing table missing that
+// column.
+//
+// This is exactly what crashed motebit-sync (Fly) from 2026-04-17 through
+// 2026-04-18: commit 2293c7ed added an `idx_goals_routine` index
+// referencing the migration-added `routine_id` column directly to
+// SCHEMA_INDEXES. Fix: indexes on migration-added columns live exclusively
+// inside their migration; SCHEMA_INDEXES references only columns declared in
+// SCHEMA_TABLES. (Ran on a sql.js file before sql.js became in-memory only.)
+describe("reopening a file DB at an older user_version", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "motebit-reopen-test-"));
   });
 
-  // === Migration ordering regression ===
-  //
-  // initSchema runs BEFORE the migration block (line 2515 vs 2517). A
-  // SCHEMA_INDEXES entry that references a column added by a later
-  // migration crashes openMotebitDatabase on any production DB at the
-  // older user_version, because the CREATE TABLE IF NOT EXISTS in
-  // SCHEMA_TABLES is a no-op on a pre-existing table missing that column.
-  //
-  // This is exactly what crashed motebit-sync (Fly) from 2026-04-17
-  // through 2026-04-18: commit 2293c7ed added an `idx_goals_routine`
-  // index referencing the migration-added `routine_id` column directly to
-  // SCHEMA_INDEXES. Migration 31 (which adds the column) never ran
-  // because initSchema crashed first. Fix: indexes on migration-added
-  // columns live exclusively inside their migration's `if (userVersion < N)`
-  // block; SCHEMA_INDEXES references only columns declared in
-  // SCHEMA_TABLES.
-  it("does not crash when reopening a DB at an older user_version (initSchema must not reference migration-added columns)", async () => {
-    // Open once at the current schema — runs all migrations cleanly.
-    const driver1 = await SqlJsDriver.open(dbPath);
-    const mdb1 = createMotebitDatabaseFromDriver(driver1);
-    mdb1.close();
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 
-    // Simulate a production DB whose persistent volume was last written by
-    // a relay running an earlier protocol version: drop the migration-added
+  it("does not crash (initSchema must not reference migration-added columns)", () => {
+    const dbPath = path.join(tmpDir, "test.db");
+    createMotebitDatabase(dbPath).close();
+
+    // A DB last written by an earlier version: drop the migration-added
     // index + columns from `goals` and rewind user_version to before
-    // migration 31. Now the table exists in its pre-migration shape.
-    // (Index must drop FIRST — SQLite refuses to drop a column referenced
-    //  by an existing index.)
-    const driver2 = await SqlJsDriver.open(dbPath);
-    driver2.exec("DROP INDEX IF EXISTS idx_goals_routine");
-    driver2.exec("ALTER TABLE goals DROP COLUMN routine_hash");
-    driver2.exec("ALTER TABLE goals DROP COLUMN routine_source");
-    driver2.exec("ALTER TABLE goals DROP COLUMN routine_id");
-    driver2.pragma("user_version = 30");
-    driver2.close();
+    // migration 31. (Index first — SQLite refuses to drop an indexed column.)
+    const rewind = createMotebitDatabase(dbPath);
+    rewind.db.exec("DROP INDEX IF EXISTS idx_goals_routine");
+    rewind.db.exec("ALTER TABLE goals DROP COLUMN routine_hash");
+    rewind.db.exec("ALTER TABLE goals DROP COLUMN routine_source");
+    rewind.db.exec("ALTER TABLE goals DROP COLUMN routine_id");
+    rewind.db.pragma("user_version = 30");
+    rewind.close();
 
-    // Reopen — this is the exact path that crashed in production.
-    // initSchema runs on the legacy goals table (no routine_id), then
-    // migration 31 catches up. If SCHEMA_INDEXES regresses to referencing
-    // a migration-added column, this throws "no such column".
-    const driver3 = await SqlJsDriver.open(dbPath);
-    const mdb3 = createMotebitDatabaseFromDriver(driver3);
-
-    // After reopen the migration must have caught up and created the
-    // column + the index it owns.
+    const mdb3 = createMotebitDatabase(dbPath);
     const cols = mdb3.db.prepare("PRAGMA table_info(goals)").all() as { name: string }[];
     expect(cols.map((c) => c.name)).toContain("routine_id");
     const indexes = mdb3.db
