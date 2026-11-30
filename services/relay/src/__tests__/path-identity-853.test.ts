@@ -96,7 +96,7 @@ describe("#853 the pure halves", () => {
 describe("#853 through the relay", () => {
   let relay: SyncRelay;
   beforeEach(async () => {
-    relay = await createTestRelay();
+    relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
   });
   afterEach(async () => {
     await relay.close();

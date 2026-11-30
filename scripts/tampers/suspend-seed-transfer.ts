@@ -17,6 +17,11 @@
  * refusal into a door that sends no seed (Device B's poll and update-key,
  * Device A's deny), which must also turn red.
  *
+ * The relay half (services/relay/src/pairing.ts `refuseIfPairingSuspended`,
+ * operational only): each refusal removed, the absent-means-suspended default
+ * flipped, the production call site opening pairing, and the refusal
+ * over-reaching into deny or the session read.
+ *
  *   node_modules/.bin/tsx scripts/tampers/suspend-seed-transfer.ts
  */
 import path from "node:path";
@@ -82,5 +87,71 @@ const TAMPERS: TamperEntry[] = [
     "PairingClient deny sends POST to deny",
   ),
 ];
+
+// The relay half (operational; the client above is the boundary).
+const PAIRING = "services/relay/src/pairing.ts";
+const RELAY_INDEX = "services/relay/src/index.ts";
+const RELAY_PKG = "@motebit/relay";
+const RELAY_TEST = "src/__tests__/pairing-suspended.test.ts";
+const DEFAULT = "[pairing suspended] the production default (no pairingSuspended in config)";
+const RELAY_INITIATE = `${DEFAULT} POST /pairing/initiate answers 503 PAIRING_SUSPENDED and creates no session`;
+const RELAY_APPROVE = `${DEFAULT} POST /pairing/:id/approve with a key transfer answers 503 PAIRING_SUSPENDED and writes nothing`;
+const RELAY_UNAFFECTED = `${DEFAULT} the session read, status and deny still answer, and an enrolled device still syncs under its own key`;
+const RELAY_GUARD = "    refuseIfPairingSuspended(deps);\n";
+
+function relayEntry(
+  name: string,
+  file: string,
+  from: string,
+  to: string,
+  red: string,
+): TamperEntry {
+  return { name, edits: [{ file, from, to }], pkg: RELAY_PKG, test: RELAY_TEST, red };
+}
+
+TAMPERS.push(
+  relayEntry(
+    "relay: initiate refusal removed",
+    PAIRING,
+    '  app.post("/pairing/initiate", async (c) => {\n' + RELAY_GUARD,
+    '  app.post("/pairing/initiate", async (c) => {\n',
+    RELAY_INITIATE,
+  ),
+  relayEntry(
+    "relay: approve refusal removed",
+    PAIRING,
+    '  app.post("/pairing/:pairingId/approve", async (c) => {\n' + RELAY_GUARD,
+    '  app.post("/pairing/:pairingId/approve", async (c) => {\n',
+    RELAY_APPROVE,
+  ),
+  relayEntry(
+    "relay: default flipped (absent ⇒ open)",
+    PAIRING,
+    "  if (deps.pairingSuspended !== false) throw new PairingSuspendedError();\n",
+    "  if (deps.pairingSuspended === true) throw new PairingSuspendedError();\n",
+    RELAY_INITIATE,
+  ),
+  relayEntry(
+    "relay: production call site opens pairing",
+    RELAY_INDEX,
+    "    pairingSuspended: config.pairingSuspended,\n",
+    "    pairingSuspended: false,\n",
+    RELAY_APPROVE,
+  ),
+  relayEntry(
+    "relay guard: refusal over-reaches into deny",
+    PAIRING,
+    '  app.post("/pairing/:pairingId/deny", async (c) => {\n',
+    '  app.post("/pairing/:pairingId/deny", async (c) => {\n' + RELAY_GUARD,
+    RELAY_UNAFFECTED,
+  ),
+  relayEntry(
+    "relay guard: refusal over-reaches into the session read",
+    PAIRING,
+    '  app.get("/pairing/:pairingId", async (c) => {\n',
+    '  app.get("/pairing/:pairingId", async (c) => {\n' + RELAY_GUARD,
+    RELAY_UNAFFECTED,
+  ),
+);
 
 void runTampers(TAMPERS, { root: ROOT });

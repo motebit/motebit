@@ -54,7 +54,7 @@ const JSON_HEADERS = { "Content-Type": "application/json" };
 const hex = (kp: KeyPair) => bytesToHex(kp.publicKey);
 
 beforeEach(async () => {
-  relay = await createTestRelay();
+  relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
 });
 afterEach(async () => {
   await relay.close();

@@ -132,7 +132,9 @@ describe("RELAY_ROUTE_AUDIENCES conforms to the relay (#827)", () => {
   // A fresh relay per case: the per-route rate limiters would otherwise
   // answer 429 before auth on the later cases of a shared relay.
   beforeEach(async () => {
-    relay = await createTestRelay();
+    // The pairing routes refuse 503 PAIRING_SUSPENDED before auth by default;
+    // opted out so their audience binding stays checked for re-enablement.
+    relay = await createTestRelay({ pairingSuspended: false });
   });
 
   afterEach(async () => {

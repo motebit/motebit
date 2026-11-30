@@ -64,7 +64,7 @@ describe("Pairing Protocol", () => {
   let relay: SyncRelay;
 
   beforeEach(async () => {
-    relay = await createTestRelay();
+    relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
   });
 
   afterEach(async () => {

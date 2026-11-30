@@ -248,7 +248,7 @@ async function expectOneCloseWrite(mid: string, sock: Sock, boundAt: number): Pr
 }
 
 beforeEach(async () => {
-  relay = await createTestRelay();
+  relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
   server = serve({ fetch: relay.app.fetch, port: 0, hostname: "127.0.0.1" });
   (relay.app as Hono & { injectWebSocket: (s: unknown) => void }).injectWebSocket(server);
   await new Promise<void>((r) => {

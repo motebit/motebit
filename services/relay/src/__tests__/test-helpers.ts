@@ -165,6 +165,11 @@ export const UNREACHABLE_FACILITATOR_CLIENT: unknown = {
  * Create a test relay with in-memory SQLite.
  * All SyncRelayConfig fields can be overridden; the base provides
  * apiToken and x402 so callers don't repeat them.
+ *
+ * Seed-transfer pairing is SUSPENDED here exactly as in production (the
+ * harness sets no `pairingSuspended`): `/pairing/initiate` and `/approve`
+ * answer 503 PAIRING_SUSPENDED. A test whose fixture enrols a device through
+ * pairing opts out explicitly with `createTestRelay({ pairingSuspended: false })`.
  */
 export async function createTestRelay(overrides?: Partial<SyncRelayConfig>): Promise<SyncRelay> {
   return createSyncRelay({

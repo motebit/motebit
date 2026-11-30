@@ -14,6 +14,21 @@ import { refuseInvalidIds } from "./id-bounds.js";
 import type { IdentityManager } from "@motebit/core-identity";
 import type { DatabaseDriver } from "@motebit/persistence";
 import type { ReconcileKeyConnections } from "./connection-ports.js";
+import { PairingSuspendedError } from "./errors.js";
+
+/**
+ * STOPGAP (2026-11-30, until authenticated pairing ships): approving a pairing
+ * sends the identity seed encrypted to a claiming key this relay supplies, with
+ * no out-of-band check. The client (`@motebit/sync-engine` `PairingClient`)
+ * refuses — that is the boundary; this is the operational half. Suspended
+ * unless the config says exactly `false` (only test fixtures that enrol a
+ * device through pairing do). Called first in `/pairing/initiate` and
+ * `/pairing/:id/approve`; every other route, and devices already enrolled,
+ * are unaffected; no pairing data is touched.
+ */
+function refuseIfPairingSuspended(deps: Pick<PairingDeps, "pairingSuspended">): void {
+  if (deps.pairingSuspended !== false) throw new PairingSuspendedError();
+}
 
 // --- Pairing Code Generator ---
 
@@ -61,6 +76,8 @@ export interface PairingDeps {
    * `applySuccession`'s port.
    */
   reconcileKeyConnections: ReconcileKeyConnections;
+  /** Seed-transfer pairing suspension (stopgap); absent ⇒ suspended. See `refuseIfPairingSuspended`. */
+  pairingSuspended?: boolean;
 }
 
 // --- Table creation ---
@@ -131,6 +148,7 @@ export function registerPairingRoutes(deps: PairingDeps): void {
   // --- Pairing: initiate (Device A, authenticated) ---
   /** @internal */
   app.post("/pairing/initiate", async (c) => {
+    refuseIfPairingSuspended(deps);
     const device = await verifyPairingAuth(c.req.header("authorization"));
     if (!device) {
       throw new HTTPException(401, { message: "Signed device token required for pairing" });
@@ -253,6 +271,7 @@ export function registerPairingRoutes(deps: PairingDeps): void {
   // --- Pairing: approve (Device A, authenticated) ---
   /** @internal */
   app.post("/pairing/:pairingId/approve", async (c) => {
+    refuseIfPairingSuspended(deps);
     const device = await verifyPairingAuth(c.req.header("authorization"));
     if (!device) {
       throw new HTTPException(401, { message: "Signed device token required" });
