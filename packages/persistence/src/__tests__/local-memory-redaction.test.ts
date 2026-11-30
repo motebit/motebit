@@ -207,7 +207,7 @@ describe("SqliteEventStore local memory redaction (file-backed)", () => {
       });
     }
     const perAppendMs = (performance.now() - t0) / 100;
-    expect(perAppendMs).toBeLessThan(2);
+    expect(perAppendMs, `per-append ${perAppendMs.toFixed(3)} ms`).toBeLessThan(0.2);
   });
 });
 

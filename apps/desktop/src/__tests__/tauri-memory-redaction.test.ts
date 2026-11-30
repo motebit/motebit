@@ -6,11 +6,11 @@
  */
 import { describe, it, expect, afterEach } from "vitest";
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TauriEventStore, type InvokeFn } from "../tauri-storage";
-import { DESKTOP_MIGRATIONS } from "../tauri-migrations";
+import { DESKTOP_MIGRATIONS, runDesktopMigrations } from "../tauri-migrations";
 import { EventStore } from "@motebit/event-log";
 import { InMemoryMemoryStorage, MemoryGraph } from "@motebit/memory-graph";
 import { DeleteManager, InMemoryAuditLog } from "@motebit/privacy-layer";
@@ -156,6 +156,54 @@ describe("TauriEventStore local memory redaction (file-backed)", () => {
     const after = await store.query({ motebit_id: MOTEBIT_ID });
     expect(after.map((e) => e.event_id)).toEqual(["racing"]);
     expect(JSON.stringify(after)).not.toContain(SECRET);
+  });
+
+  it("on a file the CLI already migrated past the desktop's v11 (user_version 55, no tombstone table), a desktop boot can form and delete a memory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "motebit-tauri-shared-"));
+    const db = new Database(join(dir, "motebit.db"));
+    cleanup.push(() => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    // The state main's persistence leaves: its schema and user_version 55,
+    // no deleted_memory_nodes. Then the desktop's own boot: main.rs SCHEMA,
+    // then its migration ladder (which skips v11: 55 >= 11).
+    const rs = readFileSync(join(__dirname, "../../src-tauri/src/main.rs"), "utf8");
+    const schema = rs.slice(rs.indexOf('const SCHEMA: &str = r#"') + 24, rs.indexOf('"#;'));
+    db.exec(schema);
+    // Persistence migration v1's column, which the CLI's ladder added.
+    db.exec("ALTER TABLE events ADD COLUMN device_id TEXT");
+    db.pragma("user_version = 55");
+    const invoke: InvokeFn = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      const stmt = db.prepare(args!.sql as string);
+      const params = (args!.params as unknown[]) ?? [];
+      if (cmd === "db_query") return stmt.all(...params) as T;
+      if (cmd === "db_execute") return stmt.run(...params).changes as T;
+      throw new Error(`Unknown command: ${cmd}`);
+    };
+    const migrated = await runDesktopMigrations(invoke);
+    expect(migrated.applied).toEqual([]);
+
+    const eventStore = new EventStore(new TauriEventStore(invoke));
+    const graph = new MemoryGraph(new InMemoryMemoryStorage(), eventStore, MOTEBIT_ID);
+    const deletes = new DeleteManager(graph, eventStore, new InMemoryAuditLog(), MOTEBIT_ID, {
+      motebitId: MOTEBIT_ID as MotebitId,
+      privateKey: crypto.getRandomValues(new Uint8Array(32)),
+    });
+    const node = await graph.formMemory(
+      {
+        content: SECRET,
+        confidence: 0.9,
+        sensitivity: SensitivityLevel.Medical,
+        source: "user_stated",
+      },
+      [1, 0],
+    );
+    const cert = await deletes.deleteMemory(node.node_id, "user_request");
+    expect(cert.kind).toBe("mutable_pruning");
+    expect(JSON.stringify(await eventStore.query({ motebit_id: MOTEBIT_ID }))).not.toContain(
+      SECRET,
+    );
   });
 
   it("deleting n1 does not redact n10", async () => {

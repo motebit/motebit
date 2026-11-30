@@ -38,6 +38,7 @@ import type { PlanStoreAdapter } from "@motebit/planner";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
 import {
   CONTENT_EVENTS_SQL,
+  DELETED_MEMORY_NODES_DDL,
   DELETED_NODE_INSERT_SQL,
   redactPayloadForDeletedNode,
   storedPayloadSql,
@@ -135,9 +136,24 @@ function rowToEvent(row: EventRow): EventLogEntry {
 export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 
 export class TauriEventStore implements EventStoreAdapter {
-  constructor(private invoke: InvokeFn) {}
+  /**
+   * The tombstone table, ensured at construction (idempotent CREATE TABLE IF
+   * NOT EXISTS; its composite PRIMARY KEY is the lookup index) and awaited
+   * before its first use. The desktop migration v11 creates it too, but the
+   * desktop shares `~/.motebit/motebit.db` with the CLI, whose persistence
+   * ladder sets a higher `user_version` (55+) — a desktop booting on that
+   * file skips its own v11, so the migration alone cannot be relied on.
+   */
+  private readonly tombstoneTable: Promise<unknown>;
+
+  constructor(private invoke: InvokeFn) {
+    this.tombstoneTable = dbExecute(invoke, DELETED_MEMORY_NODES_DDL, []);
+    // Handled here so a failure surfaces at first use, not as an unhandled rejection.
+    this.tombstoneTable.catch(() => undefined);
+  }
 
   async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
+    await this.tombstoneTable;
     // Deletion redaction: record the node in the tombstone set FIRST, then
     // erase the content it left in this log (memory_formed.content,
     // memory_consolidated.reason), keeping the envelope, ids and
@@ -177,6 +193,7 @@ export class TauriEventStore implements EventStoreAdapter {
     // deleted_memory_nodes) and the write are atomic, so no delete can land
     // between a check and the INSERT (deleted-memory.ts in @motebit/event-log).
     const payload = storedPayloadSql(entry);
+    if (payload.expr !== "?") await this.tombstoneTable;
     await dbExecute(
       this.invoke,
       `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)

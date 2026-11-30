@@ -40,6 +40,7 @@ import { StepStatus, AgentTrustLevel, isMemorySource, isSensitivityLevel } from 
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
 import {
   CONTENT_EVENTS_SQL,
+  DELETED_MEMORY_NODES_DDL,
   DELETED_NODE_INSERT_SQL,
   redactPayloadForDeletedNode,
   storedPayloadSql,
@@ -394,7 +395,24 @@ export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 export class ExpoSqliteEventStore implements EventStoreAdapter {
   constructor(private db: SQLite.SQLiteDatabase) {}
 
+  private tombstoneTableEnsured = false;
+
+  /**
+   * Defensive, idempotent CREATE TABLE IF NOT EXISTS for the tombstone table
+   * (its composite PRIMARY KEY is the lookup index), before its first use.
+   * Mobile migration v32 creates it; the mobile database is the app's own
+   * sandboxed file and is not shared with another process's migration
+   * ladder (unlike the desktop, which shares the CLI's file), so this only
+   * guards a skipped or reordered migration.
+   */
+  private ensureTombstoneTable(): void {
+    if (this.tombstoneTableEnsured) return;
+    this.db.runSync(DELETED_MEMORY_NODES_DDL);
+    this.tombstoneTableEnsured = true;
+  }
+
   async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
+    this.ensureTombstoneTable();
     // Deletion redaction: record the node in the tombstone set FIRST, then
     // erase the content it left in this log (memory_formed.content,
     // memory_consolidated.reason), keeping the envelope, ids and
@@ -430,6 +448,7 @@ export class ExpoSqliteEventStore implements EventStoreAdapter {
     // deleted_memory_nodes) and the write are atomic (deleted-memory.ts in
     // @motebit/event-log).
     const payload = storedPayloadSql(entry);
+    if (payload.expr !== "?") this.ensureTombstoneTable();
     this.db.runSync(
       `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
        VALUES (?, ?, ?, ?, ${payload.expr}, ?, ?, ?)`,

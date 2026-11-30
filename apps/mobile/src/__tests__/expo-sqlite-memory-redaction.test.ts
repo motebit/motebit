@@ -52,7 +52,7 @@ afterEach(() => {
   for (const f of cleanup.splice(0)) f();
 });
 
-function fileHandle() {
+function fileHandle(withTombstoneMigration = true) {
   const dir = fs.mkdtempSync(`${os.tmpdir()}/motebit-expo-redaction-`);
   const db = new Database(`${dir}/motebit.db`);
   cleanup.push(() => {
@@ -65,7 +65,8 @@ function fileHandle() {
     timestamp INTEGER NOT NULL, tombstoned INTEGER NOT NULL DEFAULT 0
   )`);
   // The tombstone set, from the mobile migration that adds it.
-  for (const sql of MOBILE_MIGRATIONS.find((m) => m.version === 32)!.statements) db.exec(sql);
+  if (withTombstoneMigration)
+    for (const sql of MOBILE_MIGRATIONS.find((m) => m.version === 32)!.statements) db.exec(sql);
   return {
     runSync: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...params),
     getAllSync: (sql: string, params: unknown[] = []) => db.prepare(sql).all(...params),
@@ -154,5 +155,27 @@ describe("ExpoSqliteEventStore local memory redaction (file-backed)", () => {
       payload: { node_id: "n10", content: "keep me" },
     });
     expect(JSON.stringify(await store.query({ motebit_id: MOTEBIT_ID }))).toContain("keep me");
+  });
+
+  it("a store whose file never ran the tombstone migration still forms and deletes (table ensured before first use)", async () => {
+    const eventStore = new EventStore(new ExpoSqliteEventStore(fileHandle(false) as never));
+    const graph = new MemoryGraph(new InMemoryMemoryStorage(), eventStore, MOTEBIT_ID);
+    const deletes = new DeleteManager(graph, eventStore, new InMemoryAuditLog(), MOTEBIT_ID, {
+      motebitId: MOTEBIT_ID as MotebitId,
+      privateKey: crypto.getRandomValues(new Uint8Array(32)),
+    });
+    const node = await graph.formMemory(
+      {
+        content: SECRET,
+        confidence: 0.9,
+        sensitivity: SensitivityLevel.Medical,
+        source: "user_stated",
+      },
+      [1, 0],
+    );
+    await deletes.deleteMemory(node.node_id, "user_request");
+    expect(JSON.stringify(await eventStore.query({ motebit_id: MOTEBIT_ID }))).not.toContain(
+      SECRET,
+    );
   });
 });

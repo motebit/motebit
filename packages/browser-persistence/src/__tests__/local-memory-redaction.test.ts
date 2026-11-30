@@ -200,7 +200,7 @@ describe("IdbEventStore local memory redaction", () => {
       });
     }
     const perAppendMs = (performance.now() - t0) / 20;
-    expect(perAppendMs).toBeLessThan(25);
+    expect(perAppendMs, `per-append ${perAppendMs.toFixed(3)} ms`).toBeLessThan(2);
   }, 120_000);
 });
 

@@ -224,6 +224,20 @@ const TAMPERS: TamperEntry[] = [
     ],
     "appendWithClock after a delete stores an event naming the node redacted",
   ),
+  {
+    name: "rule: tombstone lookup also counts the whole log (reviewer's COUNT(*) scan)",
+    edits: [
+      {
+        file: RULE,
+        from: '"EXISTS (SELECT 1 FROM deleted_memory_nodes WHERE motebit_id = ? AND node_id = ?)"',
+        to: '"(SELECT COUNT(*) FROM events) >= 0 AND EXISTS (SELECT 1 FROM deleted_memory_nodes WHERE motebit_id = ? AND node_id = ?)"',
+      },
+    ],
+    rebuild: ["@motebit/event-log"],
+    pkg: "@motebit/persistence",
+    test: "src/__tests__/local-memory-redaction.test.ts",
+    red: `${SQLITE} the write-path check is an indexed lookup: appends stay fast on a 20k-event log`,
+  },
 
   // --- IndexedDB ---
   idb(
@@ -282,6 +296,20 @@ const TAMPERS: TamperEntry[] = [
     "redactMemoryContent resolves only on commit: an aborted transaction rejects",
   ),
 
+  idb(
+    "IndexedDB: the write-path check counts the motebit's log (a scan)",
+    [
+      {
+        file: IDB,
+        from: "    if (ids.length === 0) return entry;\n",
+        to:
+          "    if (ids.length === 0) return entry;\n" +
+          '    await idbRequest(tx.objectStore("events").count());\n',
+      },
+    ],
+    "the write-path check is a keyed lookup: appends stay fast on a 20k-event log",
+  ),
+
   // --- Tauri (desktop) ---
   tauri(
     "Tauri: no redactMemoryContent (delete refused, nothing redacted)",
@@ -326,6 +354,18 @@ const TAMPERS: TamperEntry[] = [
     "an append whose INSERT lands after a concurrent delete is stored redacted (check and write are one statement)",
   ),
 
+  tauri(
+    "Tauri: tombstone table not ensured at construction (shared CLI file skips v11)",
+    [
+      {
+        file: TAURI,
+        from: "    this.tombstoneTable = dbExecute(invoke, DELETED_MEMORY_NODES_DDL, []);\n",
+        to: "    this.tombstoneTable = Promise.resolve(DELETED_MEMORY_NODES_DDL);\n",
+      },
+    ],
+    "on a file the CLI already migrated past the desktop's v11 (user_version 55, no tombstone table), a desktop boot can form and delete a memory",
+  ),
+
   // --- Expo (mobile) ---
   expo(
     "Expo: no redactMemoryContent (delete refused, nothing redacted)",
@@ -348,6 +388,17 @@ const TAMPERS: TamperEntry[] = [
       },
     ],
     COMPACTION,
+  ),
+  expo(
+    "Expo: tombstone table not ensured before first use",
+    [
+      {
+        file: EXPO,
+        from: "    this.db.runSync(DELETED_MEMORY_NODES_DDL);\n",
+        to: "",
+      },
+    ],
+    "a store whose file never ran the tombstone migration still forms and deletes (table ensured before first use)",
   ),
   expo(
     "Expo: append skips the tombstone check",

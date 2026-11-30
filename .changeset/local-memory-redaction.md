@@ -41,6 +41,9 @@ changeset.)
 Not reached, stated as open: the text of a deleted memory in events that do
 not name its node — `tool_used.result_summary` (e.g. a recall result),
 `memory_audit.turn_message`, and `reflection_completed`. Deletes made before
-this change were never redacted and have no tombstone row. A
+this change were never redacted and have no tombstone row. At the relay the
+tombstone ids are recorded but not applied to pushed events: the sync push
+doors write through their own path (`appendBoundEvent`), so a re-push of a
+deleted node's `memory_formed` is stored as pushed. A
 `DeleteRequested` pulled from another device does not redact locally (only the
 local delete writes the tombstone set).
