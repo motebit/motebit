@@ -17,6 +17,28 @@ export interface ListingsDeps {
   taskRouter: TaskRouter;
 }
 
+const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** The refusal message for an out-of-range listing claim, or null when every present claim is in range. */
+export function listingClaimRefusal(body: {
+  sla?: { max_latency_ms?: unknown; availability_guarantee?: unknown } | null;
+  regulatory_risk?: unknown;
+}): string | null {
+  const lat = body.sla?.max_latency_ms;
+  if (lat != null && !(isFiniteNumber(lat) && lat > 0)) {
+    return "sla.max_latency_ms must be a finite number of milliseconds greater than 0";
+  }
+  const avail = body.sla?.availability_guarantee;
+  if (avail != null && !(isFiniteNumber(avail) && avail >= 0 && avail <= 1)) {
+    return "sla.availability_guarantee must be a finite fraction in [0, 1]";
+  }
+  const risk = body.regulatory_risk;
+  if (risk != null && !(isFiniteNumber(risk) && risk >= 0)) {
+    return "regulatory_risk must be a finite number in [0, ∞)";
+  }
+  return null;
+}
+
 export function registerListingsRoutes(deps: ListingsDeps): void {
   const { app, moteDb, taskRouter } = deps;
 
@@ -54,6 +76,15 @@ export function registerListingsRoutes(deps: ListingsDeps): void {
         }
       }
     }
+
+    // Self-declared SLA / risk claims are stored and shown as unverified
+    // claims and never ranked (@motebit/market UNVERIFIED_LISTING_CLAIMS_NOTE —
+    // containment under arc A's default-deny principle). What is stored must
+    // still be in the published range (spec/schemas agent-service-listing):
+    // availability a fraction in [0, 1], latency a positive number of ms,
+    // regulatory risk in [0, ∞). Non-finite and out-of-range values refuse.
+    const claimRefusal = listingClaimRefusal(body);
+    if (claimRefusal) throw new HTTPException(400, { message: claimRefusal });
 
     const now = Date.now();
     moteDb.db.prepare("DELETE FROM relay_service_listings WHERE motebit_id = ?").run(motebitId);
