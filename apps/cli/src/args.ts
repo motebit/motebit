@@ -689,8 +689,10 @@ Commands:
                               buyer + worker motebit identities + EVM EOAs,
                               posts a paid listing, drives a real x402
                               settlement (Base Sepolia by default; --mainnet
-                              spends ~$0.0105 USDC against Base mainnet via
-                              the CDP facilitator), and verifies the relay
+                              pays at most $0.010526 USDC per run against
+                              Base mainnet via the CDP facilitator — a
+                              per-run ceiling, not a wallet limit; N runs can
+                              pay N times), and verifies the relay
                               records a settlement row. Buyer EOA persists
                               at ~/.motebit/smoke-x402-buyer-eoa.txt; on
                               first --mainnet run the smoke prints the
