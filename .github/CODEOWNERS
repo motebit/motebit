@@ -246,6 +246,8 @@
 /apps/cli/src/subcommands/delegate.ts @hakimlabs
 # `motebit smoke x402` — signs real x402 payments from an operator-funded EOA
 /apps/cli/src/subcommands/smoke-x402.ts @hakimlabs
+# smoke x402 payment module — the only code that signs the smoke's x402 payment
+/apps/cli/src/subcommands/smoke-x402-pay.ts @hakimlabs
 
 # CLI — direct task doors and the grant subcommand.
 # daemon task doors
