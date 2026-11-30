@@ -40,6 +40,7 @@ export type {
   CredentialReputation,
   CredentialWeightConfig,
   HardwareAttestationAggregate,
+  ObservedTaskCount,
   ReputationVC,
   TrustVC,
 } from "./credential-weight.js";

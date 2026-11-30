@@ -19,7 +19,7 @@ import type {
 } from "@motebit/sdk";
 import { AgentTrustLevel, VC_TYPE_REPUTATION } from "@motebit/sdk";
 import { hexPublicKeyToDidKey } from "@motebit/encryption";
-import { trustLevelToScore } from "@motebit/semiring";
+import { routingTrustScore } from "@motebit/semiring";
 import type { WeightedDigraph } from "@motebit/semiring";
 import type { RouteWeight, AgentProfile } from "@motebit/semiring";
 import {
@@ -198,8 +198,10 @@ export class AgentGraphManager {
     collect(receipt);
 
     // Pre-fetch trust records and latency stats in parallel. Both stores
-    // are awaited; missing data falls back to FirstContact-shaped defaults
-    // (0.1 trust, 3000 ms latency) so routing degrades gracefully.
+    // are awaited; missing data falls back to cold-start defaults (Unknown
+    // trust, 3000 ms latency) so routing degrades gracefully. A FirstContact
+    // row scores as Unknown (routingTrustScore — containment under arc A's
+    // default-deny: contact with no bound outcome confers no routing trust).
     const trustMap = new Map<string, number>();
     const latencyMap = new Map<string, number>();
 
@@ -213,7 +215,7 @@ export class AgentGraphManager {
             ? Promise.resolve(this.latencyStore.getStats(this.motebitId, id))
             : Promise.resolve(null),
         ]);
-        trustMap.set(id, rec ? trustLevelToScore(rec.trust_level) : 0.1);
+        trustMap.set(id, routingTrustScore(rec?.trust_level));
         latencyMap.set(id, stats?.avg_ms ?? 3000);
       }),
     );
@@ -297,7 +299,9 @@ export class AgentGraphManager {
     const issuerTrustByDid = new Map<string, number>();
     for (const rec of trustRecords) {
       // Map both did:motebit and did:key forms to the trust score
-      const score = trustLevelToScore(rec.trust_level);
+      // FirstContact scores as Unknown here too: an inbound caller must not
+      // gain issuer weight for the credentials it vouches for.
+      const score = routingTrustScore(rec.trust_level);
       issuerTrustByDid.set(`did:motebit:${rec.remote_motebit_id}`, score);
       if (rec.public_key) {
         try {
@@ -338,7 +342,7 @@ export class AgentGraphManager {
               record.remote_motebit_id,
             );
             if (creds.length > 0) {
-              const staticTrust = trustLevelToScore(record.trust_level);
+              const staticTrust = routingTrustScore(record.trust_level);
               const blended = aggregateAndBlend(creds, getIssuerTrust, staticTrust);
               if (blended !== staticTrust) {
                 trust_override = blended;
