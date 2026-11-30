@@ -10,6 +10,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 vi.mock("expo-sqlite", () => ({ openDatabaseSync: vi.fn() }));
 
 import { ExpoSqliteEventStore } from "../adapters/expo-sqlite.js";
+import { MOBILE_MIGRATIONS } from "../adapters/expo-sqlite-migrations.js";
 import { EventStore } from "@motebit/event-log";
 import { InMemoryMemoryStorage, MemoryGraph } from "@motebit/memory-graph";
 import { DeleteManager, InMemoryAuditLog } from "@motebit/privacy-layer";
@@ -63,6 +64,8 @@ function fileHandle() {
     event_type TEXT NOT NULL, payload TEXT NOT NULL, version_clock INTEGER NOT NULL,
     timestamp INTEGER NOT NULL, tombstoned INTEGER NOT NULL DEFAULT 0
   )`);
+  // The tombstone set, from the mobile migration that adds it.
+  for (const sql of MOBILE_MIGRATIONS.find((m) => m.version === 32)!.statements) db.exec(sql);
   return {
     runSync: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...params),
     getAllSync: (sql: string, params: unknown[] = []) => db.prepare(sql).all(...params),
@@ -122,5 +125,34 @@ describe("ExpoSqliteEventStore local memory redaction (file-backed)", () => {
     expect(JSON.stringify(replayed)).not.toContain(SECRET);
     expect(replayed.find((e) => e.event_id === "peer-copy")!.payload.content).toBe("[REDACTED]");
     expect(await graph.getNode(node.node_id)).toBeNull();
+  });
+
+  it("after compaction, a re-pulled memory_formed (same id and a new id) is stored redacted", async () => {
+    const store = new ExpoSqliteEventStore(fileHandle() as never);
+    const formed: EventLogEntry = {
+      event_id: "f",
+      motebit_id: MOTEBIT_ID,
+      timestamp: 1,
+      version_clock: 1,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: SECRET },
+      tombstoned: false,
+    };
+    await store.append(formed);
+    await store.redactMemoryContent(MOTEBIT_ID, "n1");
+    await store.compact(MOTEBIT_ID, 100);
+    await store.append(formed);
+    await store.append({ ...formed, event_id: "re-pulled-new-id", version_clock: 2 });
+    const after = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(after).toHaveLength(2);
+    expect(JSON.stringify(after)).not.toContain(SECRET);
+    // An unrelated node is not touched.
+    await store.append({
+      ...formed,
+      event_id: "n10",
+      version_clock: 3,
+      payload: { node_id: "n10", content: "keep me" },
+    });
+    expect(JSON.stringify(await store.query({ motebit_id: MOTEBIT_ID }))).toContain("keep me");
   });
 });

@@ -40,10 +40,9 @@ import { StepStatus, AgentTrustLevel, isMemorySource, isSensitivityLevel } from 
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
 import {
   CONTENT_EVENTS_SQL,
-  DELETE_RECORD_SQL,
-  payloadForStorageSync,
+  DELETED_NODE_INSERT_SQL,
   redactPayloadForDeletedNode,
-  rowDeletesNode,
+  storedPayloadSql,
 } from "@motebit/event-log";
 import type { MemoryStorageAdapter, MemoryQuery } from "@motebit/memory-graph";
 import { computeDecayedConfidence } from "@motebit/memory-graph";
@@ -395,29 +394,13 @@ export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 export class ExpoSqliteEventStore implements EventStoreAdapter {
   constructor(private db: SQLite.SQLiteDatabase) {}
 
-  /**
-   * The serialized payload to store: redacted when it carries the content
-   * of a node this log records as deleted (deleted-memory.ts in
-   * @motebit/event-log), so a deleted memory's content never re-enters the
-   * log by sync pull, replay or a late consolidation log.
-   */
-  private storedPayload(entry: EventLogEntry): string {
-    return JSON.stringify(
-      payloadForStorageSync(entry.event_type, entry.payload, (nodeId) =>
-        this.db
-          .getAllSync<{
-            event_type: string;
-            payload: string;
-          }>(DELETE_RECORD_SQL, [entry.motebit_id, nodeId])
-          .some((row) => rowDeletesNode(row, nodeId)),
-      ),
-    );
-  }
-
   async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
-    // Deletion redaction: erase the content an erased node left in this
-    // log (memory_formed.content, memory_consolidated.reason), keeping the
-    // envelope, ids and version_clock. LIKE prefilter; the JS rule decides.
+    // Deletion redaction: record the node in the tombstone set FIRST, then
+    // erase the content it left in this log (memory_formed.content,
+    // memory_consolidated.reason), keeping the envelope, ids and
+    // version_clock. LIKE prefilter; the JS rule decides. Logical
+    // redaction only — physical erasure is not claimed.
+    this.db.runSync(DELETED_NODE_INSERT_SQL, [motebitId, nodeId]);
     const rows = this.db.getAllSync<{ event_id: string; event_type: string; payload: string }>(
       CONTENT_EVENTS_SQL,
       [motebitId, nodeId],
@@ -443,15 +426,19 @@ export class ExpoSqliteEventStore implements EventStoreAdapter {
   }
 
   async append(entry: EventLogEntry): Promise<void> {
+    // One statement: the tombstone lookup (indexed EXISTS in
+    // deleted_memory_nodes) and the write are atomic (deleted-memory.ts in
+    // @motebit/event-log).
+    const payload = storedPayloadSql(entry);
     this.db.runSync(
       `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ${payload.expr}, ?, ?, ?)`,
       [
         entry.event_id,
         entry.motebit_id,
         entry.device_id ?? null,
         entry.event_type,
-        this.storedPayload(entry),
+        ...(payload.params as (string | number | null)[]),
         entry.version_clock,
         entry.timestamp,
         entry.tombstoned ? 1 : 0,

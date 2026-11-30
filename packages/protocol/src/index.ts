@@ -3304,7 +3304,11 @@ export interface EventStoreAdapter {
    *     matches: the free-text `reason` (which may quote the node) is
    *     replaced with `"[REDACTED]"` + `redacted: true`.
    * Ids, structure and the event envelope (`event_id`, `version_clock`)
-   * are kept. The storage operation behind a memory deletion: the local
+   * are kept. The node also joins the store's durable tombstone set, which
+   * compaction never clears, so a later write of either event type naming
+   * it is stored redacted. The redaction is LOGICAL: no event the store
+   * returns carries the content; physical erasure of old bytes is not
+   * claimed. The storage operation behind a memory deletion: the local
    * delete redacts before its signed deletion certificate is issued, and
    * when the `DeleteRequested` syncs to a relay, the relay's stored copy
    * must not outlive that certificate either

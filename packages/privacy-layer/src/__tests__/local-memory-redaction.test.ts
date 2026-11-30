@@ -140,7 +140,7 @@ describe("local memory redaction on a signed delete", () => {
     expect(log.lastIndexOf("redact")).toBeLessThan(log.indexOf("sign"));
   });
 
-  it("an event written between the first redaction and the intent record is redacted too", async () => {
+  it("an event written between the redaction and the intent record is stored redacted", async () => {
     const inner = new InMemoryEventStore();
     let interleaved = false;
     let nodeId = "";

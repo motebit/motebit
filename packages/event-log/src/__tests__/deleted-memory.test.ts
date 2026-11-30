@@ -1,8 +1,8 @@
 /**
  * The shared deleted-memory redaction rule (deleted-memory.ts) and the
  * in-memory adapter's use of it: both content-carrying event types are
- * redacted in the relay's shapes, and the write path's tombstone check
- * stores a deleted node's content redacted.
+ * redacted in the relay's shapes, and the write path's tombstone set stores
+ * a deleted node's content redacted — after compaction too.
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -10,8 +10,7 @@ import {
   InMemoryEventStore,
   redactPayloadForDeletedNode,
   memoryNodeIdsCarried,
-  deletedMemoryNodeId,
-  rowDeletesNode,
+  storedPayloadSql,
 } from "../index";
 import { EventType } from "@motebit/protocol";
 
@@ -77,33 +76,34 @@ describe("redactPayloadForDeletedNode", () => {
     ).toBeNull();
   });
 
-  it("names carried and deleted nodes", () => {
+  it("names carried nodes, once each", () => {
     expect(
       memoryNodeIdsCarried(EventType.MemoryConsolidated, {
         existing_node_id: "a",
         new_node_id: "b",
       }),
     ).toEqual(["a", "b"]);
-    expect(memoryNodeIdsCarried(EventType.MemoryPinned, { node_id: "a" })).toEqual([]);
     expect(
-      deletedMemoryNodeId(EventType.DeleteRequested, { target_type: "memory", target_id: "a" }),
-    ).toBe("a");
-    expect(
-      deletedMemoryNodeId(EventType.DeleteRequested, {
-        target_type: "conversation",
-        target_id: "a",
+      memoryNodeIdsCarried(EventType.MemoryConsolidated, {
+        existing_node_id: "a",
+        new_node_id: "a",
       }),
-    ).toBeNull();
+    ).toEqual(["a"]);
+    expect(memoryNodeIdsCarried(EventType.MemoryPinned, { node_id: "a" })).toEqual([]);
+  });
+
+  it("storedPayloadSql: plain `?` for events naming no node; a CASE over every carried subset otherwise", () => {
     expect(
-      rowDeletesNode(
-        {
-          event_type: "delete_requested",
-          payload: JSON.stringify({ target_type: "memory", target_id: "a" }),
-        },
-        "a",
-      ),
-    ).toBe(true);
-    expect(rowDeletesNode({ event_type: "delete_requested", payload: "{" }, "a")).toBe(false);
+      storedPayloadSql({ motebit_id: M, event_type: EventType.StateUpdated, payload: { a: 1 } }),
+    ).toEqual({ expr: "?", params: [JSON.stringify({ a: 1 })] });
+    const two = storedPayloadSql({
+      motebit_id: M,
+      event_type: EventType.MemoryConsolidated,
+      payload: { action: "merge", existing_node_id: "a", new_node_id: "b", reason: "r" },
+    });
+    expect(two.expr.match(/WHEN/g)).toHaveLength(3);
+    // {a,b} first (2 lookups), then {a}, then {b}: 4 + 2 + 2 lookup params, 3 payloads, 1 plain.
+    expect(two.params).toHaveLength(12);
   });
 });
 
@@ -129,12 +129,7 @@ describe("InMemoryEventStore deleted-memory redaction", () => {
   it("stores an event carrying a deleted node's content redacted (append and appendWithClock)", async () => {
     const adapter = new InMemoryEventStore();
     const store = new EventStore(adapter);
-    await store.appendWithClock({
-      ...base,
-      event_id: "del",
-      event_type: EventType.DeleteRequested,
-      payload: { target_type: "memory", target_id: "n1" },
-    });
+    await store.redactMemoryEvents(M, "n1");
     await adapter.append({
       ...base,
       event_id: "pulled",
@@ -148,7 +143,7 @@ describe("InMemoryEventStore deleted-memory redaction", () => {
       event_type: EventType.MemoryConsolidated,
       payload: { action: "merge", existing_node_id: null, new_node_id: "n1", reason: "secret" },
     });
-    // Another tenant's delete record does not redact this tenant's node.
+    // Another tenant's deletion does not redact this tenant's node.
     await store.appendWithClock({
       ...base,
       motebit_id: "m2",
@@ -158,5 +153,36 @@ describe("InMemoryEventStore deleted-memory redaction", () => {
     });
     expect(JSON.stringify(await store.query({ motebit_id: M }))).not.toContain("secret");
     expect((await store.query({ motebit_id: "m2" }))[0]!.payload.content).toBe("kept");
+  });
+
+  it("the tombstone set survives compaction: a re-pulled event (same id or new) is stored redacted", async () => {
+    const adapter = new InMemoryEventStore();
+    const store = new EventStore(adapter);
+    const formed = {
+      ...base,
+      event_id: "f",
+      version_clock: 1,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: "secret" },
+    };
+    await adapter.append(formed);
+    await store.redactMemoryEvents(M, "n1");
+    await store.compact(M, 100);
+    await adapter.append({ ...formed, event_id: "re-pulled-new-id", version_clock: 101 });
+    expect(JSON.stringify(await store.query({ motebit_id: M }))).not.toContain("secret");
+  });
+
+  it("deleting n1 does not redact n10", async () => {
+    const adapter = new InMemoryEventStore();
+    const store = new EventStore(adapter);
+    await store.redactMemoryEvents(M, "n1");
+    await adapter.append({
+      ...base,
+      event_id: "n10",
+      version_clock: 1,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n10", content: "keep me" },
+    });
+    expect((await store.query({ motebit_id: M }))[0]!.payload.content).toBe("keep me");
   });
 });

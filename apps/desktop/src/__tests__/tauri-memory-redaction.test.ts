@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TauriEventStore, type InvokeFn } from "../tauri-storage";
+import { DESKTOP_MIGRATIONS } from "../tauri-migrations";
 import { EventStore } from "@motebit/event-log";
 import { InMemoryMemoryStorage, MemoryGraph } from "@motebit/memory-graph";
 import { DeleteManager, InMemoryAuditLog } from "@motebit/privacy-layer";
@@ -36,6 +37,8 @@ function fileInvoke(): InvokeFn {
     event_type TEXT NOT NULL, payload TEXT NOT NULL, version_clock INTEGER NOT NULL,
     timestamp INTEGER NOT NULL, tombstoned INTEGER NOT NULL DEFAULT 0
   )`);
+  // The tombstone set, from the desktop migration that adds it.
+  for (const sql of DESKTOP_MIGRATIONS.find((m) => m.version === 11)!.statements) db.exec(sql);
   return async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
     const stmt = db.prepare(args!.sql as string);
     const params = (args!.params as unknown[]) ?? [];
@@ -97,5 +100,76 @@ describe("TauriEventStore local memory redaction (file-backed)", () => {
     expect(JSON.stringify(replayed)).not.toContain(SECRET);
     expect(replayed.find((e) => e.event_id === "peer-copy")!.payload.content).toBe("[REDACTED]");
     expect(await graph.getNode(node.node_id)).toBeNull();
+  });
+
+  it("after compaction, a re-pulled memory_formed (same id and a new id) is stored redacted", async () => {
+    const store = new TauriEventStore(fileInvoke());
+    const formed: EventLogEntry = {
+      event_id: "f",
+      motebit_id: MOTEBIT_ID,
+      timestamp: 1,
+      version_clock: 1,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: SECRET },
+      tombstoned: false,
+    };
+    await store.append(formed);
+    await store.redactMemoryContent(MOTEBIT_ID, "n1");
+    await store.compact(MOTEBIT_ID, 100);
+    await store.append(formed);
+    await store.append({ ...formed, event_id: "re-pulled-new-id", version_clock: 2 });
+    const after = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(after).toHaveLength(2);
+    expect(JSON.stringify(after)).not.toContain(SECRET);
+  });
+
+  it("an append whose INSERT lands after a concurrent delete is stored redacted (check and write are one statement)", async () => {
+    const invoke = fileInvoke();
+    // Hold every event INSERT until the delete has finished: an append that
+    // looked the tombstone set up BEFORE the delete and wrote AFTER it is the
+    // race the reviewer probed.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const gated: InvokeFn = async <T>(cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "db_execute" && String(args?.sql).includes("INSERT OR IGNORE INTO events")) {
+        await gate;
+      }
+      return invoke<T>(cmd, args);
+    };
+    const store = new TauriEventStore(gated);
+    const pending = store.append({
+      event_id: "racing",
+      motebit_id: MOTEBIT_ID,
+      timestamp: 1,
+      version_clock: 1,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: SECRET },
+      tombstoned: false,
+    });
+    // Let the append run everything it runs before its INSERT.
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    await store.redactMemoryContent(MOTEBIT_ID, "n1");
+    release();
+    await pending;
+    const after = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(after.map((e) => e.event_id)).toEqual(["racing"]);
+    expect(JSON.stringify(after)).not.toContain(SECRET);
+  });
+
+  it("deleting n1 does not redact n10", async () => {
+    const store = new TauriEventStore(fileInvoke());
+    await store.redactMemoryContent(MOTEBIT_ID, "n1");
+    await store.append({
+      event_id: "n10",
+      motebit_id: MOTEBIT_ID,
+      timestamp: 1,
+      version_clock: 1,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n10", content: "keep me" },
+      tombstoned: false,
+    });
+    expect(JSON.stringify(await store.query({ motebit_id: MOTEBIT_ID }))).toContain("keep me");
   });
 });

@@ -12,6 +12,7 @@
  */
 
 import type { Migration } from "@motebit/sqlite-migrations";
+import { DELETED_MEMORY_NODES_DDL } from "@motebit/event-log";
 
 export const MOBILE_MIGRATIONS: readonly Migration[] = [
   {
@@ -572,6 +573,18 @@ export const MOBILE_MIGRATIONS: readonly Migration[] = [
         public_key TEXT,
         recorded_at INTEGER NOT NULL
       )`,
+    ],
+  },
+  {
+    version: 32,
+    description:
+      "deleted_memory_nodes — the tombstone set of deleted memory nodes, keyed (motebit_id, node_id)",
+    statements: [
+      // Sibling of persistence v56 + desktop v11 + IDB v11 (@motebit/event-log
+      // deleted-memory.ts). Written by ExpoSqliteEventStore.redactMemoryContent,
+      // never removed by compaction; the event INSERT looks a carried node up
+      // here inside the same statement and stores the event redacted.
+      DELETED_MEMORY_NODES_DDL,
     ],
   },
 ];

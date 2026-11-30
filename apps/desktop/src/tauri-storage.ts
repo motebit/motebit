@@ -38,11 +38,9 @@ import type { PlanStoreAdapter } from "@motebit/planner";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
 import {
   CONTENT_EVENTS_SQL,
-  DELETE_RECORD_SQL,
-  memoryNodeIdsCarried,
-  payloadForStorageSync,
+  DELETED_NODE_INSERT_SQL,
   redactPayloadForDeletedNode,
-  rowDeletesNode,
+  storedPayloadSql,
 } from "@motebit/event-log";
 import type { MemoryStorageAdapter, MemoryQuery } from "@motebit/memory-graph";
 import { computeDecayedConfidence } from "@motebit/memory-graph";
@@ -139,31 +137,16 @@ export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 export class TauriEventStore implements EventStoreAdapter {
   constructor(private invoke: InvokeFn) {}
 
-  /**
-   * The serialized payload to store: redacted when it carries the content
-   * of a node this log records as deleted (deleted-memory.ts in
-   * @motebit/event-log), so a deleted memory's content never re-enters the
-   * log by sync pull, replay or a late consolidation log.
-   */
-  private async storedPayload(entry: EventLogEntry): Promise<string> {
-    const deleted = new Set<string>();
-    for (const nodeId of memoryNodeIdsCarried(entry.event_type, entry.payload)) {
-      const rows = await dbQuery<{ event_type: string; payload: string }>(
-        this.invoke,
-        DELETE_RECORD_SQL,
-        [entry.motebit_id, nodeId],
-      );
-      if (rows.some((row) => rowDeletesNode(row, nodeId))) deleted.add(nodeId);
-    }
-    return JSON.stringify(
-      payloadForStorageSync(entry.event_type, entry.payload, (id) => deleted.has(id)),
-    );
-  }
-
   async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
-    // Deletion redaction: erase the content an erased node left in this
-    // log (memory_formed.content, memory_consolidated.reason), keeping the
-    // envelope, ids and version_clock. LIKE prefilter; the JS rule decides.
+    // Deletion redaction: record the node in the tombstone set FIRST, then
+    // erase the content it left in this log (memory_formed.content,
+    // memory_consolidated.reason), keeping the envelope, ids and
+    // version_clock. Every event INSERT decides its payload against the
+    // tombstone set inside one statement (storedPayloadSql), so an append
+    // racing this delete is either already in the table when the SELECT
+    // below runs, or is written redacted. LIKE prefilter; the JS rule
+    // decides. Logical redaction only — physical erasure not claimed.
+    await dbExecute(this.invoke, DELETED_NODE_INSERT_SQL, [motebitId, nodeId]);
     const rows = await dbQuery<{ event_id: string; event_type: string; payload: string }>(
       this.invoke,
       CONTENT_EVENTS_SQL,
@@ -190,16 +173,20 @@ export class TauriEventStore implements EventStoreAdapter {
   }
 
   async append(entry: EventLogEntry): Promise<void> {
+    // One IPC, one statement: the tombstone lookup (indexed EXISTS in
+    // deleted_memory_nodes) and the write are atomic, so no delete can land
+    // between a check and the INSERT (deleted-memory.ts in @motebit/event-log).
+    const payload = storedPayloadSql(entry);
     await dbExecute(
       this.invoke,
       `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ${payload.expr}, ?, ?, ?)`,
       [
         entry.event_id,
         entry.motebit_id,
         entry.device_id ?? null,
         entry.event_type,
-        await this.storedPayload(entry),
+        ...payload.params,
         entry.version_clock,
         entry.timestamp,
         entry.tombstoned ? 1 : 0,

@@ -3,12 +3,25 @@
  * applies when a memory node is deleted.
  *
  * A signed `mutable_pruning` deletion certificate (privacy-layer
- * `DeleteManager.deleteMemory`) attests that the node's content is gone.
- * The node row is erased, but the event log also carries that content:
+ * `DeleteManager.deleteMemory`) is issued after the node's content is
+ * LOGICALLY redacted from the event log: no event the store returns carries
+ * it. Physical erasure is not claimed — a SQLite file can keep the old bytes
+ * in freed pages and in `-wal` copies (`secure_delete` is off), and an
+ * IndexedDB backing store can too. Secure erasure is a separate design.
+ *
+ * Scope: the two event types that carry a NAMED node's content —
  * `memory_formed.content`, and `memory_consolidated.reason` (decider-authored
- * free text that MAY quote the nodes it names). These helpers decide what
- * is redacted and how, so the in-memory, SQLite, IndexedDB, Tauri and Expo
- * adapters (and the relay, which runs the SQLite adapter) store one shape.
+ * free text that MAY quote the nodes it names). See
+ * `MEMORY_CONTENT_EVENT_TYPES` for the event types that can carry the same
+ * text without naming the node, which this rule does not reach.
+ *
+ * Every adapter (in-memory, SQLite, IndexedDB, Tauri, Expo — and the relay,
+ * which runs the SQLite adapter) keeps a durable TOMBSTONE SET of deleted
+ * node ids per motebit, keyed (motebit_id, node_id): written by
+ * `redactMemoryContent`, never removed by `compact` or horizon truncation.
+ * Its write path is an indexed lookup in that set, so an event carrying a
+ * deleted node's content (a sync pull, a re-pull after compaction, a late
+ * consolidation log) is stored redacted.
  *
  * Redaction keeps the event envelope (event_id, version_clock, timestamp)
  * and every id, so the audit trail and sync cursors are undisturbed.
@@ -21,16 +34,22 @@ import { EventType } from "@motebit/protocol";
 // Compared as plain strings: stored rows carry `event_type` as text.
 const FORMED: string = EventType.MemoryFormed;
 const CONSOLIDATED: string = EventType.MemoryConsolidated;
-const DELETE_REQUESTED: string = EventType.DeleteRequested;
 
 /** The sentinel a redacted free-text field carries. */
 export const REDACTED_SENTINEL = "[REDACTED]";
 
 /**
- * Event types whose payload carries a memory node's content (or free text
- * derived from it). Every other memory event (`memory_deleted`,
- * `memory_pinned`, `memory_accessed`, `memory_promoted`) carries ids,
- * numbers or a fixed reason word only.
+ * Event types whose payload carries a NAMED memory node's content (or free
+ * text derived from it), and so are redacted when that node is deleted.
+ * Every other memory event (`memory_deleted`, `memory_pinned`,
+ * `memory_accessed`, `memory_promoted`) carries ids, numbers or a fixed
+ * reason word only.
+ *
+ * OPEN (not reached by this rule): events that can carry a deleted memory's
+ * text WITHOUT naming its node — `tool_used.result_summary` (e.g. a recall
+ * result), `memory_audit.turn_message` (and `missed_patterns`), and
+ * `reflection_completed` (insights / self-assessment). No node_id ties them
+ * to a deletion; redacting them needs a different design.
  */
 export const MEMORY_CONTENT_EVENT_TYPES: readonly string[] = Object.freeze([
   EventType.MemoryFormed,
@@ -80,25 +99,13 @@ export function memoryNodeIdsCarried(eventType: string, payload: unknown): strin
       : eventType === CONSOLIDATED
         ? [p.existing_node_id, p.new_node_id]
         : [];
-  return ids.filter((id): id is string => typeof id === "string" && id !== "");
-}
-
-/** The node a `delete_requested` event deletes, or `null` when it is not a memory deletion. */
-export function deletedMemoryNodeId(eventType: string, payload: unknown): string | null {
-  if (eventType !== DELETE_REQUESTED) return null;
-  if (payload === null || typeof payload !== "object") return null;
-  const p = payload as Record<string, unknown>;
-  if (p.target_type !== "memory") return null;
-  return typeof p.target_id === "string" && p.target_id !== "" ? p.target_id : null;
+  return [...new Set(ids.filter((id): id is string => typeof id === "string" && id !== ""))];
 }
 
 /**
  * The payload to STORE for an incoming event: redacted for every carried
- * node `isDeleted` names, else the payload as given. Every adapter's write
- * path calls it (the tombstone check), so an event carrying a deleted
- * node's content — a sync pull, a re-pull of a compacted row, a late
- * consolidation log — is stored redacted: a deleted memory's content never
- * re-enters the log after its `delete_requested` record.
+ * node `isDeleted` names (the tombstone-set lookup), else the payload as
+ * given.
  */
 export function payloadForStorageSync(
   eventType: string,
@@ -113,27 +120,62 @@ export function payloadForStorageSync(
   return out;
 }
 
-/**
- * The SQL fragment and parameters a SQLite adapter uses to find a memory
- * `delete_requested` record for a node: a LIKE prefilter on the serialized
- * id (driver-agnostic, no JSON1); the caller confirms each candidate row
- * with `deletedMemoryNodeId`.
- */
-export const DELETE_RECORD_SQL =
-  "SELECT event_type, payload FROM events WHERE motebit_id = ? AND event_type = 'delete_requested' AND payload LIKE '%' || ? || '%'";
+// === SQLite (persistence, Tauri, Expo) ===
 
-/** Candidate rows for `redactMemoryContent` in a SQLite adapter (same prefilter rule). */
+/** The tombstone set's table. Rows are never removed by compaction or horizon truncation. */
+export const DELETED_MEMORY_NODES_DDL = `CREATE TABLE IF NOT EXISTS deleted_memory_nodes (
+  motebit_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  PRIMARY KEY (motebit_id, node_id)
+)`;
+
+/** Record `(motebit_id, node_id)` in the tombstone set (idempotent). */
+export const DELETED_NODE_INSERT_SQL =
+  "INSERT OR IGNORE INTO deleted_memory_nodes (motebit_id, node_id) VALUES (?, ?)";
+
+/**
+ * Candidate rows for `redactMemoryContent` in a SQLite adapter: a LIKE
+ * prefilter on the serialized node id (driver-agnostic, no JSON1);
+ * `redactPayloadForDeletedNode` is the authority on each row.
+ */
 export const CONTENT_EVENTS_SQL =
   "SELECT event_id, event_type, payload FROM events WHERE motebit_id = ? AND event_type IN ('memory_formed', 'memory_consolidated') AND payload LIKE '%' || ? || '%'";
 
-/** True when a stored `delete_requested` row (serialized payload) deletes `nodeId`. */
-export function rowDeletesNode(
-  row: { event_type: string; payload: string },
-  nodeId: string,
-): boolean {
-  try {
-    return deletedMemoryNodeId(row.event_type, JSON.parse(row.payload)) === nodeId;
-  } catch {
-    return false;
+/**
+ * The SQL value expression (and its parameters) for an event's stored
+ * `payload` column, deciding redaction INSIDE the INSERT: one `CASE` over
+ * indexed `EXISTS` lookups in `deleted_memory_nodes`. The check and the
+ * write are one statement, so they are atomic — no delete can land between
+ * them. An event that carries no named node is the plain `?`.
+ *
+ * Cases run largest carried-and-deleted set first, so the first match is
+ * exactly the set of carried nodes that are deleted.
+ */
+export function storedPayloadSql(entry: {
+  motebit_id: string;
+  event_type: string;
+  payload: unknown;
+}): { expr: string; params: unknown[] } {
+  const ids = memoryNodeIdsCarried(entry.event_type, entry.payload);
+  const plain = JSON.stringify(entry.payload);
+  if (ids.length === 0) return { expr: "?", params: [plain] };
+  const subsets: string[][] = [];
+  for (let mask = (1 << ids.length) - 1; mask > 0; mask--) {
+    subsets.push(ids.filter((_, i) => (mask & (1 << i)) !== 0));
   }
+  subsets.sort((a, b) => b.length - a.length);
+  const params: unknown[] = [];
+  const whens = subsets.map((subset) => {
+    const cond = subset
+      .map(() => "EXISTS (SELECT 1 FROM deleted_memory_nodes WHERE motebit_id = ? AND node_id = ?)")
+      .join(" AND ");
+    for (const id of subset) params.push(entry.motebit_id, id);
+    const redacted = payloadForStorageSync(entry.event_type, entry.payload, (id) =>
+      subset.includes(id),
+    );
+    params.push(JSON.stringify(redacted));
+    return `WHEN ${cond} THEN ?`;
+  });
+  params.push(plain);
+  return { expr: `(CASE ${whens.join(" ")} ELSE ? END)`, params };
 }

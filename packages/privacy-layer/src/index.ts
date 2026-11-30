@@ -221,27 +221,34 @@ export class DeleteManager {
   }
 
   /**
-   * Erase a memory and emit a signed `mutable_pruning` deletion
-   * certificate. Decision 7: the underlying storage operation is
-   * physical erase, not tombstone. Decision 5: the cert is signed by
-   * the subject motebit's identity key.
+   * Delete a memory and emit a signed `mutable_pruning` deletion
+   * certificate. Decision 7: the node is removed through the storage
+   * adapter's erase (a row delete), not a soft tombstone. Decision 5: the
+   * cert is signed by the subject motebit's identity key.
    *
-   * Order: redact the node's content from the event log → emit
-   * `DeleteRequested` (intent) → redact again → sign cert (completion
-   * receipt) → erase bytes → audit. The intent event is the user-
-   * facing audit row "I asked"; the cert is the cryptographic receipt
-   * "it was done." Both axes survive memory erasure because they live
-   * in `append_only_horizon` space.
+   * What is claimed is LOGICAL removal: no read through the stores returns
+   * the node or its content. Physical erasure is not claimed — a SQLite file
+   * can keep the old bytes in freed pages and `-wal` copies, and other
+   * backing stores can too (secure erasure is a separate design).
+   *
+   * Order: redact the node's content from the event log (which also puts
+   * the node in the store's tombstone set) → emit `DeleteRequested`
+   * (intent) → sign cert (completion receipt) → erase the node → audit.
+   * The intent event is the user-facing audit row "I asked"; the cert is
+   * the cryptographic receipt "it was done." Both axes survive memory
+   * erasure because they live in `append_only_horizon` space.
    *
    * The event log carries the node's content too (`memory_formed.content`,
-   * `memory_consolidated.reason`), so it is redacted BEFORE the cert is
-   * signed: a certificate never exists for a delete whose event content
-   * survived. The first redaction is the capability probe — an event store
-   * that cannot redact fails the delete closed with
+   * `memory_consolidated.reason`), so it is logically redacted BEFORE the
+   * cert is signed. The redaction is also the capability probe — an event
+   * store that cannot redact fails the delete closed with
    * `MemoryRedactionUnavailableError` before anything is written (no
-   * intent, no cert, no erase). The second runs after the intent is
-   * recorded; from then on the store's tombstone check redacts any event
-   * carrying this node's content at write time (sync pull, replay).
+   * intent, no cert, no erase). From the redaction on, the store's
+   * tombstone set redacts any event carrying this node's content at write
+   * time (a concurrent writer, a sync pull, a replay after compaction).
+   * Not reached: text of the memory in events that do not name the node
+   * (`tool_used.result_summary`, `memory_audit.turn_message`,
+   * `reflection_completed`) — see `MEMORY_CONTENT_EVENT_TYPES`.
    */
   async deleteMemory(nodeId: string, deletedBy: string): Promise<DeletionCertificate> {
     const node = await this.memoryGraph.getNode(nodeId);
@@ -260,9 +267,6 @@ export class DeleteManager {
       tombstoned: false,
     });
 
-    // Anything appended between the probe and the intent record.
-    await this.redactEventContent(nodeId);
-
     const certBody: Extract<DeletionCertificate, { kind: "mutable_pruning" }> = {
       kind: "mutable_pruning",
       target_id: asNodeId(nodeId),
@@ -276,7 +280,8 @@ export class DeleteManager {
       this.signer.privateKey,
     );
 
-    // Erase the memory — bytes unrecoverable per decision 7.
+    // Remove the node row (decision 7: erase, not soft tombstone). Logical
+    // removal: physical erasure of the store's old bytes is not claimed.
     await this.memoryGraph.deleteMemory(nodeId);
 
     // Audit trail. Events live in append_only_horizon space and survive

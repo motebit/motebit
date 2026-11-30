@@ -71,4 +71,156 @@ describe("IdbEventStore local memory redaction", () => {
     expect(replayed.find((e) => e.event_id === "peer-copy")!.payload.content).toBe("[REDACTED]");
     expect(await graph.getNode(node.node_id)).toBeNull();
   });
+
+  it("after compaction, a re-pulled memory_formed (same id and a new id) is stored redacted", async () => {
+    const { store, eventStore, original } = await formed();
+    await eventStore.redactMemoryEvents(MOTEBIT_ID, original.payload.node_id as string);
+    await store.compact(MOTEBIT_ID, await store.getLatestClock(MOTEBIT_ID));
+    expect(await store.query({ motebit_id: MOTEBIT_ID })).toHaveLength(0);
+    await store.append(original);
+    await store.append({ ...original, event_id: "re-pulled-new-id", version_clock: 99 });
+    const after = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(after).toHaveLength(2);
+    expect(JSON.stringify(after)).not.toContain(SECRET);
+  });
+
+  it("appendWithClock after a delete stores an event naming the node redacted", async () => {
+    const { store, eventStore, original } = await formed();
+    const nodeId = original.payload.node_id as string;
+    await eventStore.redactMemoryEvents(MOTEBIT_ID, nodeId);
+    await store.appendWithClock({
+      event_id: "late-formed",
+      motebit_id: MOTEBIT_ID,
+      timestamp: Date.now(),
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: nodeId, content: SECRET },
+      tombstoned: false,
+    });
+    const after = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(after.some((e) => e.event_id === "late-formed")).toBe(true);
+    expect(JSON.stringify(after)).not.toContain(SECRET);
+  });
+
+  it("deleting n1 does not redact n10", async () => {
+    const { store, eventStore } = await formed();
+    await eventStore.redactMemoryEvents(MOTEBIT_ID, "n1");
+    await store.append({
+      event_id: "n10",
+      motebit_id: MOTEBIT_ID,
+      timestamp: 1,
+      version_clock: 50,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n10", content: "keep me" },
+      tombstoned: false,
+    });
+    expect(JSON.stringify(await store.query({ motebit_id: MOTEBIT_ID }))).toContain("keep me");
+  });
+
+  it("redactMemoryContent resolves only on commit: an aborted transaction rejects", async () => {
+    const db = await openMotebitDB(`test-redaction-${crypto.randomUUID()}`);
+    let abortAfterCursor = false;
+    // Abort the redaction's transaction the moment its cursor is exhausted.
+    const wrapped = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return (...args: Parameters<IDBDatabase["transaction"]>) => {
+            const tx = target.transaction(...args);
+            if (!abortAfterCursor) return tx;
+            const objectStore = tx.objectStore.bind(tx);
+            tx.objectStore = (name: string) => {
+              const s = objectStore(name);
+              const index = s.index.bind(s);
+              s.index = (n: string) => {
+                const i = index(n);
+                const openCursor = i.openCursor.bind(i);
+                i.openCursor = (...a: Parameters<IDBIndex["openCursor"]>) => {
+                  const req = openCursor(...a);
+                  req.addEventListener("success", () => {
+                    if (req.result === null) tx.abort();
+                  });
+                  return req;
+                };
+                return i;
+              };
+              return s;
+            };
+            return tx;
+          };
+        }
+        const v = Reflect.get(target, prop) as unknown;
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+    const store = new IdbEventStore(wrapped);
+    await store.append({
+      event_id: "f",
+      motebit_id: MOTEBIT_ID,
+      timestamp: 1,
+      version_clock: 1,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: SECRET },
+      tombstoned: false,
+    });
+    abortAfterCursor = true;
+    await expect(store.redactMemoryContent(MOTEBIT_ID, "n1")).rejects.toBeDefined();
+    abortAfterCursor = false;
+    // Nothing committed: the content is still there, and the caller was told.
+    expect(JSON.stringify(await store.query({ motebit_id: MOTEBIT_ID }))).toContain(SECRET);
+  });
+
+  it("the write-path check is a keyed lookup: appends stay fast on a 20k-event log", async () => {
+    const db = await openMotebitDB(`test-redaction-perf-${crypto.randomUUID()}`);
+    const store = new IdbEventStore(db);
+    const tx = db.transaction("events", "readwrite");
+    const events = tx.objectStore("events");
+    for (let i = 0; i < 20_000; i++) {
+      events.add({
+        event_id: `bulk-${i}`,
+        motebit_id: MOTEBIT_ID,
+        timestamp: i,
+        version_clock: 1000 + i,
+        event_type: EventType.StateUpdated,
+        payload: { blob: "y".repeat(300), i },
+        tombstoned: false,
+      });
+    }
+    await new Promise<void>((resolve) => {
+      tx.oncomplete = () => resolve();
+    });
+    const t0 = performance.now();
+    for (let k = 0; k < 20; k++) {
+      await store.append({
+        event_id: `m-${k}`,
+        motebit_id: MOTEBIT_ID,
+        timestamp: 1,
+        version_clock: 100_000 + k,
+        event_type: EventType.MemoryFormed,
+        payload: { node_id: `n-${k}`, content: "x" },
+        tombstoned: false,
+      });
+    }
+    const perAppendMs = (performance.now() - t0) / 20;
+    expect(perAppendMs).toBeLessThan(25);
+  }, 120_000);
 });
+
+async function formed() {
+  const db = await openMotebitDB(`test-redaction-${crypto.randomUUID()}`);
+  const store = new IdbEventStore(db);
+  const eventStore = new EventStore(store);
+  const graph = new MemoryGraph(new IdbMemoryStorage(db), eventStore, MOTEBIT_ID);
+  await graph.formMemory(
+    {
+      content: SECRET,
+      confidence: 0.9,
+      sensitivity: SensitivityLevel.Medical,
+      source: "user_stated",
+    },
+    [1, 0],
+  );
+  const event = (await store.query({ motebit_id: MOTEBIT_ID })).find(
+    (e) => e.event_type === EventType.MemoryFormed,
+  )!;
+  const original: EventLogEntry = { ...event, payload: { ...event.payload } };
+  return { store, eventStore, graph, original };
+}

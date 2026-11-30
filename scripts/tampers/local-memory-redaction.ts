@@ -1,19 +1,23 @@
 /**
  * Tamper checks for "contain local memory redaction": a signed local
- * memory delete leaves none of the node's content in the local event log.
+ * memory delete logically redacts the node's content from the local event
+ * log, and a durable tombstone set keeps it out on every later write.
  * Each entry removes one guard and must turn its test red.
  *
- *   - DeleteManager: the first redaction (the capability probe) removed —
- *     an unredactable store then writes the intent before refusing; the
- *     second redaction removed — an event written between the probe and
- *     the intent keeps its content; the fail-closed throw removed; the
- *     redaction moved after the certificate is signed.
+ *   - DeleteManager: the redaction (also the capability probe) removed; the
+ *     fail-closed throw removed; the redaction moved after the certificate
+ *     is signed.
  *   - The shared rule (event-log deleted-memory.ts): the
- *     memory_consolidated branch dropped; the in-memory adapter's write-path
- *     tombstone check dropped.
+ *     memory_consolidated branch dropped; the tombstone lookup turned into
+ *     a prefix match (n1 would redact n10).
+ *   - The in-memory adapter: its write-path check dropped; its tombstone
+ *     set not written.
  *   - Each adapter (SQLite persistence on a file, IndexedDB, Tauri, Expo):
- *     its redaction dropped (or narrowed to memory_formed only, main's
- *     shape), and its write-path tombstone check dropped.
+ *     its redaction dropped or narrowed to memory_formed (main's shape); its
+ *     tombstone row not written (compaction then lets content back); its
+ *     write-path check dropped on append and on appendWithClock (SQLite,
+ *     IndexedDB); IndexedDB resolving before commit; Tauri checking in one
+ *     IPC and writing in another (the reviewer's race).
  *
  *   node scripts/tampers/local-memory-redaction.ts
  */
@@ -29,6 +33,8 @@ const PRIVACY_TEST = "src/__tests__/local-memory-redaction.test.ts";
 const PRIVACY_DESCRIBE = "local memory redaction on a signed delete";
 const RULE = "packages/event-log/src/deleted-memory.ts";
 const IN_MEMORY = "packages/event-log/src/index.ts";
+const IN_MEMORY_TEST = "src/__tests__/deleted-memory.test.ts";
+const IN_MEMORY_DESCRIBE = "InMemoryEventStore deleted-memory redaction";
 const PERSISTENCE = "packages/persistence/src/index.ts";
 const IDB = "packages/browser-persistence/src/event-store.ts";
 const TAURI = "apps/desktop/src/tauri-storage.ts";
@@ -36,11 +42,49 @@ const EXPO = "apps/mobile/src/adapters/expo-sqlite.ts";
 
 const SCENARIO =
   "a signed delete redacts the node's content from the event log; replay stays redacted";
+const COMPACTION =
+  "after compaction, a re-pulled memory_formed (same id and a new id) is stored redacted";
+
+const SQLITE = "SqliteEventStore local memory redaction (file-backed)";
+const IDB_D = "IdbEventStore local memory redaction";
+const TAURI_D = "TauriEventStore local memory redaction (file-backed)";
+const EXPO_D = "ExpoSqliteEventStore local memory redaction (file-backed)";
+
+const PLAIN = 'const payload = { expr: "?", params: [JSON.stringify(entry.payload)] };';
+
+const persistence = (name: string, edits: TamperEntry["edits"], red: string): TamperEntry => ({
+  name,
+  edits,
+  pkg: "@motebit/persistence",
+  test: "src/__tests__/local-memory-redaction.test.ts",
+  red: `${SQLITE} ${red}`,
+});
+const idb = (name: string, edits: TamperEntry["edits"], red: string): TamperEntry => ({
+  name,
+  edits,
+  pkg: "@motebit/browser-persistence",
+  test: "src/__tests__/local-memory-redaction.test.ts",
+  red: `${IDB_D} ${red}`,
+});
+const tauri = (name: string, edits: TamperEntry["edits"], red: string): TamperEntry => ({
+  name,
+  edits,
+  pkg: "@motebit/desktop",
+  test: "src/__tests__/tauri-memory-redaction.test.ts",
+  red: `${TAURI_D} ${red}`,
+});
+const expo = (name: string, edits: TamperEntry["edits"], red: string): TamperEntry => ({
+  name,
+  edits,
+  pkg: "@motebit/mobile",
+  test: "src/__tests__/expo-sqlite-memory-redaction.test.ts",
+  red: `${EXPO_D} ${red}`,
+});
 
 const TAMPERS: TamperEntry[] = [
   // --- DeleteManager ---
   {
-    name: "DeleteManager: no redaction probe before the intent record",
+    name: "DeleteManager: no redaction before the intent record",
     edits: [
       {
         file: PRIVACY,
@@ -51,19 +95,6 @@ const TAMPERS: TamperEntry[] = [
     pkg: "@motebit/privacy-layer",
     test: PRIVACY_TEST,
     red: `${PRIVACY_DESCRIBE} fails closed with a typed error when the store cannot redact: no cert, nothing written`,
-  },
-  {
-    name: "DeleteManager: no second redaction after the intent record",
-    edits: [
-      {
-        file: PRIVACY,
-        from: "    // Anything appended between the probe and the intent record.\n    await this.redactEventContent(nodeId);\n",
-        to: "",
-      },
-    ],
-    pkg: "@motebit/privacy-layer",
-    test: PRIVACY_TEST,
-    red: `${PRIVACY_DESCRIBE} an event written between the first redaction and the intent record is redacted too`,
   },
   {
     name: "DeleteManager: an unredactable store is not refused",
@@ -88,13 +119,8 @@ const TAMPERS: TamperEntry[] = [
       },
       {
         file: PRIVACY,
-        from: "    // Anything appended between the probe and the intent record.\n    await this.redactEventContent(nodeId);\n",
-        to: "",
-      },
-      {
-        file: PRIVACY,
-        from: "    // Erase the memory — bytes unrecoverable per decision 7.\n",
-        to: "    await this.redactEventContent(nodeId);\n    // Erase the memory — bytes unrecoverable per decision 7.\n",
+        from: "    // Remove the node row (decision 7: erase, not soft tombstone). Logical\n",
+        to: "    await this.redactEventContent(nodeId);\n    // Remove the node row (decision 7: erase, not soft tombstone). Logical\n",
       },
     ],
     pkg: "@motebit/privacy-layer",
@@ -113,8 +139,22 @@ const TAMPERS: TamperEntry[] = [
       },
     ],
     pkg: "@motebit/event-log",
-    test: "src/__tests__/deleted-memory.test.ts",
-    red: "InMemoryEventStore deleted-memory redaction redactMemoryContent covers memory_consolidated as well as memory_formed",
+    test: IN_MEMORY_TEST,
+    red: `${IN_MEMORY_DESCRIBE} redactMemoryContent covers memory_consolidated as well as memory_formed`,
+  },
+  {
+    name: "rule: tombstone lookup is a prefix match (deleting n1 redacts n10)",
+    edits: [
+      {
+        file: RULE,
+        from: '"EXISTS (SELECT 1 FROM deleted_memory_nodes WHERE motebit_id = ? AND node_id = ?)"',
+        to: "\"EXISTS (SELECT 1 FROM deleted_memory_nodes WHERE motebit_id = ? AND ? LIKE node_id || '%')\"",
+      },
+    ],
+    rebuild: ["@motebit/event-log"],
+    pkg: "@motebit/persistence",
+    test: "src/__tests__/local-memory-redaction.test.ts",
+    red: `${SQLITE} deleting n1 does not redact n10 (the LIKE prefilter is never the authority)`,
   },
   {
     name: "in-memory adapter: no write-path tombstone check",
@@ -126,121 +166,200 @@ const TAMPERS: TamperEntry[] = [
       },
     ],
     pkg: "@motebit/event-log",
-    test: "src/__tests__/deleted-memory.test.ts",
-    red: "InMemoryEventStore deleted-memory redaction stores an event carrying a deleted node's content redacted (append and appendWithClock)",
+    test: IN_MEMORY_TEST,
+    red: `${IN_MEMORY_DESCRIBE} stores an event carrying a deleted node's content redacted (append and appendWithClock)`,
+  },
+  {
+    name: "in-memory adapter: tombstone set not written",
+    edits: [
+      { file: IN_MEMORY, from: "    this.deletedNodes.add(`${motebitId}\\0${nodeId}`);\n", to: "" },
+    ],
+    pkg: "@motebit/event-log",
+    test: IN_MEMORY_TEST,
+    red: `${IN_MEMORY_DESCRIBE} the tombstone set survives compaction: a re-pulled event (same id or new) is stored redacted`,
   },
 
   // --- SQLite persistence (file-backed) ---
-  {
-    name: "persistence: redaction narrowed to memory_formed (main's shape)",
-    edits: [
+  persistence(
+    "persistence: redaction narrowed to memory_formed (main's shape)",
+    [
       {
         file: PERSISTENCE,
         from: "        const redacted = redactPayloadForDeletedNode(row.event_type, payload, nodeId);\n        if (redacted === null) continue;\n        update.run(",
         to: '        const redacted =\n          row.event_type === "memory_formed"\n            ? redactPayloadForDeletedNode(row.event_type, payload, nodeId)\n            : null;\n        if (redacted === null) continue;\n        update.run(',
       },
     ],
-    pkg: "@motebit/persistence",
-    test: "src/__tests__/local-memory-redaction.test.ts",
-    red: "SqliteEventStore local memory redaction (file-backed) a signed delete redacts the node's content from the event log, durable across reopen; replay stays redacted",
-  },
-  {
-    name: "persistence: no write-path tombstone check",
-    edits: [
+    "a signed delete redacts the node's content from the event log, durable across reopen; replay stays redacted",
+  ),
+  persistence(
+    "persistence: tombstone row not written",
+    [
       {
         file: PERSISTENCE,
-        from: "    return JSON.stringify(stored);\n",
-        to: '    return stored === undefined ? "" : JSON.stringify(entry.payload);\n',
+        from: "      this.db.prepare(DELETED_NODE_INSERT_SQL).run(motebitId, nodeId);\n",
+        to: "",
       },
     ],
-    pkg: "@motebit/persistence",
-    test: "src/__tests__/local-memory-redaction.test.ts",
-    red: "SqliteEventStore local memory redaction (file-backed) a signed delete redacts the node's content from the event log, durable across reopen; replay stays redacted",
-  },
+    COMPACTION,
+  ),
+  persistence(
+    "persistence: append skips the tombstone check",
+    [
+      {
+        file: PERSISTENCE,
+        from: "    const payload = storedPayloadSql(entry);\n    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];\n    const tail = [entry.version_clock,",
+        to: `    ${PLAIN}\n    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];\n    const tail = [entry.version_clock,`,
+      },
+    ],
+    COMPACTION,
+  ),
+  persistence(
+    "persistence: appendWithClock skips the tombstone check (reviewer)",
+    [
+      {
+        file: PERSISTENCE,
+        from: "    const payload = storedPayloadSql(entry);\n    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];\n    // entry.motebit_id",
+        to: `    ${PLAIN}\n    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];\n    // entry.motebit_id`,
+      },
+    ],
+    "appendWithClock after a delete stores an event naming the node redacted",
+  ),
 
   // --- IndexedDB ---
-  {
-    name: "IndexedDB: no redactMemoryContent (delete refused, nothing redacted)",
-    edits: [
+  idb(
+    "IndexedDB: no redactMemoryContent (delete refused, nothing redacted)",
+    [
       {
         file: IDB,
         from: "  async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {",
         to: "  async redactMemoryContentRemoved(motebitId: string, nodeId: string): Promise<number> {",
       },
     ],
-    pkg: "@motebit/browser-persistence",
-    test: "src/__tests__/local-memory-redaction.test.ts",
-    red: `IdbEventStore local memory redaction ${SCENARIO}`,
-  },
-  {
-    name: "IndexedDB: no write-path tombstone check",
-    edits: [
+    SCENARIO,
+  ),
+  idb(
+    "IndexedDB: tombstone not written",
+    [
       {
         file: IDB,
-        from: "    if (memoryNodeIdsCarried(entry.event_type, entry.payload).length === 0) return entry;\n",
-        to: "    if (memoryNodeIdsCarried(entry.event_type, entry.payload).length >= 0) return entry;\n",
+        from: "    tx.objectStore(DELETED_NODES).put({ motebit_id: motebitId, node_id: nodeId });\n",
+        to: "",
       },
     ],
-    pkg: "@motebit/browser-persistence",
-    test: "src/__tests__/local-memory-redaction.test.ts",
-    red: `IdbEventStore local memory redaction ${SCENARIO}`,
-  },
+    COMPACTION,
+  ),
+  idb(
+    "IndexedDB: append skips the tombstone check",
+    [
+      {
+        file: IDB,
+        from: "      await idbRequest(store.add(await this.storedEntry(tx, entry)));",
+        to: "      await idbRequest(store.add(entry));",
+      },
+    ],
+    COMPACTION,
+  ),
+  idb(
+    "IndexedDB: appendWithClock skips the tombstone check (reviewer)",
+    [
+      {
+        file: IDB,
+        from: "    const fullEntry = await this.storedEntry(tx, { ...entry, version_clock: clock });",
+        to: "    const fullEntry = { ...entry, version_clock: clock };",
+      },
+    ],
+    "appendWithClock after a delete stores an event naming the node redacted",
+  ),
+  idb(
+    "IndexedDB: redactMemoryContent resolves at the cursor's end, before commit",
+    [
+      {
+        file: IDB,
+        from: "        if (!cursor) return;\n",
+        to: "        if (!cursor) return resolve(changed);\n",
+      },
+    ],
+    "redactMemoryContent resolves only on commit: an aborted transaction rejects",
+  ),
 
   // --- Tauri (desktop) ---
-  {
-    name: "Tauri: no redactMemoryContent (delete refused, nothing redacted)",
-    edits: [
+  tauri(
+    "Tauri: no redactMemoryContent (delete refused, nothing redacted)",
+    [
       {
         file: TAURI,
         from: "  async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {",
         to: "  async redactMemoryContentRemoved(motebitId: string, nodeId: string): Promise<number> {",
       },
     ],
-    pkg: "@motebit/desktop",
-    test: "src/__tests__/tauri-memory-redaction.test.ts",
-    red: `TauriEventStore local memory redaction (file-backed) ${SCENARIO}`,
-  },
-  {
-    name: "Tauri: no write-path tombstone check",
-    edits: [
+    SCENARIO,
+  ),
+  tauri(
+    "Tauri: tombstone row not written",
+    [
       {
         file: TAURI,
-        from: "      if (rows.some((row) => rowDeletesNode(row, nodeId))) deleted.add(nodeId);\n",
-        to: "      if (rows.length < 0) deleted.add(nodeId);\n",
+        from: "    await dbExecute(this.invoke, DELETED_NODE_INSERT_SQL, [motebitId, nodeId]);\n",
+        to: "",
       },
     ],
-    pkg: "@motebit/desktop",
-    test: "src/__tests__/tauri-memory-redaction.test.ts",
-    red: `TauriEventStore local memory redaction (file-backed) ${SCENARIO}`,
-  },
+    COMPACTION,
+  ),
+  tauri(
+    "Tauri: tombstone checked in one IPC, written in another (reviewer's race)",
+    [
+      {
+        file: TAURI,
+        from: "    const payload = storedPayloadSql(entry);\n",
+        to:
+          "    const looked = await dbQuery<{ n: number }>(\n" +
+          "      this.invoke,\n" +
+          '      "SELECT COUNT(*) AS n FROM deleted_memory_nodes WHERE motebit_id = ? AND node_id = ?",\n' +
+          "      [entry.motebit_id, String((entry.payload as { node_id?: unknown }).node_id)],\n" +
+          "    );\n" +
+          "    const payload =\n" +
+          "      looked[0]!.n > 0\n" +
+          "        ? storedPayloadSql(entry)\n" +
+          '        : { expr: "?", params: [JSON.stringify(entry.payload)] };\n',
+      },
+    ],
+    "an append whose INSERT lands after a concurrent delete is stored redacted (check and write are one statement)",
+  ),
 
   // --- Expo (mobile) ---
-  {
-    name: "Expo: no redactMemoryContent (delete refused, nothing redacted)",
-    edits: [
+  expo(
+    "Expo: no redactMemoryContent (delete refused, nothing redacted)",
+    [
       {
         file: EXPO,
         from: "  async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {",
         to: "  async redactMemoryContentRemoved(motebitId: string, nodeId: string): Promise<number> {",
       },
     ],
-    pkg: "@motebit/mobile",
-    test: "src/__tests__/expo-sqlite-memory-redaction.test.ts",
-    red: `ExpoSqliteEventStore local memory redaction (file-backed) ${SCENARIO}`,
-  },
-  {
-    name: "Expo: no write-path tombstone check",
-    edits: [
+    SCENARIO,
+  ),
+  expo(
+    "Expo: tombstone row not written",
+    [
       {
         file: EXPO,
-        from: "          .some((row) => rowDeletesNode(row, nodeId)),\n",
-        to: "          .some((row) => row === null),\n",
+        from: "    this.db.runSync(DELETED_NODE_INSERT_SQL, [motebitId, nodeId]);\n",
+        to: "",
       },
     ],
-    pkg: "@motebit/mobile",
-    test: "src/__tests__/expo-sqlite-memory-redaction.test.ts",
-    red: `ExpoSqliteEventStore local memory redaction (file-backed) ${SCENARIO}`,
-  },
+    COMPACTION,
+  ),
+  expo(
+    "Expo: append skips the tombstone check",
+    [
+      {
+        file: EXPO,
+        from: "    const payload = storedPayloadSql(entry);\n",
+        to: `    ${PLAIN}\n`,
+      },
+    ],
+    COMPACTION,
+  ),
 ];
 
 await runTampers(TAMPERS, { root: ROOT });

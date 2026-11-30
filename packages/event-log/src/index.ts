@@ -3,7 +3,6 @@ export type { EventFilter, EventStoreAdapter } from "@motebit/protocol";
 import type { EventFilter, EventStoreAdapter } from "@motebit/protocol";
 import { signHorizonCertAsIssuer } from "@motebit/crypto";
 import {
-  deletedMemoryNodeId,
   memoryNodeIdsCarried,
   payloadForStorageSync,
   redactPayloadForDeletedNode,
@@ -13,11 +12,11 @@ export {
   MEMORY_CONTENT_EVENT_TYPES,
   redactPayloadForDeletedNode,
   memoryNodeIdsCarried,
-  deletedMemoryNodeId,
   payloadForStorageSync,
-  DELETE_RECORD_SQL,
+  DELETED_MEMORY_NODES_DDL,
+  DELETED_NODE_INSERT_SQL,
   CONTENT_EVENTS_SQL,
-  rowDeletesNode,
+  storedPayloadSql,
 } from "./deleted-memory.js";
 
 /**
@@ -36,6 +35,12 @@ export interface HorizonSigner {
 export class InMemoryEventStore implements EventStoreAdapter {
   private events: EventLogEntry[] = [];
   private seenIds = new Set<string>();
+  /**
+   * The tombstone set of deleted memory nodes, keyed `motebit_id \0 node_id`
+   * (deleted-memory.ts). Written by `redactMemoryContent`; never cleared by
+   * `compact` or `truncateBeforeHorizon`.
+   */
+  private deletedNodes = new Set<string>();
 
   append(entry: EventLogEntry): Promise<void> {
     // Deduplicate on event_id — prevents replay attacks
@@ -48,19 +53,13 @@ export class InMemoryEventStore implements EventStoreAdapter {
     return Promise.resolve();
   }
 
-  /** The payload to store: redacted when it carries a node this log records as deleted. */
+  /** The payload to store: redacted when it carries a node in the tombstone set. */
   private storedPayload(
     entry: Pick<EventLogEntry, "motebit_id" | "event_type" | "payload">,
   ): EventLogEntry["payload"] {
     if (memoryNodeIdsCarried(entry.event_type, entry.payload).length === 0) return entry.payload;
-    const deleted = new Set<string>();
-    for (const e of this.events) {
-      if (e.motebit_id !== entry.motebit_id) continue;
-      const id = deletedMemoryNodeId(e.event_type, e.payload);
-      if (id !== null) deleted.add(id);
-    }
     return payloadForStorageSync(entry.event_type, entry.payload, (id) =>
-      deleted.has(id),
+      this.deletedNodes.has(`${entry.motebit_id}\0${id}`),
     ) as EventLogEntry["payload"];
   }
 
@@ -146,7 +145,9 @@ export class InMemoryEventStore implements EventStoreAdapter {
     // deleted-memory.ts). Joins the sanctioned deletion-shaped mutation
     // family (tombstone / compact / truncateBeforeHorizon); the
     // DeleteRequested event is the surviving audit record. Encrypted
-    // payloads are opaque ciphertext — skipped by design.
+    // payloads are opaque ciphertext — skipped by design. The node joins
+    // the tombstone set first, so the write path redacts it from now on.
+    this.deletedNodes.add(`${motebitId}\0${nodeId}`);
     let changed = 0;
     for (const e of this.events) {
       if (e.motebit_id !== motebitId) continue;

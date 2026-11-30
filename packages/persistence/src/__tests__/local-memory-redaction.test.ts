@@ -104,4 +104,136 @@ describe("SqliteEventStore local memory redaction (file-backed)", () => {
     expect(persisted.find((e) => e.event_id === "peer-copy")!.payload.content).toBe("[REDACTED]");
     expect(await reopened.memoryStorage.getNode(node.node_id)).toBeNull();
   });
+
+  it("after compaction, a re-pulled memory_formed (same id and a new id) is stored redacted", async () => {
+    const { mdb, eventStore, deletes, node, original } = await deleteSetup();
+    await deletes.deleteMemory(node.node_id, "user_request");
+    // Compact everything, the DeleteRequested record included.
+    await mdb.eventStore.compact!(MOTEBIT_ID, await eventStore.getLatestClock(MOTEBIT_ID));
+    expect(await eventStore.query({ motebit_id: MOTEBIT_ID })).toHaveLength(0);
+
+    await mdb.eventStore.append(original);
+    await mdb.eventStore.append({ ...original, event_id: "re-pulled-new-id", version_clock: 99 });
+    const after = await eventStore.query({ motebit_id: MOTEBIT_ID });
+    expect(after.map((e) => e.event_id).sort()).toEqual(
+      [original.event_id, "re-pulled-new-id"].sort(),
+    );
+    expect(JSON.stringify(after)).not.toContain(SECRET);
+  });
+
+  it("appendWithClock after a delete stores an event naming the node redacted", async () => {
+    const { eventStore, deletes, node } = await deleteSetup();
+    await deletes.deleteMemory(node.node_id, "user_request");
+    await eventStore.appendWithClock({
+      event_id: "late-formed",
+      motebit_id: MOTEBIT_ID,
+      timestamp: Date.now(),
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: node.node_id, content: SECRET },
+      tombstoned: false,
+    });
+    await eventStore.appendWithClock({
+      event_id: "late-consolidated",
+      motebit_id: MOTEBIT_ID,
+      timestamp: Date.now(),
+      event_type: EventType.MemoryConsolidated,
+      payload: {
+        action: "merge",
+        existing_node_id: null,
+        new_node_id: node.node_id,
+        reason: SECRET,
+      },
+      tombstoned: false,
+    });
+    const after = await eventStore.query({ motebit_id: MOTEBIT_ID });
+    expect(after.some((e) => e.event_id === "late-formed")).toBe(true);
+    expect(after.some((e) => e.event_id === "late-consolidated")).toBe(true);
+    expect(JSON.stringify(after)).not.toContain(SECRET);
+  });
+
+  it("deleting n1 does not redact n10 (the LIKE prefilter is never the authority)", async () => {
+    const { mdb, eventStore } = await deleteSetup();
+    await mdb.eventStore.append({
+      event_id: "n10-before",
+      motebit_id: MOTEBIT_ID,
+      timestamp: 1,
+      version_clock: 50,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n10", content: "keep-before" },
+      tombstoned: false,
+    });
+    await eventStore.redactMemoryEvents(MOTEBIT_ID, "n1");
+    await mdb.eventStore.append({
+      event_id: "n10-after",
+      motebit_id: MOTEBIT_ID,
+      timestamp: 2,
+      version_clock: 51,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n10", content: "keep-after" },
+      tombstoned: false,
+    });
+    const text = JSON.stringify(await eventStore.query({ motebit_id: MOTEBIT_ID }));
+    expect(text).toContain("keep-before");
+    expect(text).toContain("keep-after");
+  });
+
+  it("the write-path check is an indexed lookup: appends stay fast on a 20k-event log", async () => {
+    const { mdb } = await deleteSetup();
+    const store = mdb.eventStore;
+    mdb.db.transaction(() => {
+      for (let i = 0; i < 20_000; i++) {
+        void store.append({
+          event_id: `bulk-${i}`,
+          motebit_id: MOTEBIT_ID,
+          timestamp: i,
+          version_clock: 1000 + i,
+          event_type: EventType.StateUpdated,
+          payload: { blob: "y".repeat(300), i },
+          tombstoned: false,
+        });
+      }
+    });
+    for (let k = 0; k < 50; k++) await store.redactMemoryContent!(MOTEBIT_ID, `gone-${k}`);
+    const t0 = performance.now();
+    for (let k = 0; k < 100; k++) {
+      await store.append({
+        event_id: `m-${k}`,
+        motebit_id: MOTEBIT_ID,
+        timestamp: 1,
+        version_clock: 100_000 + k,
+        event_type: EventType.MemoryFormed,
+        payload: { node_id: `gone-${k % 50}`, content: "x" },
+        tombstoned: false,
+      });
+    }
+    const perAppendMs = (performance.now() - t0) / 100;
+    expect(perAppendMs).toBeLessThan(2);
+  });
 });
+
+async function deleteSetup() {
+  const dir = mkdtempSync(join(tmpdir(), "motebit-redaction-"));
+  dirs.push(dir);
+  const mdb = open(join(dir, "motebit.db"));
+  const eventStore = new EventStore(mdb.eventStore);
+  const graph = new MemoryGraph(mdb.memoryStorage, eventStore, MOTEBIT_ID);
+  const deletes = new DeleteManager(graph, eventStore, mdb.auditLog, MOTEBIT_ID, {
+    motebitId: MOTEBIT_ID as MotebitId,
+    // An Ed25519 private key is a 32-byte seed.
+    privateKey: crypto.getRandomValues(new Uint8Array(32)),
+  });
+  const node = await graph.formMemory(
+    {
+      content: SECRET,
+      confidence: 0.9,
+      sensitivity: SensitivityLevel.Medical,
+      source: "user_stated",
+    },
+    [1, 0],
+  );
+  const formed = (await eventStore.query({ motebit_id: MOTEBIT_ID })).find(
+    (e) => e.event_type === EventType.MemoryFormed,
+  )!;
+  const original: EventLogEntry = { ...formed, payload: { ...formed.payload } };
+  return { mdb, eventStore, graph, deletes, node, original };
+}
