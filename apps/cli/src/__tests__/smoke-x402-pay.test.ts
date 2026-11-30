@@ -149,14 +149,18 @@ function stubFetch(steps: Step[]) {
   return { fetchImpl, requests };
 }
 
-function pay(signer: SmokeSigner, fetchImpl: typeof globalThis.fetch): Promise<string> {
+function pay(
+  signer: SmokeSigner,
+  fetchImpl: typeof globalThis.fetch,
+  chain: { network: string; asset: string } = { network: SEPOLIA, asset: SEPOLIA_USDC },
+): Promise<string> {
   return paySmokeTask({
     relayUrl: RELAY,
     buyerToken: "buyer-token",
     buyerId: "buyer-id",
     workerId: "worker",
-    network: SEPOLIA,
-    asset: SEPOLIA_USDC,
+    network: chain.network,
+    asset: chain.asset,
     signer,
     fetchImpl,
   });
@@ -212,6 +216,50 @@ describe("smoke-x402 payment ceiling", () => {
       expect(requests).toHaveLength(2);
       expect(requests[0]?.headers.get("PAYMENT-SIGNATURE")).toBeNull();
       expect(requests[1]?.headers.get("PAYMENT-SIGNATURE")).toBeTruthy();
+    });
+
+    it("on Base mainnet: one 10526 TransferWithAuthorization on eip155:8453 with mainnet USDC", async () => {
+      // The policy reads the network and asset paySmokeTask is given, never a
+      // fixed one. Stub fetch on .invalid and a fake signer: nothing broadcasts.
+      const r = fakeSigner();
+      const MAINNET_HONEST = { ...HONEST, network: "eip155:8453", asset: MAINNET_USDC };
+      const { fetchImpl, requests } = stubFetch([v2PaymentRequired([MAINNET_HONEST]), OK]);
+      await expect(
+        pay(r.signer, fetchImpl, { network: "eip155:8453", asset: MAINNET_USDC }),
+      ).resolves.toBe("task-1");
+      expect(r.calls.signTypedData).toBe(1);
+      expect(totalCalls(r)).toBe(1);
+      expect(r.typed[0]?.primaryType).toBe("TransferWithAuthorization");
+      expect(r.typed[0]?.message.value).toBe(10526n);
+      expect(r.typed[0]?.domain.chainId).toBe(8453);
+      expect(String(r.typed[0]?.domain.verifyingContract).toLowerCase()).toBe(
+        MAINNET_USDC.toLowerCase(),
+      );
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.headers.get("PAYMENT-SIGNATURE")).toBeTruthy();
+    });
+  });
+
+  describe("the 600 s window boundary", () => {
+    it("maxTimeoutSeconds 600 is signed", async () => {
+      const r = fakeSigner();
+      const { fetchImpl } = stubFetch([
+        v2PaymentRequired([{ ...HONEST, maxTimeoutSeconds: 600 }]),
+        OK,
+      ]);
+      await expect(pay(r.signer, fetchImpl)).resolves.toBe("task-1");
+      expect(r.calls.signTypedData).toBe(1);
+      expect(totalCalls(r)).toBe(1);
+    });
+
+    it("maxTimeoutSeconds 601 is refused", async () => {
+      const r = fakeSigner();
+      const { fetchImpl } = stubFetch([
+        v2PaymentRequired([{ ...HONEST, maxTimeoutSeconds: 601 }]),
+        OK,
+      ]);
+      expectRefused(await failure(pay(r.signer, fetchImpl)));
+      expect(totalCalls(r)).toBe(0);
     });
   });
 

@@ -25,6 +25,11 @@
  *   - a non-OK response with `signed` false reported as SIGNED (test 6, 401)
  *   - the after-hook never sets `signed` (test 6), and the missing-task_id
  *     branch not gated on it (test 6) — beyond the design's list
+ *   - `classifyThrown` checks the library prefix before `signed` (the
+ *     after-signature hook test) — cold-review gap 1
+ *   the policy's inputs (cold-review gaps 2 and 3)
+ *   - the policy's network hard-coded to Sepolia (test 1 on Base mainnet)
+ *   - the window bound `<= 600` becomes `< 600` (the 600 s boundary)
  *   network and asset from one place
  *   - the pair swapped in `smokeChain` (7a)
  *   - `submitPaidTask` ignores its chain and hard-codes mainnet (7b)
@@ -48,6 +53,7 @@ const PAY = "apps/cli/src/subcommands/smoke-x402-pay.ts";
 const SMOKE = "apps/cli/src/subcommands/smoke-x402.ts";
 const T_PAY = "src/__tests__/smoke-x402-pay.test.ts";
 const T_WIRING = "src/__tests__/smoke-x402-wiring.test.ts";
+const T_HOOK = "src/__tests__/smoke-x402-pay-hook.test.ts";
 
 // ── exact test names (describe path + title) ────────────────────────────────
 
@@ -243,6 +249,42 @@ const TAMPERS: TamperEntry[] = [
       PAY,
       '    const detail = "paid task POST returned no task_id";\n    throw state.signed\n',
       '    const detail = "paid task POST returned no task_id";\n    throw (false as boolean)\n',
+    ),
+  ),
+  {
+    name: "classifyThrown checks the library prefix before signed",
+    pkg: CLI,
+    test: T_HOOK,
+    red: "smoke-x402 failure class after a signature (classifyThrown order) a library-prefixed failure after signing is SIGNED, with payer, nonce and validBefore",
+    edits: [
+      edit(
+        PAY,
+        "  if (state.signed) return signedFailure(state, network, err);\n" +
+          "  const message = errorMessage(err);\n" +
+          "  if (message.startsWith(REFUSED_PREFIX)) return refusedFailure(state, network, message, err);\n",
+        "  const message = errorMessage(err);\n" +
+          "  if (message.startsWith(REFUSED_PREFIX)) return refusedFailure(state, network, message, err);\n" +
+          "  if (state.signed) return signedFailure(state, network, err);\n",
+      ),
+    ],
+  },
+  // ── the policy's network, and the window's upper bound ──
+  pay(
+    "the policy's network hard-coded to Sepolia",
+    `${P} test 1 — honest run on Base mainnet: one 10526 TransferWithAuthorization on eip155:8453 with mainnet USDC`,
+    edit(
+      PAY,
+      "      { network: args.network, asset: args.asset, ceilingAtomic: SMOKE_CEILING_ATOMIC },\n",
+      '      { network: "eip155:84532", asset: args.asset, ceilingAtomic: SMOKE_CEILING_ATOMIC },\n',
+    ),
+  ),
+  pay(
+    "the window bound `<= 600` becomes `< 600`",
+    `${P} the 600 s window boundary maxTimeoutSeconds 600 is signed`,
+    edit(
+      PAY,
+      "    !(timeout > 0 && timeout <= SMOKE_MAX_TIMEOUT_SECONDS)\n",
+      "    !(timeout > 0 && timeout < SMOKE_MAX_TIMEOUT_SECONDS)\n",
     ),
   ),
   // ── network and asset from one place ──
