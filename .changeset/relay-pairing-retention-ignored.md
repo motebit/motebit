@@ -6,8 +6,9 @@ Contain the retention of pairing key transfers. `pairing_sessions.key_transfer_p
 
 - Server-side expiry: `GET /pairing/:id/status`, `POST /pairing/:id/approve` and `POST /pairing/:id/update-key` answer 410 once `expires_at` has passed. `/claim` already did. An expired session never returns `key_transfer`.
 - `/approve` restarts the window (`expires_at = approval time + 5 minutes`). The payload is served for at most 5 minutes after approval, and a session lives about 10 minutes at most from initiation.
+- "Cleared" means an ALLOWLIST: only the public `identity_pubkey_check` (the identity's public key, which the identity-authority census reads to recognise a paired device's key) is kept; the encrypted seed and every other field, including any added later, are dropped. A cleared payload is no transfer: `/status` serves, and `/update-key` completes, only a payload that still carries `encrypted_seed`.
 - `/deny` clears the payload. The authenticated `GET /pairing/:id` never returned it and still does not; a test now pins that.
-- The supervised `task-cleanup` loop clears the payload of every expired or denied session each minute (`sweepExpiredKeyTransfers`).
+- The supervised `task-cleanup` loop clears the payload of every expired or denied session each minute (`sweepExpiredKeyTransfers`), first in the tick and in its own guard, so a failing step elsewhere in the tick cannot stop it.
 - Migration v62 clears every stored payload whose session is expired or denied. Every session approved before the deploy is past its window, so the finished ones are included.
 - The operator transparency declaration (`transparency.ts`, regenerated `PRIVACY.md`) now declares the key-transfer payload and its real retention. It also corrects the device-label line: pairing session rows have no TTL and are not removed, so "until the pairing session expires" was false. `retention-manifest.ts` now agrees with it.
 

@@ -35,6 +35,27 @@ const PAIRING_TTL_MS = 5 * 60 * 1000; // 5 minutes
 // decrypted the seed — `update-key` is reached with a public key alone — so
 // deletion is never keyed on it. Copies already taken (backups, replicas)
 // are not recalled by any of this.
+//
+// "Cleared" keeps one field by ALLOWLIST: the public `identity_pubkey_check`
+// (the identity key the transfer carried), which the identity-authority
+// census reads to recognise a paired device's key and a succession matches
+// to retire a session. Every other field — the encrypted seed, its nonce and
+// tag, the sealed succession, and any field added later — is dropped. A
+// cleared payload is NOT a transfer: `/status` serves, and `update-key`
+// completes, only a payload that still carries `encrypted_seed`.
+
+/**
+ * SQL for a payload's cleared form: only `identity_pubkey_check`, by
+ * allowlist, or NULL when the payload has none (or is not valid JSON).
+ */
+const CLEARED_KEY_TRANSFER = `CASE WHEN json_valid(key_transfer_payload) AND json_type(key_transfer_payload, '$.identity_pubkey_check') = 'text'
+    THEN json_object('identity_pubkey_check', json_extract(key_transfer_payload, '$.identity_pubkey_check'))
+    ELSE NULL END`;
+
+/** A stored payload is a transfer only while it still carries the encrypted seed. */
+function isLiveTransfer(kt: Record<string, unknown>): boolean {
+  return typeof kt.encrypted_seed === "string";
+}
 
 /** A session is expired once `expires_at` lies before `now` (claim's rule). */
 function isExpired(session: Record<string, unknown>, now: number): boolean {
@@ -42,14 +63,16 @@ function isExpired(session: Record<string, unknown>, now: number): boolean {
 }
 
 /**
- * Clear the encrypted seed of every session that is expired or denied. Run by
- * the relay's task-cleanup loop; returns the number of rows cleared.
+ * Clear (to the allowlisted public check) the payload of every session that
+ * is expired or denied. Run by the relay's task-cleanup loop; returns the
+ * number of rows cleared. A row already in its cleared form is not rewritten.
  */
 export function sweepExpiredKeyTransfers(db: DatabaseDriver, now: number): number {
   return db
     .prepare(
-      `UPDATE pairing_sessions SET key_transfer_payload = NULL
-       WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? OR status = 'denied')`,
+      `UPDATE pairing_sessions SET key_transfer_payload = ${CLEARED_KEY_TRANSFER}
+       WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? OR status = 'denied')
+         AND key_transfer_payload IS NOT (${CLEARED_KEY_TRANSFER})`,
     )
     .run(now).changes;
 }
@@ -393,7 +416,7 @@ export function registerPairingRoutes(deps: PairingDeps): void {
 
     db.prepare(
       `
-      UPDATE pairing_sessions SET status = 'denied', key_transfer_payload = NULL WHERE pairing_id = ?
+      UPDATE pairing_sessions SET status = 'denied', key_transfer_payload = ${CLEARED_KEY_TRANSFER} WHERE pairing_id = ?
     `,
     ).run(pairingId);
 
@@ -428,7 +451,9 @@ export function registerPairingRoutes(deps: PairingDeps): void {
       // Include key_transfer payload if present (encrypted identity seed from Device A)
       if (session.key_transfer_payload != null) {
         try {
-          result.key_transfer = JSON.parse(session.key_transfer_payload as string);
+          const kt = JSON.parse(session.key_transfer_payload as string) as Record<string, unknown>;
+          // A cleared payload keeps only the public check: no transfer.
+          if (isLiveTransfer(kt)) result.key_transfer = kt;
         } catch {
           // Malformed — skip
         }
@@ -518,7 +543,10 @@ export function registerPairingRoutes(deps: PairingDeps): void {
     if (session.key_transfer_payload != null) {
       try {
         const kt = JSON.parse(session.key_transfer_payload as string) as Record<string, unknown>;
-        if (typeof kt.identity_pubkey_check === "string") transferred = kt.identity_pubkey_check;
+        // A cleared payload (public check only) completes nothing.
+        if (isLiveTransfer(kt) && typeof kt.identity_pubkey_check === "string") {
+          transferred = kt.identity_pubkey_check;
+        }
       } catch {
         /* a payload this relay cannot read approves nothing */
       }

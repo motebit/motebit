@@ -10,6 +10,10 @@
  *   - `sweepExpiredKeyTransfers` (expired OR denied), wired into the
  *     task-cleanup loop in index.ts.
  *   - migration v62 clears the history.
+ *   - "cleared" keeps only the public `identity_pubkey_check`, by allowlist
+ *     (the census reads it), and a cleared payload is no transfer to
+ *     `/status` or `/update-key`.
+ *   - the sweep runs first in the task-cleanup tick, in its own guard.
  * Regression guards (over-containment): the honest flow still completes, the
  * sweep keeps a live payload, `GET /pairing/:id` never returns the payload.
  *
@@ -43,6 +47,10 @@ const RED = {
   migration: `${D} migration v62 clears historical expired, denied and finished payloads and keeps a live one`,
   honest: `${D} the honest flow still completes: claim → approve → status → decrypt → update-key`,
   loop: `${LOOP_D} a payload is cleared by the loop once its window ends`,
+  isolation: `${LOOP_D} the sweep still runs when another step of the tick throws`,
+  census: `${D} the identity-authority census still sees a paired device's transferred key as legitimate_legacy after the sweep`,
+  allowlist: `${D} the cleared row holds no key other than identity_pubkey_check, whatever the payload carried`,
+  clearedNoTransfer: `${D} a cleared row is no transfer: status serves no key_transfer and update-key writes nothing`,
 };
 
 const EXPIRED_THROW = `    if (isExpired(session, Date.now())) {
@@ -51,7 +59,23 @@ const EXPIRED_THROW = `    if (isExpired(session, Date.now())) {
 `;
 
 const SWEEP_WHERE =
-  "WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? OR status = 'denied')`,\n    )\n    .run(now).changes;";
+  "WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? OR status = 'denied')\n         AND key_transfer_payload IS NOT (${CLEARED_KEY_TRANSFER})`,";
+
+const CLEARED_THEN =
+  "THEN json_object('identity_pubkey_check', json_extract(key_transfer_payload, '$.identity_pubkey_check'))";
+
+const SWEEP_BLOCK = `    // Pairing key transfers: the encrypted identity seed of an expired or
+    // denied session is cleared (pairing.ts, "Key-transfer retention").
+    // First, and in its own guard: a throw from any later step of this tick
+    // must not stop it, and a failure here must not starve them.
+    try {
+      sweepExpiredKeyTransfers(moteDb.db, now);
+    } catch (err: unknown) {
+      logger.warn("pairing.key_transfer_sweep_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+`;
 
 const entry = (name: string, red: string, file: string, from: string, to: string): TamperEntry => ({
   name,
@@ -106,7 +130,7 @@ ${EXPIRED_THROW}    if ((session.status as string) !== "approved") {`,
     "/deny leaves the payload",
     RED.deny,
     PAIRING,
-    "SET status = 'denied', key_transfer_payload = NULL WHERE pairing_id = ?",
+    "SET status = 'denied', key_transfer_payload = ${CLEARED_KEY_TRANSFER} WHERE pairing_id = ?",
     "SET status = 'denied' WHERE pairing_id = ?",
   ),
   entry(
@@ -137,6 +161,48 @@ ${EXPIRED_THROW}    if ((session.status as string) !== "approved") {`,
     "         WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? OR status = 'denied')`,\n      ).run(Date.now());",
     "         WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? AND 0)`,\n      ).run(Date.now());",
   ),
+  entry(
+    "clearing nulls the whole payload (the census loses the public check)",
+    RED.census,
+    PAIRING,
+    CLEARED_THEN,
+    "THEN NULL",
+  ),
+  entry(
+    "clearing keeps encrypted_seed",
+    RED.allowlist,
+    PAIRING,
+    CLEARED_THEN,
+    "THEN json_object('identity_pubkey_check', json_extract(key_transfer_payload, '$.identity_pubkey_check'), 'encrypted_seed', json_extract(key_transfer_payload, '$.encrypted_seed'))",
+  ),
+  entry(
+    "/status serves a cleared payload as a transfer",
+    RED.clearedNoTransfer,
+    PAIRING,
+    "if (isLiveTransfer(kt)) result.key_transfer = kt;",
+    "result.key_transfer = kt;",
+  ),
+  entry(
+    "/update-key completes a cleared payload",
+    RED.clearedNoTransfer,
+    PAIRING,
+    'if (isLiveTransfer(kt) && typeof kt.identity_pubkey_check === "string") {',
+    'if (typeof kt.identity_pubkey_check === "string") {',
+  ),
+  {
+    name: "the sweep runs after the auth-event sweep, unguarded (a throw there stops it)",
+    edits: [
+      { file: INDEX, from: SWEEP_BLOCK, to: "" },
+      {
+        file: INDEX,
+        from: "    authEvents.sweep(now);\n",
+        to: "    authEvents.sweep(now);\n    sweepExpiredKeyTransfers(moteDb.db, now);\n",
+      },
+    ],
+    pkg: PKG,
+    test: TEST,
+    red: RED.isolation,
+  },
   // --- regression guards: over-containment must be caught too ---
   entry(
     "over-reach: approval closes the window at once (honest flow breaks)",

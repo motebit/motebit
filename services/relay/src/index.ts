@@ -1494,15 +1494,10 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
   };
   const taskCleanupInterval = superviseInterval(loopSupervisor, "task-cleanup", 60_000, () => {
     const now = Date.now();
-    // Mark, then expire, tasks past their TTL, and release stale
-    // allocation holds (sweepTaskLifecycle above).
-    sweepTaskLifecycle(now);
-    // Auth-event record: 30-day rolling window (auth-events.ts).
-    authEvents.sweep(now);
     // Pairing key transfers: the encrypted identity seed of an expired or
     // denied session is cleared (pairing.ts, "Key-transfer retention").
-    // Guarded like the roster sweep below: a failure here must not starve
-    // the queue eviction and janitor that follow.
+    // First, and in its own guard: a throw from any later step of this tick
+    // must not stop it, and a failure here must not starve them.
     try {
       sweepExpiredKeyTransfers(moteDb.db, now);
     } catch (err: unknown) {
@@ -1510,6 +1505,11 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
         error: err instanceof Error ? err.message : String(err),
       });
     }
+    // Mark, then expire, tasks past their TTL, and release stale
+    // allocation holds (sweepTaskLifecycle above).
+    sweepTaskLifecycle(now);
+    // Auth-event record: 30-day rolling window (auth-events.ts).
+    authEvents.sweep(now);
     // Machine roster liveness, every five minutes: refresh the one
     // overwritten last-seen value for bound host sockets open right now,
     // then sweep rows unseen for 90 days that have no open host socket.

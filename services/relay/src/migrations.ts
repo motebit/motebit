@@ -2852,8 +2852,15 @@ export const relayMigrations: Migration[] = [
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pairing_sessions'")
         .get();
       if (has === undefined) return;
+      // Cleared by ALLOWLIST: only the public `identity_pubkey_check` stays
+      // (the identity-authority census reads it to recognise a paired
+      // device's key); the encrypted seed and every other field go. A row
+      // with no check, or one that is not JSON, becomes NULL.
+      const cleared = `CASE WHEN json_valid(key_transfer_payload) AND json_type(key_transfer_payload, '$.identity_pubkey_check') = 'text'
+        THEN json_object('identity_pubkey_check', json_extract(key_transfer_payload, '$.identity_pubkey_check'))
+        ELSE NULL END`;
       db.prepare(
-        `UPDATE pairing_sessions SET key_transfer_payload = NULL
+        `UPDATE pairing_sessions SET key_transfer_payload = ${cleared}
          WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? OR status = 'denied')`,
       ).run(Date.now());
     },

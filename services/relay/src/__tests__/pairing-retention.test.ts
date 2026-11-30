@@ -35,6 +35,8 @@ import type { KeyTransferPayload } from "@motebit/protocol";
 import { AUTH_HEADER, createTestRelay } from "./test-helpers.js";
 import { sweepExpiredKeyTransfers } from "../pairing.js";
 import { relayMigrations } from "../migrations.js";
+import { measureIdentityAuthority } from "../identity-authority-census.js";
+import { deriveSovereignMotebitId } from "@motebit/crypto";
 
 const MIN = 60 * 1000;
 const JSON_HEADERS = { "Content-Type": "application/json" };
@@ -148,6 +150,12 @@ function storedPayload(relay: SyncRelay, pairingId: string): unknown {
   return row?.key_transfer_payload;
 }
 
+/** The stored payload parsed, or null. */
+function parsedPayload(relay: SyncRelay, pairingId: string): Record<string, unknown> | null {
+  const p = storedPayload(relay, pairingId);
+  return typeof p === "string" ? (JSON.parse(p) as Record<string, unknown>) : null;
+}
+
 function updateKey(relay: SyncRelay, pairingId: string, publicKey: string): Promise<Response> {
   return Promise.resolve(
     relay.app.request(`/pairing/${pairingId}/update-key`, {
@@ -255,7 +263,28 @@ describe("pairing key-transfer retention", () => {
       headers: a.auth,
     });
     expect(res.status).toBe(200);
-    expect(storedPayload(relay, pairingId)).toBeNull();
+    // Cleared by allowlist: only the public identity key check remains.
+    expect(parsedPayload(relay, pairingId)).toEqual({ identity_pubkey_check: a.publicKeyHex });
+  });
+
+  it("a cleared row is no transfer: status serves no key_transfer and update-key writes nothing", async () => {
+    const a = await deviceA(relay);
+    const { pairingId } = await approvedSession(relay, a);
+    expect(
+      (await relay.app.request(`/pairing/${pairingId}/deny`, { method: "POST", headers: a.auth }))
+        .status,
+    ).toBe(200);
+    // Force the row back to approved inside its window: only the cleared
+    // payload now separates it from a live transfer.
+    relay.moteDb.db
+      .prepare("UPDATE pairing_sessions SET status = 'approved' WHERE pairing_id = ?")
+      .run(pairingId);
+    const statusRes = await relay.app.request(`/pairing/${pairingId}/status`);
+    expect(statusRes.status).toBe(200);
+    const body = (await statusRes.json()) as Record<string, unknown>;
+    expect(body.status).toBe("approved");
+    expect(body.key_transfer).toBeUndefined();
+    expect((await updateKey(relay, pairingId, a.publicKeyHex)).status).toBe(403);
   });
 
   it("GET /pairing/:id never returns the key-transfer payload", async () => {
@@ -284,9 +313,72 @@ describe("pairing key-transfer retention", () => {
       denied.pairingId,
     );
     expect(sweepExpiredKeyTransfers(db, Date.now())).toBe(2);
-    expect(storedPayload(relay, expired.pairingId)).toBeNull();
-    expect(storedPayload(relay, denied.pairingId)).toBeNull();
-    expect(storedPayload(relay, live.pairingId)).not.toBeNull();
+    const cleared = { identity_pubkey_check: a.publicKeyHex };
+    expect(parsedPayload(relay, expired.pairingId)).toEqual(cleared);
+    expect(parsedPayload(relay, denied.pairingId)).toEqual(cleared);
+    expect(parsedPayload(relay, live.pairingId)?.encrypted_seed).toBe("c".repeat(96));
+    // A cleared row is not rewritten on the next tick.
+    expect(sweepExpiredKeyTransfers(db, Date.now())).toBe(0);
+  });
+
+  it("the cleared row holds no key other than identity_pubkey_check, whatever the payload carried", async () => {
+    const a = await deviceA(relay);
+    const { pairingId } = await initiateAndClaim(relay, a);
+    const transfer = {
+      ...opaqueTransfer(a),
+      encrypted_succession: "f".repeat(80),
+      succession_nonce: "1".repeat(24),
+      succession_tag: "2".repeat(32),
+      a_future_secret_field: "9".repeat(64),
+    };
+    expect((await approve(relay, a, pairingId, transfer)).status).toBe(200);
+    const db = relay.moteDb.db;
+    db.prepare("UPDATE pairing_sessions SET expires_at = ? WHERE pairing_id = ?").run(
+      Date.now() - 1,
+      pairingId,
+    );
+    sweepExpiredKeyTransfers(db, Date.now());
+    const p = parsedPayload(relay, pairingId);
+    expect(Object.keys(p ?? {})).toEqual(["identity_pubkey_check"]);
+    expect(p?.identity_pubkey_check).toBe(a.publicKeyHex);
+    expect(String(storedPayload(relay, pairingId))).not.toContain("c".repeat(96));
+  });
+
+  it("the identity-authority census still sees a paired device's transferred key as legitimate_legacy after the sweep", async () => {
+    const db = relay.moteDb.db;
+    const hex = async (): Promise<string> => bytesToHex((await generateKeypair()).publicKey);
+    // A sovereign identity whose current key is k0; a paired device row holds
+    // the key an earlier pairing transferred — not current, not on lineage.
+    const k0 = await hex();
+    const id = await deriveSovereignMotebitId(k0);
+    db.prepare(
+      "INSERT INTO identity_keys (motebit_id, public_key, guardian_public_key, source, first_seen, updated_at) VALUES (?, ?, NULL, 'register-self', 1, 1)",
+    ).run(id, k0);
+    const transferred = await hex();
+    const claimKey = await hex();
+    const deviceId = `dev-${crypto.randomUUID()}`;
+    db.prepare(
+      "INSERT INTO devices (device_id, motebit_id, device_token, public_key, registered_at) VALUES (?, ?, ?, ?, 1000)",
+    ).run(deviceId, id, `tok-${deviceId}`, transferred);
+    const pairingId = crypto.randomUUID();
+    db.prepare(
+      `INSERT INTO pairing_sessions (pairing_id, motebit_id, initiator_device_id, pairing_code, status, claiming_public_key, approved_device_id, key_transfer_payload, created_at, expires_at)
+       VALUES (?, ?, 'initiator', ?, 'approved', ?, ?, ?, 1, 2)`,
+    ).run(
+      pairingId,
+      id,
+      `code-${pairingId}`,
+      claimKey,
+      deviceId,
+      JSON.stringify({ encrypted_seed: "c".repeat(96), identity_pubkey_check: transferred }),
+    );
+    const bucket = async (): Promise<string | undefined> =>
+      (await measureIdentityAuthority(db)).q1_planted_device_rows.rows.find(
+        (r) => r.device_id === deviceId,
+      )?.bucket;
+    expect(await bucket()).toBe("legitimate_legacy");
+    expect(sweepExpiredKeyTransfers(db, Date.now())).toBe(1);
+    expect(await bucket()).toBe("legitimate_legacy");
   });
 
   it("migration v62 clears historical expired, denied and finished payloads and keeps a live one", async () => {
@@ -303,10 +395,15 @@ describe("pairing key-transfer retention", () => {
     insert.run("h-live", "HLIV22", "approved", payload, now, now + 5 * MIN);
     const v62 = relayMigrations.find((m) => m.version === 62);
     expect(v62?.name).toBe("pairing_key_transfer_retention");
+    insert.run("h-nocheck", "HNOC22", "denied", '{"encrypted_seed":"cc"}', now, now + 5 * MIN);
+    insert.run("h-badjson", "HBAD22", "denied", "not json", now, now + 5 * MIN);
     v62!.up(db);
-    expect(storedPayload(relay, "h-finished")).toBeNull();
-    expect(storedPayload(relay, "h-expired")).toBeNull();
-    expect(storedPayload(relay, "h-denied")).toBeNull();
+    const cleared = { identity_pubkey_check: "f" };
+    expect(parsedPayload(relay, "h-finished")).toEqual(cleared);
+    expect(parsedPayload(relay, "h-expired")).toEqual(cleared);
+    expect(parsedPayload(relay, "h-denied")).toEqual(cleared);
+    expect(storedPayload(relay, "h-nocheck")).toBeNull();
+    expect(storedPayload(relay, "h-badjson")).toBeNull();
     expect(storedPayload(relay, "h-live")).toBe(payload);
   });
 
@@ -371,6 +468,16 @@ describe("pairing key-transfer retention through the task-cleanup loop", () => {
     expect(storedPayload(relay, pairingId)).not.toBeNull();
     vi.setSystemTime(Date.now() + 6 * MIN);
     await vi.advanceTimersByTimeAsync(61_000);
-    expect(storedPayload(relay, pairingId)).toBeNull();
+    expect(parsedPayload(relay, pairingId)).toEqual({ identity_pubkey_check: a.publicKeyHex });
+  });
+
+  it("the sweep still runs when another step of the tick throws", async () => {
+    const a = await deviceA(relay);
+    const { pairingId } = await approvedSession(relay, a);
+    // Every later tick's auth-event sweep now throws (its table is gone).
+    relay.moteDb.db.exec("DROP TABLE relay_auth_events");
+    vi.setSystemTime(Date.now() + 6 * MIN);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(parsedPayload(relay, pairingId)).toEqual({ identity_pubkey_check: a.publicKeyHex });
   });
 });
