@@ -579,7 +579,7 @@ const TAMPERS: TamperEntry[] = [
   ),
   doors(
     "drop the price clause (an all-free tie refuses)",
-    `${C2} control: an all-free tie is not refused by the selector (no money on it)`,
+    `${TAP} K3: a free tie at a seedless door (tap) is not worker_selection_required`,
     [{ file: RT, from: TIE_PRICE, to: "        (true as boolean)" }],
   ),
   doors(
