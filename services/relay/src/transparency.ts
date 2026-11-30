@@ -167,15 +167,17 @@ export const DECLARATION_CONTENT = {
         "sync_conversations",
         "sync_conversation_messages",
         "memory_nodes",
+        "deleted_memory_nodes",
       ],
       observable: [
         "synced event-log entries, including memory_formed payloads at sensitivity none/personal — content above that ceiling is replaced with [REDACTED] at ingress, before any write (services/relay/src/redaction.ts; historical rows scrubbed by migration v34)",
         "the relay's per-identity ingest sequence for each stored event (seq, event_id, motebit_id — no content), and each identity's sequence counter (motebit_id, last seq assigned): the pull cursor devices sync by, counted per identity so no identity's cursor reveals another's write volume or timing; a seq row is written with its event and deleted with it, the counter only ever increases (migration v46, services/relay/src/event-seq.ts)",
         "conversation titles, summaries, and message content synced for multi-device continuity — protected by the agent-side outbound sensitivity gate, and stored as opaque ciphertext when the client enables end-to-end encrypted sync",
         "memory node projections for cross-device restore, subject to the same sensitivity ceiling",
+        "for every memory node a synced DeleteRequested deleted: the motebit_id and the node_id only (no content, no timestamp) — a tombstone, so an event naming that node that arrives later (a re-push, a replay after compaction) is stored with its content redacted (packages/event-log deleted-memory.ts, persistence migration v56)",
       ],
       retention_window:
-        "while the motebit's sync data is active; memory content above the none/personal sensitivity ceiling is never stored (ingress-redacted before write); a synced DeleteRequested for a memory node erases that node's stored memory_formed content from the relay's event store (deletion propagation — services/relay/src/deletion-propagation.ts); clients MAY end-to-end encrypt event payloads, in which case the relay stores ciphertext only and erasure is the client-side key lifecycle",
+        "while the motebit's sync data is active; memory content above the none/personal sensitivity ceiling is never stored (ingress-redacted before write); a synced DeleteRequested for a memory node logically redacts that node's stored memory_formed content and the memory_consolidated reasons that name it from the relay's event store (deletion propagation — services/relay/src/deletion-propagation.ts; the database file's freed pages are not claimed erased); the deleted-node tombstones (motebit_id, node_id) are kept indefinitely — compaction and horizon truncation never remove them, and there is no sweep; clients MAY end-to-end encrypt event payloads, in which case the relay stores ciphertext only and erasure is the client-side key lifecycle",
       enforcement:
         "three layers — agent-boundary gating in packages/privacy-layer, relay ingress redaction in services/relay/src/redaction.ts (applied on both the HTTP and WebSocket sync push paths before eventStore.append), and optional client-side E2E encryption in packages/sync-engine",
     },
