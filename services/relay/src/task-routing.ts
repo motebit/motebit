@@ -2071,7 +2071,9 @@ export function receiptRelayTaskId(receipt: {
  *     lend it its hires.
  *
  * So a NON-SOVEREIGN delegator counts 0 for every issuer: an honest legacy-id
- * issuer loses its credential weight until arc A3 (paid, verified hires only).
+ * issuer loses its credential weight in relay ranking — not restored by any
+ * planned arc: relay-side ranking remains advisory for third parties;
+ * motebit's own clients stop reading it under arc A3 (caller-side).
  *
  * Blind spots (each UNDER-counts, so the credential weighs less, never more):
  * a task this relay executed for a PEER relay's submitter (a free one writes
@@ -2086,7 +2088,9 @@ export function receiptRelayTaskId(receipt: {
  * bootstrap-only sovereign id, a rotated identity), and a credential signed by
  * any key but that genesis key.
  *
- * Not a blind spot but the limit of containment (arc A3 closes it): free hires
+ * Not a blind spot but the limit of containment, and not closed by any planned
+ * arc (relay-side ranking remains advisory for third parties; motebit's own
+ * clients stop reading it under arc A3, caller-side): free hires
  * ARE real hires and count, and the number of issuers is unbounded, so a sybil
  * can still buy weight with zero-cost tasks from several sovereign identities;
  * per issuer it is bounded by one credential and the saturation constant.
