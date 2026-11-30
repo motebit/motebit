@@ -5669,7 +5669,7 @@ export const CORPUS_INDEX: CorpusIndex = {
       source: "THE_SOVEREIGN_INTERIOR.md",
       title: "5.4 — Deletion as Surface Healing",
       content:
-        "When information is removed from the interior — a memory deleted, a record purged — the boundary heals. The surface tension closes the opening through which the information was extracted. The deletion certificate — the record's id, the time, and the reason, signed — is the scar. It names what was removed without carrying it, not even as a hash: the signed record that the surface was opened and the deletion ran. It records the operation, not the disappearance of every copy.\n\nDeletion is not forgetting. Forgetting is thermodynamic decay (§III.3.2) — natural, passive, energy-driven. Deletion is surgical — an active operation that removes a specific structure from the interior and certifies the removal. The distinction matters: you cannot undo a deletion (the certificate is the record), but you can re-learn what was forgotten (the memory can be re-deposited through new interaction).\n\n---",
+        "When information is removed from the interior — a memory deleted, a record purged — the boundary heals. The surface tension closes the opening through which the information was extracted. The deletion certificate — the record's id, its sensitivity, the time, and the reason, signed — is the scar. It names what was removed without carrying it, not even as a hash: the signed record that the surface was opened and the deletion ran. It records the operation, not the disappearance of every copy.\n\nDeletion is not forgetting. Forgetting is thermodynamic decay (§III.3.2) — natural, passive, energy-driven. Deletion is surgical — an active operation that removes a specific structure from the interior and certifies the removal. The distinction matters: you cannot undo a deletion (the certificate is the record), but you can re-learn what was forgotten (the memory can be re-deposited through new interaction).\n\n---",
       termFrequencies: {
         "2": 1,
         "3": 1,
@@ -5692,6 +5692,7 @@ export const CORPUS_INDEX: CorpusIndex = {
         certificate: 2,
         s: 1,
         id: 1,
+        sensitivity: 1,
         time: 1,
         reason: 1,
         signed: 2,
@@ -5734,7 +5735,7 @@ export const CORPUS_INDEX: CorpusIndex = {
         new: 1,
         interaction: 1,
       },
-      length: 80,
+      length: 81,
     },
     {
       id: "THE_SOVEREIGN_INTERIOR.md#6-1-intelligence-as-nutrient",
@@ -7352,7 +7353,7 @@ export const CORPUS_INDEX: CorpusIndex = {
     gate: 8,
     fail: 11,
     closed: 12,
-    sensitivity: 10,
+    sensitivity: 11,
     aware: 2,
     operator: 12,
     controlled: 1,
@@ -9504,8 +9505,8 @@ export const CORPUS_INDEX: CorpusIndex = {
     ensuring: 1,
     commodity: 1,
   },
-  averageLength: 96.96703296703296,
+  averageLength: 96.97802197802197,
   totalDocuments: 91,
-  sourceHash: "654d89f49d0ff12d26457f00c80652b57bc956c0e5806b2d982415b476447fb6",
-  generatedAt: "sha256:654d89f49d0ff12d",
+  sourceHash: "83da138dd9861d717040371e6841a644d100a2b56780d78654252bdebbe65882",
+  generatedAt: "sha256:83da138dd9861d71",
 };
