@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi, onTestFinished } from "vitest";
 import {
   MotebitRuntime,
   NullRenderer,
@@ -7,6 +7,7 @@ import {
 } from "../index";
 import type { PlatformAdapters } from "../index";
 import { AgentTrustLevel } from "@motebit/sdk";
+import { trustLevelToScore } from "@motebit/protocol";
 import type { CredentialStoreAdapter, StoredCredential } from "@motebit/sdk";
 
 function createAdaptersWithTrust(): {
@@ -264,6 +265,10 @@ describe("MotebitRuntime bumpTrustFromReceipt", () => {
   });
 
   it("credential-blended trust affects graph edge weight", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-11-30T12:00:00.000Z") });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const keys = await (async () => {
       const { generateKeypair } = await import("@motebit/encryption");
       return generateKeypair();
@@ -291,11 +296,42 @@ describe("MotebitRuntime bumpTrustFromReceipt", () => {
     expect(snapshot.nodes.length).toBeGreaterThanOrEqual(2);
     const edge = snapshot.edges.find((e) => e.to === "remote-1");
     expect(edge).toBeDefined();
-    // Trust should be at least the static routing score of the level. Three
-    // receipts leave the row at FirstContact, which routes as Unknown (0.1 —
-    // containment under arc A's default-deny); the credentials blend upward
-    // from there.
-    expect(edge!.weight.trust).toBeGreaterThanOrEqual(0.1);
+    // Exact: the one-pass blend (agent-graph.ts aggregateAndBlend) over the
+    // three issued credentials, starting from the static routing score of the
+    // level. Three receipts leave the row at FirstContact, which routes as
+    // Unknown (0.1 — containment under arc A's default-deny). The issuer is
+    // this runtime, which has no trust row of its own ⇒ issuer weight 0.1.
+    // Date is frozen, so every credential's age is 0 and freshness is 1.
+    const staticTrust = trustLevelToScore(AgentTrustLevel.Unknown);
+    const issuerTrust = trustLevelToScore(AgentTrustLevel.Unknown);
+    let wSum = 0;
+    let wSuccessRate = 0;
+    let wTrustScore = 0;
+    const issuers = new Set<string>();
+    for (const vc of repCreds) {
+      const subject = vc.credentialSubject as unknown as {
+        success_rate: number;
+        trust_score: number;
+        task_count?: number;
+        sample_size?: number;
+      };
+      const issuedAt = vc.validFrom ? new Date(vc.validFrom).getTime() : 0;
+      const age = Math.max(0, Date.now() - issuedAt);
+      const freshness = Math.exp((-age * Math.LN2) / (24 * 60 * 60 * 1000));
+      const taskCount = subject.task_count ?? subject.sample_size ?? 1;
+      const confidence = Math.min(taskCount, 50) / 50;
+      const w = issuerTrust * freshness * confidence;
+      wSum += w;
+      wSuccessRate += w * subject.success_rate;
+      wTrustScore += w * subject.trust_score;
+      issuers.add(vc.issuer as string);
+    }
+    const blend = 0.5 * (Math.min(issuers.size, 5) / 5) * (Math.min(wSum, 3) / 3);
+    const credTrust = (wSuccessRate / wSum) * 0.7 + (wTrustScore / wSum) * 0.3;
+    const expected = staticTrust * (1 - blend) + credTrust * blend;
+    expect(edge!.weight.trust).toBe(expected);
+    // Sanity: the credentials did blend upward from the Unknown static trust.
+    expect(expected).toBeGreaterThan(staticTrust);
   });
 
   // INVARIANT — direct-witness-only trust writes (anti delegation-laundering).

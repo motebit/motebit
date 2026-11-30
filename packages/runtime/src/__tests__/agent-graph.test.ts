@@ -100,7 +100,7 @@ describe("AgentGraphManager.addReceiptEdges — async store + latency wiring", (
     );
     expect(firstContactEdge).toBeDefined();
     const firstContactScore = trustLevelToScore(AgentTrustLevel.Unknown);
-    expect(firstContactEdge!.weight.trust).toBeCloseTo(firstContactScore, 5);
+    expect(firstContactEdge!.weight.trust).toBe(firstContactScore);
   });
 
   it("falls back to 0.1 for unknown agents (not in the trust store)", async () => {
@@ -202,7 +202,7 @@ describe("AgentGraphManager.addReceiptEdges — async store + latency wiring", (
     expect(topEdge!.weight.trust).toBeCloseTo(trustLevelToScore(AgentTrustLevel.Trusted), 5);
     expect(midEdge!.weight.trust).toBeCloseTo(trustLevelToScore(AgentTrustLevel.Verified), 5);
     // FirstContact routes as Unknown (default-deny containment).
-    expect(leafEdge!.weight.trust).toBeCloseTo(trustLevelToScore(AgentTrustLevel.Unknown), 5);
+    expect(leafEdge!.weight.trust).toBe(trustLevelToScore(AgentTrustLevel.Unknown));
   });
 
   it("handles a null trust store and null latency store gracefully", async () => {

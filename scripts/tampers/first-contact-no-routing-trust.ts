@@ -161,6 +161,46 @@ const TAMPERS: TamperEntry[] = [
     test: TEST,
     red: `${G_D} a credentialed FirstContact subject blends from the Unknown static trust`,
   },
+  // ── The pre-existing tests whose expected value this change moved (exact) ──
+  {
+    name: "credential-blend static trust at 0.3 (exact blend in agent-trust.test.ts)",
+    edits: [
+      {
+        file: GRAPH,
+        from: "const staticTrust = routingTrustScore(record.trust_level);",
+        to: `const staticTrust = ${firstContactAt03("record.trust_level")};`,
+      },
+    ],
+    pkg: RUNTIME,
+    test: "src/__tests__/agent-trust.test.ts",
+    red: "MotebitRuntime bumpTrustFromReceipt credential-blended trust affects graph edge weight",
+  },
+  {
+    name: "receipt-edge trust map at 0.3 (exact leaf edge in agent-graph.test.ts)",
+    edits: [
+      {
+        file: GRAPH,
+        from: "trustMap.set(id, routingTrustScore(rec?.trust_level));",
+        to: `trustMap.set(id, ${firstContactAt03("rec?.trust_level")});`,
+      },
+    ],
+    pkg: RUNTIME,
+    test: "src/__tests__/agent-graph.test.ts",
+    red: "AgentGraphManager.addReceiptEdges — async store + latency wiring walks the entire receipt tree to pre-fetch trust + latency in one pass",
+  },
+  {
+    name: "receipt-edge trust map at 0.3 (exact sub-delegation edge in agent-graph.test.ts)",
+    edits: [
+      {
+        file: GRAPH,
+        from: "trustMap.set(id, routingTrustScore(rec?.trust_level));",
+        to: `trustMap.set(id, ${firstContactAt03("rec?.trust_level")});`,
+      },
+    ],
+    pkg: RUNTIME,
+    test: "src/__tests__/agent-graph.test.ts",
+    red: "AgentGraphManager.addReceiptEdges — async store + latency wiring uses real trust scores from an async store (not the 0.1 fallback)",
+  },
   // ── Guards: the containment must not flatten earned / owner-set levels ──
   {
     name: "guard: routingTrustScore flattens every level to Unknown (semiring)",
