@@ -843,8 +843,7 @@ export class SqliteMemoryStorage implements MemoryStorageAdapter {
 
   async eraseNode(nodeId: string): Promise<void> {
     // Atomic: erase the node row and every edge referencing it.
-    // mutable_pruning cert (decision 7) attests this erase ran, not
-    // that the bytes are physically unrecoverable.
+    // mutable_pruning cert (decision 7) attests this erase ran, not physical erasure.
     this.db.transaction(() => {
       this.db
         .prepare(`DELETE FROM memory_edges WHERE source_id = ? OR target_id = ?`)
