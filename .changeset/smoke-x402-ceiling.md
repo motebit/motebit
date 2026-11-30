@@ -6,6 +6,6 @@
 
 Now a policy registered on the x402 client keeps a requirement only when it is x402 v2, scheme `exact`, on the smoke's own network and USDC contract, EIP-3009 (no permit2 or EIP-2612), with an `amount` of decimal digits at most 10526 atomic USDC ($0.010526: the relay's gross-up of the $0.01 listing at the default 5% fee, computed in integers), and an integer `maxTimeoutSeconds` in (0, 600]. A 402 that declares any extensions is refused. A relay charging more than the default fee is refused too; that is intended.
 
-The ceiling is per run, not a wallet limit. Nothing aggregates across runs, so N runs can pay N times.
+The ceiling is per run, not a wallet limit. Nothing aggregates across runs, so N runs can pay N times. The 402's `payTo` is still the relay's word; the ceiling bounds that loss to $0.010526 per run.
 
 Failures now say which of three things happened: the smoke refused the 402 ("Nothing was signed"), the request failed before any payment was created ("Nothing was signed"), or an authorization WAS signed. The last report names the payer, nonce and expiry, says not to rerun before it expires, and points to the onchain `authorizationState` as the truth. Before this change, a failure after signing did not say that money might have moved, which invited a rerun that paid twice.

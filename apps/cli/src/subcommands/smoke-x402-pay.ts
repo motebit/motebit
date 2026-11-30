@@ -17,7 +17,7 @@
  */
 
 import * as crypto from "node:crypto";
-import { PLATFORM_FEE_RATE } from "@motebit/sdk";
+import { PLATFORM_FEE_RATE, toMicro } from "@motebit/sdk";
 import type { registerExactEvmScheme as RegisterExactEvmScheme } from "@x402/evm/exact/client";
 
 // ---------------------------------------------------------------------------
@@ -32,8 +32,10 @@ export const SMOKE_UNIT_COST_MICRO = 10_000n;
 
 /** The protocol's DEFAULT platform fee, in parts per million (50_000n). A
  *  relay charging more is refused by the smoke — fail-closed by design; the
- *  402's own `platform_fee_rate` is the relay's word and is never read. */
-export const SMOKE_FEE_PPM = BigInt(Math.round(PLATFORM_FEE_RATE * 1_000_000));
+ *  402's own `platform_fee_rate` is the relay's word and is never read.
+ *  `toMicro` is `Math.round(x * 1_000_000)` — the canonical converter
+ *  (check-money-boundary), here scaling a rate to parts per million. */
+export const SMOKE_FEE_PPM = BigInt(toMicro(PLATFORM_FEE_RATE));
 
 /**
  * The relay's gross for a net, in integers: the relay computes
