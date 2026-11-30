@@ -8,7 +8,7 @@
 
 import type { CandidateProfile, TaskRequirements } from "@motebit/market";
 import { aggregateCredentialReputation, aggregateHardwareAttestation } from "@motebit/market";
-import type { ReputationVC, TrustVC } from "@motebit/market";
+import type { ObservedTaskCount, ReputationVC, TrustVC } from "@motebit/market";
 import type {
   CapabilityPrice,
   AgentTrustRecord,
@@ -47,7 +47,7 @@ import type { CircuitBreakerConfig, CircuitBreakerState } from "@motebit/circuit
 import { createLogger } from "./logger.js";
 import { UNSETTLED_CLAIM_IN_ARCHIVE, UNSETTLED_CLAIM_IN_QUEUE } from "./task-queue.js";
 import { ON_SHELF, ON_SHELF_PREDICATE } from "./registry-delist.js";
-import { verificationKeyFor } from "./identity-keys.js";
+import { identityKey, verificationKeyFor } from "./identity-keys.js";
 import {
   readBoundReputationCredentialsForRouting,
   readBoundTrustCredentialsForRouting,
@@ -415,7 +415,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
             .filter((vc): vc is ReputationVC => vc != null);
           if (vcs.length > 0) {
             credential_reputation =
-              aggregateCredentialReputation(vcs, getIssuerTrust, { checkRevoked }) ?? undefined;
+              containedReputation(db, mid, vcs, getIssuerTrust, checkRevoked) ?? undefined;
           }
         }
       } catch {
@@ -444,7 +444,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
             .filter((vc): vc is TrustVC => vc != null);
           if (vcs.length > 0) {
             hardware_attestation_aggregate =
-              aggregateHardwareAttestation(vcs, getIssuerTrust, { checkRevoked }) ?? undefined;
+              containedHardwareAttestation(db, mid, vcs, getIssuerTrust, checkRevoked) ?? undefined;
           }
         }
       } catch {
@@ -2019,4 +2019,187 @@ export function receiptRelayTaskId(receipt: {
   const r = receipt.relay_task_id;
   if (typeof r === "string" && r !== "") return r;
   return typeof receipt.task_id === "string" ? receipt.task_id : "";
+}
+
+/**
+ * `N_observed` for the credential-weight CONTAINMENT (2026-11-30; not the
+ * end-game — the reputation redesign is arc A): for each reputation
+ * credential's issuer, how many of `subjectMotebitId`'s tasks THIS relay saw
+ * that issuer hire the subject for. `aggregateCredentialReputation`
+ * (`@motebit/market`) caps the credential's claimed `task_count` at this
+ * number and drops an issuer whose count is 0, so a credential never
+ * determines its own weight.
+ *
+ * The join, from records the relay already holds and never prunes:
+ *   - `relay_receipts` at depth 0 signed by the subject — the answers this
+ *     relay admitted (a row at any other depth is a nested copy out of
+ *     ANOTHER task's tree, archived unverified, and never counts);
+ *   - joined on `task_id` to the task's ONE `relay_settlements` row (the
+ *     table guards allow one per task, for exactly the claimed receipt —
+ *     `receipt_signature`, NULL on rows written before that column). The
+ *     row's `delegator_id` is the submitter only where THIS relay
+ *     authenticated it, so a row counts only when:
+ *       - it is a relay-custody row (`settlement_mode` 'relay'): written only
+ *         for a task this relay admitted itself (tasks.ts: the executor of a
+ *         peer's forward writes none — `!isP2pTask && !isFederatedExecutor`),
+ *         and the submit door is always authenticated (middleware.ts
+ *         `dualAuth`), so `delegator_id` is the verified token's identity or
+ *         the operator's own assertion under the master token; or
+ *       - it is a P2P row whose payment the verifier CONFIRMED on chain
+ *         (`payment_verification_status` 'verified', p2p-verifier.ts
+ *         `markVerified` — both legs found, never the payer) AND whose proof
+ *         claim (`relay_p2p_proof_claims`, same tx, same task) records
+ *         `submitter_verified = 1` for that same `delegator_id`: the
+ *         submitter proved by a signed token on this relay, which admission
+ *         also binds the proof's PAYER to (tasks.ts, #918 round 2: the
+ *         transaction's payer must be an address the verified key derives).
+ *         A peer's forward records its asserted `submitted_by` with
+ *         `submitter_verified = 0` (federation-callbacks.ts) and a pending or
+ *         failed payment proves nothing, so neither counts.
+ *   - the issuer's did:key resolves to a delegator ONLY through a SOVEREIGN
+ *     binding: the key is the delegator's holder key AND that holder was
+ *     recorded by E-sov (source `register` / `register-self`) — the write that
+ *     checks the motebit_id IS the sovereign commitment to the key
+ *     (`deriveSovereignMotebitId`) and that the request proved possession. Such
+ *     a key is bound to the id for good, so it was bound when every one of the
+ *     delegator's hires was admitted. Nothing else links a key to a delegator:
+ *     the relay does not record the key that verified a submission's token,
+ *     and a registry or device-row key (written by `/agents/bootstrap` or
+ *     `/agents/register` with no proof of possession), a key supplied later,
+ *     or a rotated-to key establishes neither the identity binding nor the
+ *     historical attribution — a hirer could plant a third party's key and
+ *     lend it its hires.
+ *
+ * So a NON-SOVEREIGN delegator counts 0 for every issuer: an honest legacy-id
+ * issuer loses its credential weight in relay ranking — not restored by any
+ * planned arc: relay-side ranking remains advisory for third parties;
+ * motebit's own clients stop reading it under arc A3 (caller-side).
+ *
+ * Blind spots (each UNDER-counts, so the credential weighs less, never more):
+ * a task this relay executed for a PEER relay's submitter (a free one writes
+ * no settlement row here; a P2P one writes a row whose submitter only the peer
+ * asserted, which never counts), a P2P hire whose payment is not yet (or
+ * never) verified on chain, a P2P hire submitted under the master token
+ * (`submitter_verified = 0`), a self-delegation
+ * (`delegator_id` is the subject, excluded), a task answered but never settled,
+ * a task whose failed receipt was replaced by a completed one (the archive
+ * keeps the first signature, the settlement row names the replacement's), a
+ * delegator that is not sovereign or whose holder was not recorded by E-sov (a
+ * bootstrap-only sovereign id, a rotated identity), and a credential signed by
+ * any key but that genesis key.
+ *
+ * Not a blind spot but the limit of containment, and not closed by any planned
+ * arc (relay-side ranking remains advisory for third parties; motebit's own
+ * clients stop reading it under arc A3, caller-side): free hires
+ * ARE real hires and count, and the number of issuers is unbounded, so a sybil
+ * can still buy weight with zero-cost tasks from several sovereign identities;
+ * per issuer it is bounded by one credential and the saturation constant.
+ */
+export function observedHiresByIssuer(
+  db: DatabaseDriver,
+  subjectMotebitId: string,
+): ObservedTaskCount {
+  const rows = db
+    .prepare(
+      `SELECT s.delegator_id AS delegator_id, r.task_id AS task_id
+         FROM relay_receipts r
+         JOIN relay_settlements s ON s.task_id = r.task_id
+        WHERE r.motebit_id = ?
+          AND r.depth = 0
+          AND (s.receipt_signature IS NULL OR s.receipt_signature = r.signature)
+          AND (
+            COALESCE(s.settlement_mode, 'relay') = 'relay'
+            OR (
+              s.settlement_mode = 'p2p'
+              AND s.payment_verification_status = 'verified'
+              AND EXISTS (
+                SELECT 1 FROM relay_p2p_proof_claims c
+                 WHERE c.tx_hash = s.p2p_tx_hash
+                   AND c.task_id = s.task_id
+                   AND c.submitted_by = s.delegator_id
+                   AND c.submitter_verified = 1
+              )
+            )
+          )
+          AND s.delegator_id IS NOT NULL
+          AND s.delegator_id <> ''
+          AND s.delegator_id <> r.motebit_id`,
+    )
+    .all(subjectMotebitId) as Array<{ delegator_id: string; task_id: string }>;
+
+  // Delegator → the distinct tasks this relay saw it hire the subject for,
+  // and its sovereign-bound key (an E-sov holder), lowercased; else null.
+  const tasksByDelegator = new Map<string, Set<string>>();
+  for (const row of rows) {
+    let tasks = tasksByDelegator.get(row.delegator_id);
+    if (tasks === undefined) {
+      tasks = new Set();
+      tasksByDelegator.set(row.delegator_id, tasks);
+    }
+    tasks.add(row.task_id);
+  }
+  const provenKeyOf = new Map<string, string | null>();
+  for (const delegator of tasksByDelegator.keys()) {
+    const held = identityKey(db, delegator);
+    const sovereign = held?.source === "register" || held?.source === "register-self";
+    provenKeyOf.set(delegator, sovereign ? held.publicKey.toLowerCase() : null);
+  }
+
+  return (issuerDid: string): number => {
+    let issuerKey: string;
+    try {
+      issuerKey = bytesToHex(didKeyToPublicKey(issuerDid)).toLowerCase();
+    } catch {
+      return 0; // not a did:key — no identity this relay can attribute hires to
+    }
+    const tasks = new Set<string>();
+    for (const [delegator, delegatorTasks] of tasksByDelegator) {
+      if (provenKeyOf.get(delegator) !== issuerKey) continue;
+      for (const t of delegatorTasks) tasks.add(t);
+    }
+    return tasks.size;
+  };
+}
+
+/**
+ * The candidate's reputation for scored routing, under the credential-weight
+ * containment: `aggregateCredentialReputation` with this relay's own
+ * observed-hire count (`observedHiresByIssuer`), never the credentials' claims.
+ */
+function containedReputation(
+  db: DatabaseDriver,
+  subjectMotebitId: string,
+  vcs: ReadonlyArray<ReputationVC>,
+  getIssuerTrust: (issuerDid: string) => number,
+  checkRevoked: (credentialId: string) => boolean,
+): ReturnType<typeof aggregateCredentialReputation> {
+  return aggregateCredentialReputation(
+    vcs,
+    getIssuerTrust,
+    observedHiresByIssuer(db, subjectMotebitId),
+    { checkRevoked },
+  );
+}
+
+/**
+ * The candidate's hardware-attestation aggregate for scored routing, under the
+ * same containment: a peer's AgentTrustCredential counts only when this relay
+ * saw its issuer hire the candidate (`observedHiresByIssuer`), one per issuer.
+ * Its `attestation_score` replaces the candidate's own claim in the routing
+ * edge (`graph-routing.ts` `edgeHwScores`), and nothing re-verifies the claim
+ * a peer credential carries, so an unhired key holder must not set it.
+ */
+function containedHardwareAttestation(
+  db: DatabaseDriver,
+  subjectMotebitId: string,
+  vcs: ReadonlyArray<TrustVC>,
+  getIssuerTrust: (issuerDid: string) => number,
+  checkRevoked: (credentialId: string) => boolean,
+): ReturnType<typeof aggregateHardwareAttestation> {
+  return aggregateHardwareAttestation(
+    vcs,
+    getIssuerTrust,
+    observedHiresByIssuer(db, subjectMotebitId),
+    { checkRevoked },
+  );
 }

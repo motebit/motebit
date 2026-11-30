@@ -53,6 +53,13 @@ import {
 } from "@motebit/market";
 import { TEST_RELAY_NETWORK } from "./test-helpers.js";
 
+/**
+ * The issuer is treated as having hired the worker: these tests exercise the
+ * claim's scoring, not the routing containment's observed-hire rule
+ * (`credential-weight-containment.test.ts` tests that rule at the call site).
+ */
+const observedAll = (): number => Number.POSITIVE_INFINITY;
+
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
 interface BootstrapResult {
@@ -269,7 +276,7 @@ describe("Hardware-attestation peer flow — Phase 1 E2E (software sentinel)", (
       .map((row) => row.credential);
     expect(trustVcs.length).toBeGreaterThanOrEqual(1);
 
-    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9);
+    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9, observedAll);
     expect(aggregate).not.toBeNull();
     expect(aggregate!.attestation_score).toBeCloseTo(HW_ATTESTATION_SOFTWARE);
     expect(aggregate!.platform_breakdown.software).toBeGreaterThanOrEqual(1);
@@ -554,7 +561,7 @@ describe("Hardware-attestation peer flow — Phase 2 (secure_enclave)", () => {
     const trustVcs = credsBody.credentials
       .filter((row) => row.credential_type === "AgentTrustCredential")
       .map((row) => row.credential);
-    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9);
+    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9, observedAll);
     expect(aggregate).not.toBeNull();
     expect(aggregate!.attestation_score).toBeCloseTo(HW_ATTESTATION_HARDWARE);
     expect(aggregate!.platform_breakdown.secure_enclave).toBeGreaterThanOrEqual(1);
@@ -723,7 +730,7 @@ describe("Hardware-attestation peer flow — Phase 2 (android_keystore)", () => 
     const trustVcs = credsBody.credentials
       .filter((row) => row.credential_type === "AgentTrustCredential")
       .map((row) => row.credential);
-    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9);
+    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9, observedAll);
     expect(aggregate).not.toBeNull();
     expect(aggregate!.attestation_score).toBeCloseTo(HW_ATTESTATION_HARDWARE);
     expect(aggregate!.platform_breakdown.android_keystore).toBeGreaterThanOrEqual(1);
@@ -866,7 +873,7 @@ describe("Hardware-attestation peer flow — Phase 2 (device_check)", () => {
     const trustVcs = credsBody.credentials
       .filter((row) => row.credential_type === "AgentTrustCredential")
       .map((row) => row.credential);
-    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9);
+    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9, observedAll);
     expect(aggregate).not.toBeNull();
     expect(aggregate!.attestation_score).toBeCloseTo(HW_ATTESTATION_HARDWARE);
     expect(aggregate!.platform_breakdown.device_check).toBeGreaterThanOrEqual(1);
@@ -1005,7 +1012,7 @@ describe("Hardware-attestation peer flow — Phase 2 (tpm)", () => {
     const trustVcs = credsBody.credentials
       .filter((row) => row.credential_type === "AgentTrustCredential")
       .map((row) => row.credential);
-    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9);
+    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9, observedAll);
     expect(aggregate).not.toBeNull();
     expect(aggregate!.attestation_score).toBeCloseTo(HW_ATTESTATION_HARDWARE);
     expect(aggregate!.platform_breakdown.tpm).toBeGreaterThanOrEqual(1);
@@ -1142,7 +1149,7 @@ describe("Hardware-attestation peer flow — Phase 2 (webauthn)", () => {
     const trustVcs = credsBody.credentials
       .filter((row) => row.credential_type === "AgentTrustCredential")
       .map((row) => row.credential);
-    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9);
+    const aggregate = aggregateHardwareAttestation(trustVcs, () => 0.9, observedAll);
     expect(aggregate).not.toBeNull();
     expect(aggregate!.attestation_score).toBeCloseTo(HW_ATTESTATION_HARDWARE);
     expect(aggregate!.platform_breakdown.webauthn).toBeGreaterThanOrEqual(1);
