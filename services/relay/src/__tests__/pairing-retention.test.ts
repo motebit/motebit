@@ -471,10 +471,30 @@ describe("pairing key-transfer retention through the task-cleanup loop", () => {
     expect(parsedPayload(relay, pairingId)).toEqual({ identity_pubkey_check: a.publicKeyHex });
   });
 
+  it("a throwing sweep does not starve the later steps of the tick", async () => {
+    const db = relay.moteDb.db;
+    // An auth event far past its 30-day window: the tick's auth-event sweep,
+    // which runs after the task-lifecycle sweep, deletes it.
+    db.prepare(
+      "INSERT INTO relay_auth_events (at, kind, method, path) VALUES (1, 'master_token', 'GET', '/old')",
+    ).run();
+    // The pairing sweep now throws (its table is gone).
+    db.exec("DROP TABLE pairing_sessions");
+    await vi.advanceTimersByTimeAsync(61_000);
+    const left = db
+      .prepare("SELECT COUNT(*) AS n FROM relay_auth_events WHERE path = '/old'")
+      .get() as {
+      n: number;
+    };
+    expect(left.n).toBe(0);
+  });
+
   it("the sweep still runs when another step of the tick throws", async () => {
     const a = await deviceA(relay);
     const { pairingId } = await approvedSession(relay, a);
-    // Every later tick's auth-event sweep now throws (its table is gone).
+    // Every other step of the tick now throws: the task-lifecycle sweep and
+    // the auth-event sweep both lose their tables.
+    relay.moteDb.db.exec("DROP TABLE relay_task_queue");
     relay.moteDb.db.exec("DROP TABLE relay_auth_events");
     vi.setSystemTime(Date.now() + 6 * MIN);
     await vi.advanceTimersByTimeAsync(61_000);

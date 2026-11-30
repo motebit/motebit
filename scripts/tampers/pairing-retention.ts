@@ -48,6 +48,7 @@ const RED = {
   honest: `${D} the honest flow still completes: claim → approve → status → decrypt → update-key`,
   loop: `${LOOP_D} a payload is cleared by the loop once its window ends`,
   isolation: `${LOOP_D} the sweep still runs when another step of the tick throws`,
+  noStarve: `${LOOP_D} a throwing sweep does not starve the later steps of the tick`,
   census: `${D} the identity-authority census still sees a paired device's transferred key as legitimate_legacy after the sweep`,
   allowlist: `${D} the cleared row holds no key other than identity_pubkey_check, whatever the payload carried`,
   clearedNoTransfer: `${D} a cleared row is no transfer: status serves no key_transfer and update-key writes nothing`,
@@ -203,6 +204,27 @@ ${EXPIRED_THROW}    if ((session.status as string) !== "approved") {`,
     test: TEST,
     red: RED.isolation,
   },
+  {
+    name: "the sweep runs after the task-lifecycle sweep, unguarded (a throw there stops it)",
+    edits: [
+      { file: INDEX, from: SWEEP_BLOCK, to: "" },
+      {
+        file: INDEX,
+        from: "    sweepTaskLifecycle(now);\n    // Auth-event record",
+        to: "    sweepTaskLifecycle(now);\n    sweepExpiredKeyTransfers(moteDb.db, now);\n    // Auth-event record",
+      },
+    ],
+    pkg: PKG,
+    test: TEST,
+    red: RED.isolation,
+  },
+  entry(
+    "the sweep's own try/catch removed (its throw stops the rest of the tick)",
+    RED.noStarve,
+    INDEX,
+    SWEEP_BLOCK,
+    "    sweepExpiredKeyTransfers(moteDb.db, now);\n",
+  ),
   // --- regression guards: over-containment must be caught too ---
   entry(
     "over-reach: approval closes the window at once (honest flow breaks)",
