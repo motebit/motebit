@@ -312,3 +312,20 @@ describe("credential-weight containment: unparsable dates and keep-newest", () =
     ).toBeNull();
   });
 });
+
+describe("credential-weight containment: hardware unparsable validFrom", () => {
+  it("hardware: an unparsable validFrom reads as issuance time 0, so a dated credential of the same issuer replaces it", () => {
+    const garbled = {
+      ...hw(ISSUER, { platform: "secure_enclave", key_exported: false }),
+      validFrom: "not-a-date",
+    };
+    const dated = hw(ISSUER, { platform: "software", key_exported: false }, 3_600_000);
+    const result = aggregateHardwareAttestation(
+      [garbled, dated],
+      unknownIssuerTrust,
+      observed({ [ISSUER]: 1 }),
+    );
+    expect(result).not.toBeNull();
+    expect(result!.attestation_score).toBeCloseTo(0.1, 12);
+  });
+});

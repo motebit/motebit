@@ -638,3 +638,38 @@ describe("only an E-sov holder key binds an issuer to a delegator", () => {
     });
   }
 });
+
+/**
+ * The proof-claim EXISTS also matches the claim to the settlement row's own
+ * transaction and task. Both states below are constructed by direct writes —
+ * admission binds one claim per proof to its task in the transaction that
+ * enqueues it, so neither arises through the routes — and in each, that one
+ * predicate is the only thing that excludes the row.
+ */
+describe("the P2P proof claim must be the settlement row's own", () => {
+  it("a verified-submitter claim on ANOTHER transaction of the same task does not count", async () => {
+    const [issuer, subject] = [await newAgent(), await newAgent()];
+    const taskId = seedP2pHire(subject, issuer.motebitId, {
+      status: "verified",
+      submitterVerified: 0,
+    });
+    relay.moteDb.db
+      .prepare(
+        "INSERT INTO relay_p2p_proof_claims (tx_hash, task_id, submitted_by, submitter_verified, claimed_at) VALUES (?, ?, ?, 1, ?)",
+      )
+      .run(`tx-other-${crypto.randomUUID()}`, taskId, issuer.motebitId, Date.now());
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
+  });
+
+  it("the settlement row's own transaction claimed for ANOTHER task does not count", async () => {
+    const [issuer, subject] = [await newAgent(), await newAgent()];
+    const taskId = seedP2pHire(subject, issuer.motebitId, {
+      status: "verified",
+      submitterVerified: 1,
+    });
+    relay.moteDb.db
+      .prepare("UPDATE relay_p2p_proof_claims SET task_id = ? WHERE task_id = ?")
+      .run(`other-task-${crypto.randomUUID()}`, taskId);
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
+  });
+});

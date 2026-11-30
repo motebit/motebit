@@ -76,6 +76,8 @@ const DATES = "credential-weight containment: unparsable dates and keep-newest";
 const SPOOF_TEST = "src/__tests__/credential-weight-federated-spoof.test.ts";
 const SPOOF =
   "credential-weight containment: a peer's P2P forward naming a sovereign V as submitter credits V's key with no hire: pending, failed or verified";
+const OWN = "the P2P proof claim must be the settlement row's own";
+const HWDATE = "credential-weight containment: hardware unparsable validFrom";
 const SOURCE_CHECK =
   '    const sovereign = held?.source === "register" || held?.source === "register-self";';
 
@@ -490,6 +492,45 @@ const TAMPERS: TamperEntry[] = [
     pkg: MARKET,
     test: MARKET_TEST,
     red: `${EXP} an unparsable validUntil contributes nothing; an unexpired one still counts`,
+  },
+  {
+    name: "hardware: an unparsable validFrom kept as NaN",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    const issuedAtOrZero = Number.isFinite(issuedAt) ? issuedAt : 0;\n    const entry = { issuerDid, claim, issuedAt: issuedAtOrZero };",
+        to: "    const issuedAtOrZero = issuedAt;\n    const entry = { issuerDid, claim, issuedAt: issuedAtOrZero };",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${HWDATE} hardware: an unparsable validFrom reads as issuance time 0, so a dated credential of the same issuer replaces it`,
+  },
+  {
+    name: "relay join: the claim's transaction match dropped",
+    edits: [
+      {
+        file: ROUTING,
+        from: "                 WHERE c.tx_hash = s.p2p_tx_hash\n                   AND c.task_id = s.task_id\n",
+        to: "                 WHERE c.task_id = s.task_id\n",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${OWN} a verified-submitter claim on ANOTHER transaction of the same task does not count`,
+  },
+  {
+    name: "relay join: the claim's task match dropped",
+    edits: [
+      {
+        file: ROUTING,
+        from: "                 WHERE c.tx_hash = s.p2p_tx_hash\n                   AND c.task_id = s.task_id\n",
+        to: "                 WHERE c.tx_hash = s.p2p_tx_hash\n",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${OWN} the settlement row's own transaction claimed for ANOTHER task does not count`,
   },
 ];
 
