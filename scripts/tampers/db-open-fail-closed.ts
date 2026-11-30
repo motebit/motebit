@@ -240,6 +240,19 @@ const TAMPERS: TamperEntry[] = [
     red: "a refused database open is reported and exits non-zero motebit grant list refuses instead of showing the spend as 0",
   },
   {
+    name: "`motebit grant list` drops its missing-file guard (a read creates the database)",
+    edits: [
+      {
+        file: "apps/cli/src/subcommands/grant.ts",
+        from: "  if (!existsSync(dbPath)) return spent;\n",
+        to: "",
+      },
+    ],
+    pkg: "motebit",
+    test: "src/__tests__/db-open-refused.test.ts",
+    red: "a refused database open is reported and exits non-zero motebit grant list on a fresh machine (no database file) lists the grant and creates no file",
+  },
+  {
     name: "recovery commands double-quote the path (breaks on a path with a quote)",
     edits: [
       {

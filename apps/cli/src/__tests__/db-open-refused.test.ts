@@ -99,9 +99,32 @@ describe("a refused database open is reported and exits non-zero", () => {
 
   it("motebit grant list refuses instead of showing the spend as 0", async () => {
     makeS3Database();
+    const stored = await writeStoredGrant();
+    const { handleGrantList } = await import("../subcommands/grant.js");
+    const out: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
+    const err = await handleGrantList().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DatabaseOpenError);
+    expect((err as DatabaseOpenError).kind).toBe("schema_failed");
+    expect(out.join("\n")).not.toContain(stored.grant.grant_id);
+  });
+
+  it("motebit grant list on a fresh machine (no database file) lists the grant and creates no file", async () => {
+    const stored = await writeStoredGrant();
+    const { handleGrantList } = await import("../subcommands/grant.js");
+    const out: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
+    await handleGrantList();
+    expect(out.join("\n")).toContain(stored.grant.grant_id);
+    expect(fs.existsSync(DB)).toBe(false);
+  });
+
+  async function writeStoredGrant(): Promise<
+    Awaited<ReturnType<typeof import("../subcommands/grant.js").mintGrantWithSchedule>>
+  > {
     const { generateKeypair, bytesToHex } = await import("@motebit/encryption");
     const kp = await generateKeypair();
-    const { mintGrantWithSchedule, handleGrantList } = await import("../subcommands/grant.js");
+    const { mintGrantWithSchedule } = await import("../subcommands/grant.js");
     const stored = await mintGrantWithSchedule({
       motebitId: ID,
       publicKeyHex: bytesToHex(kp.publicKey),
@@ -118,13 +141,8 @@ describe("a refused database open is reported and exits non-zero", () => {
       path.join(tmpDir, "grants", `${stored.grant.grant_id}.json`),
       JSON.stringify(stored),
     );
-    const out: string[] = [];
-    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
-    const err = await handleGrantList().catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(DatabaseOpenError);
-    expect((err as DatabaseOpenError).kind).toBe("schema_failed");
-    expect(out.join("\n")).not.toContain(stored.grant.grant_id);
-  });
+    return stored;
+  }
 
   it("every other command's open reaches main()'s handler as a clean message", async () => {
     makeS3Database();
