@@ -183,7 +183,9 @@ const MutablePruningCertSchema = z
       .describe("The deleted record's identifier in the originating store (a NodeId for memory)."),
     sensitivity: sensitivityField(),
     reason: reasonField(),
-    deleted_at: z.number().describe("Unix milliseconds when the runtime erased the record."),
+    deleted_at: z
+      .number()
+      .describe("Unix milliseconds when the runtime ran the erase operation on the record."),
     subject_signature: subjectSignatureField()
       .optional()
       .describe(
@@ -201,7 +203,7 @@ const MutablePruningCertSchema = z
   })
   .strict()
   .describe(
-    "Mutable pruning cert — interior-structure deletion (memory). Attests bytes-unrecoverable, not tombstone (decision 7). Verifiers check at-least-one-signature-required AND every present signature against canonical bytes.",
+    "Mutable pruning cert — interior-structure deletion (memory). Attests that the erase operation (row removal, not tombstone; decision 7) ran on `target_id` at `deleted_at` for `reason`; it does not attest that the bytes are physically unrecoverable (storage residue, backups, replicas and synced copies are out of scope). Verifiers check at-least-one-signature-required AND every present signature against canonical bytes.",
   );
 
 // ---------------------------------------------------------------------------
@@ -279,7 +281,7 @@ const AppendOnlyHorizonCertSchema = z
     horizon_ts: z
       .number()
       .describe(
-        "Unix milliseconds. Entries with `timestamp < horizon_ts` are unrecoverable from this point on. Witnesses attest they accept the horizon at this value.",
+        "Unix milliseconds. Entries with `timestamp < horizon_ts` are truncated from the log and no longer served from this point on (the cert records the truncation, not physical erasure of the bytes). Witnesses attest they accept the horizon at this value.",
       ),
     witnessed_by: z
       .array(HorizonWitnessSchema)

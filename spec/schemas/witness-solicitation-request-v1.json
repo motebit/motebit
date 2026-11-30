@@ -58,7 +58,7 @@
         },
         "horizon_ts": {
           "type": "number",
-          "description": "Unix milliseconds. Entries with `timestamp < horizon_ts` will be unrecoverable once the cert is finalized. Witnesses attest they accept the horizon at this value."
+          "description": "Unix milliseconds. Entries with `timestamp < horizon_ts` will be truncated from the log and no longer served once the cert is finalized (the cert records the truncation, not physical erasure of the bytes). Witnesses attest they accept the horizon at this value."
         },
         "issued_at": {
           "type": "number",

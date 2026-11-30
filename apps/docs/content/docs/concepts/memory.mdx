@@ -22,6 +22,7 @@ Retrieved memories are ranked by a combination of relevance, confidence, and rec
 Memories don't persist at full strength forever. Each memory has a half-life — the time it takes for its confidence to drop by half. The default depends on the kind: **3 days for episodic memories** (observations, transient context) and **30 days for semantic memories** (durable facts).
 
 A semantic memory stored at 90% confidence (30-day half-life):
+
 - After 30 days: 45%
 - After 60 days: 22%
 - After 90 days: 11%
@@ -56,12 +57,12 @@ Memories aren't isolated facts. They can be linked — this caused that, this co
 
 Every memory carries a sensitivity level that controls how long it's retained and whether it can be displayed:
 
-| Level | Retention | Display |
-|---|---|---|
-| None | Indefinite | Allowed |
-| Personal | 1 year | Allowed |
-| Medical | 90 days | Blocked |
-| Financial | 90 days | Blocked |
-| Secret | 30 days | Blocked |
+| Level     | Retention  | Display |
+| --------- | ---------- | ------- |
+| None      | Indefinite | Allowed |
+| Personal  | 1 year     | Allowed |
+| Medical   | 90 days    | Blocked |
+| Financial | 90 days    | Blocked |
+| Secret    | 30 days    | Blocked |
 
-Sensitive memories can only be accessed through governed channels. When a sensitive memory is deleted, a cryptographic deletion certificate is produced — proof that the data was removed, without revealing what was removed.
+Sensitive memories can only be accessed through governed channels. When a sensitive memory is deleted, a signed deletion certificate is produced — a record that the delete operation ran on that memory, at that time, under the retention policy, without revealing what was removed. It records the operation, not physical erasure: copies in backups, on other devices, or in storage residue are outside what it claims.
