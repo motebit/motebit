@@ -6,4 +6,4 @@ The approval prompt no longer promises a spend ceiling that nothing enforces. Wh
 
 The `motebit delegate --budget` help text and the CLI README now say what the flag does: with `--sovereign` it is a spend ceiling, fees included, checked before payment; otherwise it is only a price hint passed to discovery (default 10) and is not checked at payment. The old text ("Max spend in USD (default: from listing price)") claimed a cap on every path and a default that does not exist.
 
-Text only. No behaviour changes.
+Text only (help, README, the prompt, and a source comment that called the REPL value a ceiling). No behaviour changes.

@@ -1226,8 +1226,8 @@ async function main(): Promise<void> {
           runtime,
           {
             voice: voiceController,
-            // Surfaced at the approval prompt so a money decision shows its
-            // ceiling instead of an unbounded "amount set at hire time" (#432).
+            // Shown at the approval prompt (#432), which states it is NOT
+            // enforced: nothing on the REPL payment path reads it as a cap.
             ...(config.budget != null && Number.isFinite(parseFloat(config.budget))
               ? { budgetUsd: parseFloat(config.budget) }
               : {}),
