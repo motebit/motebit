@@ -23,6 +23,37 @@ const logger = createLogger({ service: "relay", module: "pairing" });
 
 const PAIRING_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
+// --- Key-transfer retention ---
+//
+// `key_transfer_payload` holds the identity SEED encrypted to the claiming
+// device's X25519 key. It is kept only for the session's window: every route
+// that reads a session refuses once `expires_at` has passed (approval restarts
+// the window, so the payload is fetchable for at most PAIRING_TTL_MS after
+// approval and a session lives at most twice that from initiation), `/deny`
+// clears it, and the task-cleanup loop clears it for every expired or denied
+// session (`sweepExpiredKeyTransfers`). Nothing proves that the claimant
+// decrypted the seed — `update-key` is reached with a public key alone — so
+// deletion is never keyed on it. Copies already taken (backups, replicas)
+// are not recalled by any of this.
+
+/** A session is expired once `expires_at` lies before `now` (claim's rule). */
+function isExpired(session: Record<string, unknown>, now: number): boolean {
+  return (session.expires_at as number) < now;
+}
+
+/**
+ * Clear the encrypted seed of every session that is expired or denied. Run by
+ * the relay's task-cleanup loop; returns the number of rows cleared.
+ */
+export function sweepExpiredKeyTransfers(db: DatabaseDriver, now: number): number {
+  return db
+    .prepare(
+      `UPDATE pairing_sessions SET key_transfer_payload = NULL
+       WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? OR status = 'denied')`,
+    )
+    .run(now).changes;
+}
+
 function generatePairingCode(): string {
   const bytes = new Uint8Array(PAIRING_CODE_LENGTH);
   crypto.getRandomValues(bytes);
@@ -278,6 +309,9 @@ export function registerPairingRoutes(deps: PairingDeps): void {
         message: `Cannot approve — status is '${String(session.status)}'`,
       });
     }
+    if (isExpired(session, Date.now())) {
+      throw new HTTPException(410, { message: "Pairing session expired" });
+    }
     // Approval writes a new device row under the session's identity
     // (#814): an id already held past the bound gains no new device. The
     // device id itself is minted here, never the caller's.
@@ -323,9 +357,9 @@ export function registerPairingRoutes(deps: PairingDeps): void {
 
     db.prepare(
       `
-      UPDATE pairing_sessions SET status = 'approved', approved_device_id = ?, key_transfer_payload = ? WHERE pairing_id = ?
+      UPDATE pairing_sessions SET status = 'approved', approved_device_id = ?, key_transfer_payload = ?, expires_at = ? WHERE pairing_id = ?
     `,
-    ).run(registeredDevice.device_id, keyTransferJson, pairingId);
+    ).run(registeredDevice.device_id, keyTransferJson, Date.now() + PAIRING_TTL_MS, pairingId);
 
     return c.json({
       device_id: registeredDevice.device_id,
@@ -359,7 +393,7 @@ export function registerPairingRoutes(deps: PairingDeps): void {
 
     db.prepare(
       `
-      UPDATE pairing_sessions SET status = 'denied' WHERE pairing_id = ?
+      UPDATE pairing_sessions SET status = 'denied', key_transfer_payload = NULL WHERE pairing_id = ?
     `,
     ).run(pairingId);
 
@@ -373,13 +407,18 @@ export function registerPairingRoutes(deps: PairingDeps): void {
     const session = db
       .prepare(
         `
-      SELECT status, motebit_id, approved_device_id, key_transfer_payload FROM pairing_sessions WHERE pairing_id = ?
+      SELECT status, motebit_id, approved_device_id, key_transfer_payload, expires_at FROM pairing_sessions WHERE pairing_id = ?
     `,
       )
       .get(pairingId) as Record<string, unknown> | undefined;
 
     if (!session) {
       throw new HTTPException(404, { message: "Pairing session not found" });
+    }
+    // An expired session answers nothing — above all not the encrypted seed,
+    // whatever the sweep has or has not cleared yet.
+    if (isExpired(session, Date.now())) {
+      throw new HTTPException(410, { message: "Pairing session expired" });
     }
 
     const result: Record<string, unknown> = { status: session.status };
@@ -418,13 +457,16 @@ export function registerPairingRoutes(deps: PairingDeps): void {
     const session = db
       .prepare(
         `
-      SELECT pairing_id, status, approved_device_id, motebit_id, key_transfer_payload FROM pairing_sessions WHERE pairing_id = ?
+      SELECT pairing_id, status, approved_device_id, motebit_id, key_transfer_payload, expires_at FROM pairing_sessions WHERE pairing_id = ?
     `,
       )
       .get(pairingId) as Record<string, unknown> | undefined;
 
     if (!session) {
       throw new HTTPException(404, { message: "Pairing session not found" });
+    }
+    if (isExpired(session, Date.now())) {
+      throw new HTTPException(410, { message: "Pairing session expired" });
     }
     if ((session.status as string) !== "approved") {
       throw new HTTPException(409, { message: "Pairing session not approved" });

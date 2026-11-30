@@ -184,7 +184,7 @@ import {
 } from "./accounts.js";
 import { allocationEscrowHeld } from "./dispute-fund-ledger.js";
 import { allocationHoldPayer, forwardOf, moveAllocationMoney } from "./allocation-escrow.js";
-import { createPairingTables, registerPairingRoutes } from "./pairing.js";
+import { createPairingTables, registerPairingRoutes, sweepExpiredKeyTransfers } from "./pairing.js";
 import { registerStateExportRoutes } from "./state-export.js";
 import { registerTrustGraphRoutes } from "./trust-graph.js";
 import { registerListingsRoutes } from "./listings.js";
@@ -1499,6 +1499,17 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
     sweepTaskLifecycle(now);
     // Auth-event record: 30-day rolling window (auth-events.ts).
     authEvents.sweep(now);
+    // Pairing key transfers: the encrypted identity seed of an expired or
+    // denied session is cleared (pairing.ts, "Key-transfer retention").
+    // Guarded like the roster sweep below: a failure here must not starve
+    // the queue eviction and janitor that follow.
+    try {
+      sweepExpiredKeyTransfers(moteDb.db, now);
+    } catch (err: unknown) {
+      logger.warn("pairing.key_transfer_sweep_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     // Machine roster liveness, every five minutes: refresh the one
     // overwritten last-seen value for bound host sockets open right now,
     // then sweep rows unseen for 90 days that have no open host socket.
