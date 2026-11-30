@@ -474,6 +474,23 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
     return;
   }
 
+  // --sovereign --budget is a spend ceiling. Parse it BEFORE any key use:
+  // `getRelayAuthHeaders` below unlocks the identity key and signs a token,
+  // and `resolveRelayKey` can write the pins file. A supplied value that is
+  // not an exact decimal-dollar amount refuses; it never becomes "no ceiling".
+  let budgetMicro: number | undefined;
+  if (config.sovereign && config.budget != null) {
+    const { parseDollarsToMicro } = await import("@motebit/protocol");
+    const parsed = parseDollarsToMicro(config.budget);
+    if (parsed == null) {
+      console.error(
+        `--budget ${JSON.stringify(config.budget)} is not a dollar amount (digits with up to 6 decimals, e.g. 0.50; no sign, $, exponent or spaces). Nothing was unlocked or sent.`,
+      );
+      process.exit(1);
+    }
+    budgetMicro = parsed;
+  }
+
   const relayUrl = getRelayUrl(config);
   const headers = await getRelayAuthHeaders(config, relayUrl, {
     aud: "task:submit",
@@ -525,7 +542,7 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
     }
     const { resolveAndSubmitP2pDelegation, PaidIntentLedger, p2pPaymentConfirmerOf } =
       await import("@motebit/runtime");
-    const { toMicro, fromMicro } = await import("@motebit/protocol");
+    const { fromMicro } = await import("@motebit/protocol");
     // The durable paid-intent ledger (#874) — the same store the REPL's
     // runtime reads. Without it this path was the one paid door with no
     // interlock at all: it could re-buy work whose result another session
@@ -559,8 +576,9 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
         ? { confirmP2pPayment: p2pPaymentConfirmerOf(rail) }
         : {}),
       ...(config.payNewAgents ? { acknowledgeNoHistoryRisk: true } : {}),
-      // `--budget` is a hard pre-broadcast ceiling over worker + fee legs.
-      ...(config.budget != null ? { maxTotalMicro: toMicro(parseFloat(config.budget)) } : {}),
+      // `--budget` is a hard pre-broadcast ceiling over worker + fee legs,
+      // validated above before any key use.
+      ...(budgetMicro != null ? { maxTotalMicro: budgetMicro } : {}),
       logger: { warn: (m, ctx) => console.error(`  warn: ${m}`, ctx ?? "") },
       paidIntentLedger,
     });

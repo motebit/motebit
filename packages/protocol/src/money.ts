@@ -66,6 +66,42 @@ export function parsePositiveMicro(dollars: unknown): number | null {
   return isPositiveMicro(micro) ? micro : null;
 }
 
+/** The exact decimal-dollar grammar `parseDollarsToMicro` accepts. */
+const DOLLARS_GRAMMAR = /^\d+(\.\d{1,6})?$/;
+
+/**
+ * API-boundary parse of an exact decimal-dollar STRING (a CLI flag, a form
+ * field) to integer micro-units, or `null` when it is not one.
+ *
+ * Accepted: digits with an optional `.` and one to six fractional digits
+ * (`"0"`, `"5"`, `"0.5"`, `"8940727984.451137"`). Refused (`null`): a sign, a
+ * `$`, an exponent, whitespace, trailing text (`"5abc"`), more than six
+ * decimals (refused, never rounded), and any amount above
+ * `Number.MAX_SAFE_INTEGER` micro-units. `"0"` is accepted and is `0`.
+ *
+ * The conversion is exact and never passes through a float: the whole and
+ * fractional digits are combined as `BigInt`s. `toMicro(parseFloat(s))` is off
+ * by one micro on some amounts above about $1e9 (`"8940727984.451137"`), and
+ * `parseFloat` reads `"5abc"` as 5 and `"$5"` as `NaN`.
+ *
+ * Contrasts, each a factor or a rule apart:
+ *   - `parsePositiveMicro(dollars: unknown)` takes a dollar NUMBER (a float
+ *     from a JSON body), converts it with `toMicro`, and refuses 0. This takes
+ *     a STRING, converts it exactly, and accepts 0.
+ *   - `parseMicroEnv` (`@motebit/molecule-runner`) parses a string that is
+ *     ALREADY in micro-units, a factor of 10^6 apart from this one.
+ *   - `parseUsdMicroEnv` (`services/relay/src/env.ts`) applies the same
+ *     grammar but trims surrounding whitespace first; a future consumer of
+ *     this parser, not migrated here.
+ */
+export function parseDollarsToMicro(dollars: string): number | null {
+  if (!DOLLARS_GRAMMAR.test(dollars)) return null;
+  const [whole = "0", frac = ""] = dollars.split(".");
+  const micro = BigInt(whole) * 1_000_000n + BigInt(frac.padEnd(6, "0"));
+  if (micro > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return Number(micro);
+}
+
 /** API dollars (float) → integer cents. */
 export function toCents(dollars: number): number {
   return Math.round(dollars * CENTS);
