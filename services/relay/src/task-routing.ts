@@ -47,7 +47,7 @@ import type { CircuitBreakerConfig, CircuitBreakerState } from "@motebit/circuit
 import { createLogger } from "./logger.js";
 import { UNSETTLED_CLAIM_IN_ARCHIVE, UNSETTLED_CLAIM_IN_QUEUE } from "./task-queue.js";
 import { ON_SHELF, ON_SHELF_PREDICATE } from "./registry-delist.js";
-import { keysHeldBy, verificationKeyFor } from "./identity-keys.js";
+import { identityKey, verificationKeyFor } from "./identity-keys.js";
 import {
   readBoundReputationCredentialsForRouting,
   readBoundTrustCredentialsForRouting,
@@ -2040,18 +2040,37 @@ export function receiptRelayTaskId(receipt: {
  *     `delegator_id` is the submitter the relay admitted the task for. Every
  *     answered task this relay admitted and paid or settled at zero gross
  *     writes that row, P2P (audit row) and relay-custody alike.
- *   - the issuer's did:key resolves to a delegator when it is one of the keys
- *     the relay holds for that delegator (`keysHeldBy` — every key a
- *     submission token from that identity could have verified under).
+ *   - the issuer's did:key resolves to a delegator ONLY through a SOVEREIGN
+ *     binding: the key is the delegator's holder key AND that holder was
+ *     recorded by E-sov (source `register` / `register-self`) — the write that
+ *     checks the motebit_id IS the sovereign commitment to the key
+ *     (`deriveSovereignMotebitId`) and that the request proved possession. Such
+ *     a key is bound to the id for good, so it was bound when every one of the
+ *     delegator's hires was admitted. Nothing else links a key to a delegator:
+ *     the relay does not record the key that verified a submission's token,
+ *     and a registry or device-row key (written by `/agents/bootstrap` or
+ *     `/agents/register` with no proof of possession), a key supplied later,
+ *     or a rotated-to key establishes neither the identity binding nor the
+ *     historical attribution — a hirer could plant a third party's key and
+ *     lend it its hires.
+ *
+ * So a NON-SOVEREIGN delegator counts 0 for every issuer: an honest legacy-id
+ * issuer loses its credential weight until arc A3 (paid, verified hires only).
  *
  * Blind spots (each UNDER-counts, so the credential weighs less, never more):
  * a task this relay executed for a PEER relay's submitter (the executor writes
  * no settlement row; its origin's row lives on the origin), a self-delegation
  * (`delegator_id` is the subject, excluded), a task answered but never settled,
- * and an issuer whose signing key this relay holds for no identity. Not a blind
- * spot but a limit of containment: free hires ARE real hires and count, so a
- * submitter can still raise its own `N_observed` with zero-cost tasks — bounded
- * by the saturation constant and by one credential per issuer (arc A).
+ * a task whose failed receipt was replaced by a completed one (the archive
+ * keeps the first signature, the settlement row names the replacement's), a
+ * delegator that is not sovereign or whose holder was not recorded by E-sov (a
+ * bootstrap-only sovereign id, a rotated identity), and a credential signed by
+ * any key but that genesis key.
+ *
+ * Not a blind spot but the limit of containment (arc A3 closes it): free hires
+ * ARE real hires and count, and the number of issuers is unbounded, so a sybil
+ * can still buy weight with zero-cost tasks from several sovereign identities;
+ * per issuer it is bounded by one credential and the saturation constant.
  */
 export function observedHiresByIssuer(
   db: DatabaseDriver,
@@ -2072,7 +2091,7 @@ export function observedHiresByIssuer(
     .all(subjectMotebitId) as Array<{ delegator_id: string; task_id: string }>;
 
   // Delegator → the distinct tasks this relay saw it hire the subject for,
-  // and the keys this relay holds for that delegator (lowercased).
+  // and its sovereign-bound key (an E-sov holder), lowercased; else null.
   const tasksByDelegator = new Map<string, Set<string>>();
   for (const row of rows) {
     let tasks = tasksByDelegator.get(row.delegator_id);
@@ -2082,12 +2101,11 @@ export function observedHiresByIssuer(
     }
     tasks.add(row.task_id);
   }
-  const keysByDelegator = new Map<string, Set<string>>();
+  const provenKeyOf = new Map<string, string | null>();
   for (const delegator of tasksByDelegator.keys()) {
-    keysByDelegator.set(
-      delegator,
-      new Set([...keysHeldBy(db, delegator)].map((k) => k.toLowerCase())),
-    );
+    const held = identityKey(db, delegator);
+    const sovereign = held?.source === "register" || held?.source === "register-self";
+    provenKeyOf.set(delegator, sovereign ? held.publicKey.toLowerCase() : null);
   }
 
   return (issuerDid: string): number => {
@@ -2099,7 +2117,7 @@ export function observedHiresByIssuer(
     }
     const tasks = new Set<string>();
     for (const [delegator, delegatorTasks] of tasksByDelegator) {
-      if (!keysByDelegator.get(delegator)?.has(issuerKey)) continue;
+      if (provenKeyOf.get(delegator) !== issuerKey) continue;
       for (const t of delegatorTasks) tasks.add(t);
     }
     return tasks.size;

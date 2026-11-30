@@ -134,10 +134,14 @@ export function boundIssuerDid(vc: {
 /**
  * How many of the subject's tasks the CALLER itself observed this issuer hire
  * the subject for — `N_observed` in the containment rule below. The caller
- * answers from its own records (the relay: distinct depth-0 receipts it
- * admitted for tasks this issuer submitted to this subject), never from the
- * credential. `0` (or anything not a positive number) means "not observed"
- * and the issuer's credential contributes nothing.
+ * answers from its own records, never from the credential. The relay's answer
+ * (`observedHiresByIssuer`, services/relay/src/task-routing.ts): the distinct
+ * depth-0 receipts signed by the subject whose task's settlement row (for that
+ * same receipt) names a delegator other than the subject, counted only for a
+ * delegator whose key is SOVEREIGN-bound (its id is the key's sovereign
+ * commitment, recorded with proof of possession) and equals the issuer's key.
+ * Every other delegator counts 0. `0` (or anything not a positive number)
+ * means "not observed" and the issuer's credential contributes nothing.
  */
 export type ObservedTaskCount = (issuerDid: string) => number;
 

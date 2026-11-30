@@ -23,6 +23,15 @@
  *   - the reputation expiry check removed; the hardware expiry check removed;
  *   - the hardware call site passing "everything observed" instead of the join.
  *
+ * Cold-review round (C1, C2): the join attributes a hire to an issuer only
+ * through a sovereign binding, and every clause of its WHERE is held:
+ *
+ *   - the delegator's registry key accepted as its key (a planted key inherits hires);
+ *   - any holder accepted, not only an E-sov one (an operator-recorded key counts);
+ *   - the settlement row's receipt-signature match removed;
+ *   - the self-delegation exclusion removed;
+ *   - the subject filter neutralised (another worker's hires count).
+ *
  * Relay tests read `@motebit/market` through its `dist`, so no relay entry
  * edits the market package; market entries run the market's own tests (source).
  *
@@ -48,6 +57,7 @@ const R = "credential-weight containment at the routing call site";
 const HWO = "hardware-attestation containment (observed-hire rule)";
 const EXP = "credential-weight containment: expiry";
 const RHW = "hardware-attestation containment at the routing call site";
+const SOV = "the observed-hire join attributes hires only through a sovereign binding";
 
 const TAMPERS: TamperEntry[] = [
   {
@@ -149,7 +159,7 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ROUTING,
-        from: "      if (!keysByDelegator.get(delegator)?.has(issuerKey)) continue;\n",
+        from: "      if (provenKeyOf.get(delegator) !== issuerKey) continue;\n",
         to: "",
       },
     ],
@@ -234,6 +244,76 @@ const TAMPERS: TamperEntry[] = [
     pkg: RELAY,
     test: RELAY_TEST,
     red: `${RHW} a peer hardware claim from an issuer that never hired the subject sets no attestation score`,
+  },
+  {
+    name: "relay join: the delegator's registry key accepted (planted key inherits hires)",
+    edits: [
+      {
+        file: ROUTING,
+        from: 'import { identityKey, verificationKeyFor } from "./identity-keys.js";',
+        to: 'import { identityKey, registryKeyOf, verificationKeyFor } from "./identity-keys.js";',
+      },
+      {
+        file: ROUTING,
+        from: "    provenKeyOf.set(delegator, sovereign ? held.publicKey.toLowerCase() : null);",
+        to: "    provenKeyOf.set(\n      delegator,\n      registryKeyOf(db, delegator)?.toLowerCase() ?? (sovereign ? held.publicKey.toLowerCase() : null),\n    );",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${SOV} a hirer that planted another key as its registry key lends that key none of its hires`,
+  },
+  {
+    name: "relay join: any holder accepted, not only an E-sov one",
+    edits: [
+      {
+        file: ROUTING,
+        from: '    const sovereign = held?.source === "register" || held?.source === "register-self";',
+        to: "    const sovereign = held !== null;",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${SOV} a non-sovereign delegator whose key the operator recorded (E-op) counts 0`,
+  },
+  {
+    name: "relay join: settlement receipt-signature match removed",
+    edits: [
+      {
+        file: ROUTING,
+        from: "          AND (s.receipt_signature IS NULL OR s.receipt_signature = r.signature)\n",
+        to: "",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${SOV} a settlement row carrying a different receipt signature does not count`,
+  },
+  {
+    name: "relay join: self-delegation exclusion removed",
+    edits: [
+      {
+        file: ROUTING,
+        from: "\n          AND s.delegator_id <> r.motebit_id`,",
+        to: "`,",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${SOV} a self-delegation does not count`,
+  },
+  {
+    name: "relay join: subject filter neutralised (another worker's hires count)",
+    edits: [
+      {
+        file: ROUTING,
+        from: "        WHERE r.motebit_id = ?\n",
+        to: "        WHERE (r.motebit_id = ? OR 1=1)\n",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${SOV} the issuer's hire of a different worker does not count toward this subject`,
   },
 ];
 

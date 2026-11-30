@@ -22,6 +22,9 @@ import {
   hexPublicKeyToDidKey,
   signExecutionReceipt,
   signVerifiableCredential,
+  signDeviceRegistration,
+  deriveSovereignMotebitId,
+  createSignedToken,
   hash as sha256,
   type KeyPair,
   // eslint-disable-next-line no-restricted-imports -- tests need direct keypair generation
@@ -29,12 +32,8 @@ import {
 import type { SyncRelay } from "../index.js";
 import { createTaskRouter, observedHiresByIssuer } from "../task-routing.js";
 import type { RelayIdentity } from "../federation.js";
-import {
-  createAgent,
-  createTestRelay,
-  JSON_AUTH,
-  jsonAuthWithIdempotency,
-} from "./test-helpers.js";
+import { createTestRelay, JSON_AUTH, jsonAuthWithIdempotency } from "./test-helpers.js";
+import { identityKey } from "../identity-keys.js";
 
 const CAP = "containment_cap";
 
@@ -54,11 +53,71 @@ afterEach(async () => {
   await relay.close();
 });
 
+/**
+ * A sovereign identity registered through `register-self`: its key is its
+ * holder key recorded by E-sov (the id is the key's sovereign commitment and
+ * the registration signature proves possession) — the only kind of key the
+ * observed-hire join attributes hires to.
+ */
 async function newAgent(): Promise<Agent> {
   const kp = await generateKeypair();
   const hex = bytesToHex(kp.publicKey);
-  const { motebitId, deviceId } = await createAgent(relay, hex);
+  const motebitId = await deriveSovereignMotebitId(hex);
+  const deviceId = `dev-${crypto.randomUUID()}`;
+  const body = await signDeviceRegistration(
+    {
+      motebit_id: motebitId,
+      device_id: deviceId,
+      public_key: hex,
+      device_name: "t",
+      timestamp: Date.now(),
+    },
+    kp.privateKey,
+  );
+  const res = await relay.app.request("/api/v1/devices/register-self", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  expect(res.status, "arrange: register-self").toBe(201);
+  expect(identityKey(relay.moteDb.db, motebitId)?.source, "arrange: E-sov holder").toBe(
+    "register-self",
+  );
   return { motebitId, deviceId, kp, did: hexPublicKeyToDidKey(hex) };
+}
+
+/**
+ * A NON-sovereign identity through the public bootstrap door: its key is
+ * written to the registry and a device row with no proof of possession, so it
+ * has no holder key.
+ */
+async function bootstrapAgent(): Promise<Agent> {
+  const kp = await generateKeypair();
+  const hex = bytesToHex(kp.publicKey);
+  const motebitId = `boot-${crypto.randomUUID()}`;
+  const deviceId = `dev-${crypto.randomUUID()}`;
+  const res = await relay.app.request("/api/v1/agents/bootstrap", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ motebit_id: motebitId, device_id: deviceId, public_key: hex }),
+  });
+  expect(res.status, "arrange: bootstrap").toBeLessThan(300);
+  return { motebitId, deviceId, kp, did: hexPublicKeyToDidKey(hex) };
+}
+
+async function tokenFor(agent: Agent, aud: string): Promise<string> {
+  const now = Date.now();
+  return createSignedToken(
+    {
+      mid: agent.motebitId,
+      did: agent.deviceId,
+      iat: now,
+      exp: now + 300_000,
+      jti: crypto.randomUUID(),
+      aud,
+    } as never,
+    agent.kp.privateKey,
+  );
 }
 
 /** Put `agent` on the discovery shelf with a free listing for CAP. */
@@ -87,15 +146,25 @@ async function list(agent: Agent): Promise<void> {
   expect(listing.status, "arrange: listing").toBeLessThan(300);
 }
 
-/** A real free hire: `delegator` submits a task pinned to `worker`, who answers it. */
-async function realHire(delegator: Agent, worker: Agent): Promise<string> {
+/**
+ * A real free hire: `delegator` submits a task pinned to `worker`, who answers
+ * it. By default the operator submits naming the delegator; `asSelf` submits
+ * with the delegator's own signed token.
+ */
+async function realHire(delegator: Agent, worker: Agent, asSelf = false): Promise<string> {
   const prompt = `containment ${crypto.randomUUID()}`;
   const sub = await relay.app.request(`/agent/${worker.motebitId}/task`, {
     method: "POST",
-    headers: jsonAuthWithIdempotency(),
+    headers: asSelf
+      ? {
+          "Content-Type": "application/json",
+          "Idempotency-Key": crypto.randomUUID(),
+          Authorization: `Bearer ${await tokenFor(delegator, "task:submit")}`,
+        }
+      : jsonAuthWithIdempotency(),
     body: JSON.stringify({
       prompt,
-      submitted_by: delegator.motebitId,
+      ...(asSelf ? {} : { submitted_by: delegator.motebitId }),
       required_capabilities: [CAP],
     }),
   });
@@ -134,7 +203,13 @@ async function realHire(delegator: Agent, worker: Agent): Promise<string> {
  * Seed an archived receipt by `worker` for `taskId` at `depth`, and the task's
  * settlement row naming `delegatorId`.
  */
-function seedHire(worker: Agent, delegatorId: string, taskId: string, depth: number): void {
+function seedHire(
+  worker: Agent,
+  delegatorId: string,
+  taskId: string,
+  depth: number,
+  settledSignature?: string,
+): void {
   const db = relay.moteDb.db;
   const sig = `sig-${crypto.randomUUID()}`;
   db.prepare(
@@ -164,7 +239,7 @@ function seedHire(worker: Agent, delegatorId: string, taskId: string, depth: num
     worker.motebitId,
     Date.now(),
     delegatorId,
-    sig,
+    settledSignature ?? sig,
   );
 }
 
@@ -363,5 +438,103 @@ describe("hardware-attestation containment at the routing call site", () => {
     expect(agg).toBeDefined();
     expect(agg!.attestation_score).toBeCloseTo(1, 9);
     expect(agg!.issuer_count).toBe(1);
+  });
+});
+
+describe("the observed-hire join attributes hires only through a sovereign binding", () => {
+  it("a hirer that planted another key as its registry key lends that key none of its hires", async () => {
+    const [subject, caller] = [await newAgent(), await newAgent()];
+    await list(subject);
+    // D: a bootstrap identity (no proven key). X: a key that never registered,
+    // never hired and never proved anything — possibly an honest third party's.
+    const d = await bootstrapAgent();
+    const kx = await generateKeypair();
+    const x: Agent = {
+      motebitId: "never-registered",
+      deviceId: "none",
+      kp: kx,
+      did: hexPublicKeyToDidKey(bytesToHex(kx.publicKey)),
+    };
+    const planted = await relay.app.request("/api/v1/agents/register", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${await tokenFor(d, "admin:query")}`,
+      },
+      body: JSON.stringify({
+        endpoint_url: "http://127.0.0.1:2/mcp",
+        capabilities: ["other"],
+        public_key: bytesToHex(kx.publicKey),
+      }),
+    });
+    expect(planted.status, "arrange: the registry key is planted").toBe(200);
+    for (let i = 0; i < 3; i++) await realHire(d, subject, true);
+    expect(
+      (
+        relay.moteDb.db
+          .prepare("SELECT COUNT(*) AS n FROM relay_settlements WHERE delegator_id = ?")
+          .get(d.motebitId) as { n: number }
+      ).n,
+      "arrange: D's hires are on record",
+    ).toBe(3);
+
+    await storeCredentials(x, subject, 1, 50);
+    await storeHardwareCredential(x, subject);
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(x.did)).toBe(0);
+    // The stated cost: a non-sovereign delegator counts 0 even for its own key.
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(d.did)).toBe(0);
+    const profile = profileOf(subject, caller);
+    expect(profile.credential_reputation).toBeUndefined();
+    expect(profile.hardware_attestation_aggregate).toBeUndefined();
+  });
+
+  it("a non-sovereign delegator whose key the operator recorded (E-op) counts 0", async () => {
+    const [subject, caller] = [await newAgent(), await newAgent()];
+    await list(subject);
+    const kp = await generateKeypair();
+    const hex = bytesToHex(kp.publicKey);
+    const service: Agent = {
+      motebitId: `service-${crypto.randomUUID()}`,
+      deviceId: "none",
+      kp,
+      did: hexPublicKeyToDidKey(hex),
+    };
+    const reg = await relay.app.request("/api/v1/agents/register", {
+      method: "POST",
+      headers: JSON_AUTH,
+      body: JSON.stringify({
+        motebit_id: service.motebitId,
+        endpoint_url: "http://127.0.0.1:3/mcp",
+        capabilities: ["other"],
+        public_key: hex,
+      }),
+    });
+    expect(reg.status, "arrange: operator registration").toBeLessThan(300);
+    expect(identityKey(relay.moteDb.db, service.motebitId)?.source, "arrange: E-op holder").toBe(
+      "operator",
+    );
+    await realHire(service, subject);
+    await storeCredentials(service, subject, 1, 50);
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(service.did)).toBe(0);
+    expect(profileOf(subject, caller).credential_reputation).toBeUndefined();
+  });
+
+  it("a settlement row carrying a different receipt signature does not count", async () => {
+    const [issuer, subject] = [await newAgent(), await newAgent()];
+    seedHire(subject, issuer.motebitId, `task-${crypto.randomUUID()}`, 0, "sig-of-another-receipt");
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
+  });
+
+  it("a self-delegation does not count", async () => {
+    const subject = await newAgent();
+    seedHire(subject, subject.motebitId, `task-${crypto.randomUUID()}`, 0);
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(subject.did)).toBe(0);
+  });
+
+  it("the issuer's hire of a different worker does not count toward this subject", async () => {
+    const [issuer, subject, other] = [await newAgent(), await newAgent(), await newAgent()];
+    seedHire(other, issuer.motebitId, `task-${crypto.randomUUID()}`, 0);
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
+    expect(observedHiresByIssuer(relay.moteDb.db, other.motebitId)(issuer.did)).toBe(1);
   });
 });
