@@ -230,12 +230,12 @@ describe("[pairing suspended] the explicit opt-out a pairing fixture uses", () =
   });
 });
 
-// L1 — the production boot composition, not the test harness: `server.ts`
-// boots `createSyncRelay(buildRelayConfigFromEnv(env, deps))`. Only the
-// network-touching fields are replaced (as money-env-strict-boot does);
-// whatever the builder decides about pairing is kept.
-describe("[pairing suspended] the production boot path (buildRelayConfigFromEnv → createSyncRelay)", () => {
-  it("a production-shaped env boots a relay that refuses /pairing/initiate with 503 PAIRING_SUSPENDED", async () => {
+// L1 — the production config BUILDER only: what `buildRelayConfigFromEnv`
+// returns for a production-shaped env keeps pairing suspended. This does NOT
+// run server.ts; the entry's own composition is guarded by the booted-entry
+// probe in `booted-entry-activation.test.ts`.
+describe("[pairing suspended] the production config builder (buildRelayConfigFromEnv)", () => {
+  it("a production-shaped env yields a config whose relay refuses /pairing/initiate with 503 PAIRING_SUSPENDED", async () => {
     const cfg = buildRelayConfigFromEnv(
       { ...MINIMAL_VALID_RELAY_ENV },
       { getShuttingDown: () => false },

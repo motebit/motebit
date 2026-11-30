@@ -156,8 +156,7 @@ TAMPERS.push(
 
 // Guard tests L1–L3 (cold-review follow-up).
 const RELAY_CONFIG = "services/relay/src/relay-config.ts";
-const BOOT =
-  "[pairing suspended] the production boot path (buildRelayConfigFromEnv → createSyncRelay)";
+const BOOT = "[pairing suspended] the production config builder (buildRelayConfigFromEnv)";
 const BEFORE_AUTH = "[pairing suspended] the refusal comes before auth";
 const DEVICE_B = "[pairing suspended] claim and update-key are untouched on the default relay";
 
@@ -167,8 +166,29 @@ TAMPERS.push(
     RELAY_CONFIG,
     '    emergencyFreeze: parseBoolEnv("MOTEBIT_EMERGENCY_FREEZE", false, env),\n',
     '    emergencyFreeze: parseBoolEnv("MOTEBIT_EMERGENCY_FREEZE", false, env),\n    pairingSuspended: false,\n',
-    `${BOOT} a production-shaped env boots a relay that refuses /pairing/initiate with 503 PAIRING_SUSPENDED`,
+    `${BOOT} a production-shaped env yields a config whose relay refuses /pairing/initiate with 503 PAIRING_SUSPENDED`,
   ),
+  // The #359 shape: a shadow at the deployed ENTRY, between the builder and
+  // createSyncRelay. Only the booted-entry probe (server.ts run for real) sees it.
+  {
+    name: "L1: server.ts shadows the built config with pairingSuspended: false",
+    edits: [
+      {
+        file: "services/relay/src/server.ts",
+        from: "const relay = await createSyncRelay(\n  buildRelayConfigFromEnv(relayEnv(), {\n",
+        to: "const relay = await createSyncRelay({\n  ...buildRelayConfigFromEnv(relayEnv(), {\n",
+      },
+      {
+        file: "services/relay/src/server.ts",
+        from: "    testVotePolicy,\n  }),\n);\n",
+        to: "    testVotePolicy,\n  }),\n  pairingSuspended: false,\n});\n",
+      },
+    ],
+    pkg: RELAY_PKG,
+    test: "src/__tests__/booted-entry-activation.test.ts",
+    red: "booted entry — deployed-behavior security boundaries (#359 activation) — source entry (tsx src/server.ts) seed-transfer pairing is suspended: a no-auth POST /pairing/initiate answers 503 PAIRING_SUSPENDED",
+    rebuild: ["@motebit/relay"],
+  },
   relayEntry(
     "L2: initiate refusal moved after the 401 check",
     PAIRING,
