@@ -35,6 +35,7 @@ export {
   REFERENCE_TRUST_THRESHOLDS,
   evaluateTrustTransition,
   composeDelegationTrust,
+  routingTrustScore,
 } from "./trust-algebra.js";
 
 // ── Provenance (BSL) ──────────────────────────────────────────────

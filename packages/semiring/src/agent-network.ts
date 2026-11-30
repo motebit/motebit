@@ -20,7 +20,6 @@ import type {
 } from "@motebit/protocol";
 import {
   AgentTrustLevel,
-  trustLevelToScore,
   WeightedDigraph,
   TrustSemiring,
   CostSemiring,
@@ -30,6 +29,7 @@ import {
   recordSemiring,
   optimalPathTrace,
 } from "@motebit/protocol";
+import { routingTrustScore } from "./trust-algebra.js";
 import type { Annotated } from "./provenance.js";
 import { annotatedSemiring } from "./provenance.js";
 import { chooseFromFrontier, frontierPaths } from "./pareto.js";
@@ -109,9 +109,7 @@ export function buildAgentGraph(
   for (const agent of agents) {
     if (!agent.is_online) continue;
 
-    const trust =
-      agent.trust_override ??
-      (agent.trust_record ? trustLevelToScore(agent.trust_record.trust_level) : 0.1);
+    const trust = agent.trust_override ?? routingTrustScore(agent.trust_record?.trust_level);
 
     // Blocked agents: zero trust annihilates the edge
     if (agent.trust_record?.trust_level === AgentTrustLevel.Blocked) continue;
