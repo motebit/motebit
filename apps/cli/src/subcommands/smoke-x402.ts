@@ -48,18 +48,27 @@ import { CONFIG_DIR } from "../config.js";
 import { isTrulyAbsent, mkdirOwnerOnly, narrowOnLoad, writeFileAtomic } from "../durable-file.js";
 import { getRelayUrl } from "./_helpers.js";
 import { signedBootstrapBody } from "../relay-registration.js";
+import {
+  SMOKE_CAPABILITY,
+  SMOKE_CEILING_ATOMIC,
+  SMOKE_UNIT_COST_MICRO,
+  paySmokeTask,
+  type SmokeSigner,
+} from "./smoke-x402-pay.js";
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
-/** Per-call task unit cost; gross = unit * (1 + platformFeeRate). Stays small
- *  on purpose — the smoke is a validator, not a benchmark. */
-const SMOKE_UNIT_COST_USD = 0.01;
+/** Per-call task unit cost (net) for the listing body, derived from the
+ *  integer micro constant `SMOKE_UNIT_COST_MICRO`. The relay grosses it up:
+ *  gross = toMicro(net / (1 - platformFeeRate)) — 10526 atomic USDC at the
+ *  default 5% fee, which is the smoke's signing ceiling (`smoke-x402-pay.ts`).
+ *  Stays small on purpose — the smoke is a validator, not a benchmark. */
+const SMOKE_UNIT_COST_USD = Number(SMOKE_UNIT_COST_MICRO) / 1_000_000;
 
-/** Capability label exposed in the worker's listing. The relay doesn't
- *  enforce semantics on the string, only that pricing maps to it. */
-const SMOKE_CAPABILITY = "echo";
+/** The ceiling in dollars, for the operator's banner: "0.010526". */
+const SMOKE_CEILING_USD = (Number(SMOKE_CEILING_ATOMIC) / 1_000_000).toFixed(6);
 
 /** Persistent EOA storage. Each EOA file is a single-line `0x...` private
  *  key; never committed (gitignored via `.motebit/` blanket). */
@@ -79,6 +88,27 @@ const NETWORK_IDS = {
   testnet: "eip155:84532" as const,
 };
 
+export interface SmokeChain {
+  /** CAIP-2 network id. */
+  network: (typeof NETWORK_IDS)[keyof typeof NETWORK_IDS];
+  /** The smoke's own USDC contract on that network. */
+  asset: (typeof USDC_CONTRACTS)[keyof typeof USDC_CONTRACTS];
+  /** The `viem/chains` export name; `submitPaidTask` imports it lazily, so
+   *  this module never loads viem on CLI start. */
+  chain: "base" | "baseSepolia";
+}
+
+/**
+ * The only place the network id, the USDC address and the viem chain are
+ * chosen. `handleSmokeX402` calls it once and passes the result on, so the
+ * network the buyer signs on and the asset it signs for cannot disagree.
+ */
+export function smokeChain(useMainnet: boolean): SmokeChain {
+  return useMainnet
+    ? { network: NETWORK_IDS.mainnet, asset: USDC_CONTRACTS.mainnet, chain: "base" }
+    : { network: NETWORK_IDS.testnet, asset: USDC_CONTRACTS.testnet, chain: "baseSepolia" };
+}
+
 // ---------------------------------------------------------------------------
 // Public entry point
 // ---------------------------------------------------------------------------
@@ -86,13 +116,14 @@ const NETWORK_IDS = {
 export async function handleSmokeX402(config: CliConfig): Promise<void> {
   const useMainnet = process.argv.includes("--mainnet");
 
-  const network = useMainnet ? NETWORK_IDS.mainnet : NETWORK_IDS.testnet;
-  const usdcContract = useMainnet ? USDC_CONTRACTS.mainnet : USDC_CONTRACTS.testnet;
+  const chain = smokeChain(useMainnet);
+  const network = chain.network;
+  const usdcContract = chain.asset;
   const networkLabel = useMainnet ? "Base mainnet" : "Base Sepolia";
 
   if (useMainnet) {
     console.log(
-      "WARNING: running against Base MAINNET — this will spend real USDC (~$0.0105 per run).",
+      `WARNING: running against Base MAINNET — this will spend real USDC: it pays at most $${SMOKE_CEILING_USD} for this run; it is not a wallet limit.`,
     );
   } else {
     console.log(`Running against ${networkLabel} (testnet, no real money).`);
@@ -139,8 +170,10 @@ export async function handleSmokeX402(config: CliConfig): Promise<void> {
   console.log("");
 
   // 3. Worker registers a paid listing pointing at its EVM EOA. The
-  //    listing's pay_to_address is what the x402 gate uses for the
-  //    payTo callback at services/relay/src/tasks.ts:1264.
+  //    listing's pay_to_address only ARMS the relay's x402 gate; the 402's
+  //    payTo is the relay treasury (`x402Config.payToAddress`), never this
+  //    address — x402 is a relay-custody guest rail, and the worker is paid
+  //    from its virtual account at settlement.
   console.log("→ Worker posting listing...");
   await postWorkerListing(relayUrl, worker, workerEoa.address);
 
@@ -159,8 +192,7 @@ export async function handleSmokeX402(config: CliConfig): Promise<void> {
     buyer,
     buyerEoaPrivateKey: buyerEoa.privateKey,
     workerId: worker.motebitId,
-    network,
-    useMainnet,
+    chain,
   });
   console.log(`task_id=${taskId}`);
 
@@ -404,38 +436,30 @@ async function assertListingValid(relayUrl: string, worker: BootstrappedMotebit)
 // Buyer paid task submission via @x402/fetch
 // ---------------------------------------------------------------------------
 
-async function submitPaidTask(args: {
+/**
+ * The viem and EOA setup for the buyer, then the payment itself through
+ * `paySmokeTask` (its own module, so a test can see this call). Takes the
+ * `smokeChain` result, never a separate network and flag. Exported for tests.
+ */
+export async function submitPaidTask(args: {
   relayUrl: string;
   buyer: BootstrappedMotebit;
   buyerEoaPrivateKey: `0x${string}`;
   workerId: string;
-  network: string;
-  useMainnet: boolean;
+  chain: SmokeChain;
 }): Promise<string> {
+  const chain = args.chain;
   // Lazy imports — heavy deps, only loaded on the paid-flow path.
-  const { wrapFetchWithPayment, x402Client } = await import("@x402/fetch");
-  const { registerExactEvmScheme } = await import("@x402/evm/exact/client");
   const { createWalletClient, http, publicActions } = await import("viem");
   const { privateKeyToAccount } = await import("viem/accounts");
-  const { base, baseSepolia } = await import("viem/chains");
+  const viemChains = await import("viem/chains");
 
   const account = privateKeyToAccount(args.buyerEoaPrivateKey);
   const walletClient = createWalletClient({
     account,
-    chain: args.useMainnet ? base : baseSepolia,
+    chain: viemChains[chain.chain],
     transport: http(),
   }).extend(publicActions);
-
-  const client = new x402Client();
-  // Cast: viem's WalletClient with publicActions is structurally a
-  // ClientEvmSigner (per @x402/evm signer.d.mts), but the structural
-  // overlap isn't declared as a subtype relation in either library.
-  // The double-unknown cast satisfies ts-eslint's no-explicit-any
-  // without erasing the intentional cross-library boundary.
-  registerExactEvmScheme(client, {
-    signer: walletClient as unknown as Parameters<typeof registerExactEvmScheme>[1]["signer"],
-  });
-  const fetchWithPay = wrapFetchWithPayment(globalThis.fetch, client);
 
   const buyerToken = await mintSignedToken({
     motebitId: args.buyer.motebitId,
@@ -444,35 +468,21 @@ async function submitPaidTask(args: {
     audience: "task:submit",
   });
 
-  const idempotencyKey = crypto.randomUUID();
-  const taskBody = {
-    submitted_by: args.buyer.motebitId,
-    capability: SMOKE_CAPABILITY,
-    prompt: `motebit smoke x402 — ${new Date().toISOString()}`,
-    invocation_origin: "user-tap" as const,
-  };
-
-  const res = await fetchWithPay(
-    `${args.relayUrl}/agent/${encodeURIComponent(args.workerId)}/task`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${buyerToken}`,
-        "Idempotency-Key": idempotencyKey,
-      },
-      body: JSON.stringify(taskBody),
-    },
-  );
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`paid task POST failed (${String(res.status)}): ${text.slice(0, 200)}`);
-  }
-  const body = (await res.json()) as { task_id?: string };
-  if (!body.task_id) {
-    throw new Error("paid task POST returned no task_id");
-  }
-  return body.task_id;
+  return paySmokeTask({
+    relayUrl: args.relayUrl,
+    buyerToken,
+    buyerId: args.buyer.motebitId,
+    workerId: args.workerId,
+    network: chain.network,
+    asset: chain.asset,
+    // Cast: viem's WalletClient with publicActions is structurally a
+    // ClientEvmSigner (per @x402/evm signer.d.mts), but the structural
+    // overlap isn't declared as a subtype relation in either library.
+    // The double-unknown cast satisfies ts-eslint's no-explicit-any
+    // without erasing the intentional cross-library boundary.
+    signer: walletClient as unknown as SmokeSigner,
+    fetchImpl: globalThis.fetch,
+  });
 }
 
 // ---------------------------------------------------------------------------
