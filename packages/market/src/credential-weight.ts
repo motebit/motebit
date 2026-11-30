@@ -137,7 +137,9 @@ export function boundIssuerDid(vc: {
  * answers from its own records, never from the credential. The relay's answer
  * (`observedHiresByIssuer`, services/relay/src/task-routing.ts): the distinct
  * depth-0 receipts signed by the subject whose task's settlement row (for that
- * same receipt) names a delegator other than the subject, counted only for a
+ * same receipt) names a delegator other than the subject that the relay itself
+ * authenticated (a relay-custody row, or a P2P row whose payment verified on
+ * chain and whose submitter a signed token proved), counted only for a
  * delegator whose key is SOVEREIGN-bound (its id is the key's sovereign
  * commitment, recorded with proof of possession) and equals the issuer's key.
  * Every other delegator counts 0. `0` (or anything not a positive number)

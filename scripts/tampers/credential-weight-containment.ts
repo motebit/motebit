@@ -32,6 +32,18 @@
  *   - the self-delegation exclusion removed;
  *   - the subject filter neutralised (another worker's hires count).
  *
+ * Second cold review (F1, F3, F4): a P2P settlement row counts only for a
+ * verified payment by a submitter this relay verified; the holder-source check
+ * is pinned; the unparsable-date and keep-newest rules are held:
+ *
+ *   - the P2P payment-status filter dropped (a pending row counts);
+ *   - the claim's submitter_verified filter dropped (a peer's forward counts);
+ *   - the claim's submitted_by match dropped;
+ *   - the P2P branch removed / the relay-custody branch removed (regressions);
+ *   - the holder-source check widened to succession / backfill:registry / migration;
+ *   - an unparsable validFrom kept as NaN; hardware keeping the first, not the
+ *     newest; an unparsable validUntil kept (reputation and hardware).
+ *
  * Relay tests read `@motebit/market` through its `dist`, so no relay entry
  * edits the market package; market entries run the market's own tests (source).
  *
@@ -58,6 +70,14 @@ const HWO = "hardware-attestation containment (observed-hire rule)";
 const EXP = "credential-weight containment: expiry";
 const RHW = "hardware-attestation containment at the routing call site";
 const SOV = "the observed-hire join attributes hires only through a sovereign binding";
+const P2P = "P2P settlement rows count only for a verified payment by a verified submitter";
+const ESOV = "only an E-sov holder key binds an issuer to a delegator";
+const DATES = "credential-weight containment: unparsable dates and keep-newest";
+const SPOOF_TEST = "src/__tests__/credential-weight-federated-spoof.test.ts";
+const SPOOF =
+  "credential-weight containment: a peer's P2P forward naming a sovereign V as submitter credits V's key with no hire: pending, failed or verified";
+const SOURCE_CHECK =
+  '    const sovereign = held?.source === "register" || held?.source === "register-self";';
 
 const TAMPERS: TamperEntry[] = [
   {
@@ -314,6 +334,162 @@ const TAMPERS: TamperEntry[] = [
     pkg: RELAY,
     test: RELAY_TEST,
     red: `${SOV} the issuer's hire of a different worker does not count toward this subject`,
+  },
+  {
+    name: "relay join: P2P payment-status filter dropped",
+    edits: [
+      {
+        file: ROUTING,
+        from: "              AND s.payment_verification_status = 'verified'\n",
+        to: "",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${P2P} a P2P hire whose payment is still pending does not count`,
+  },
+  {
+    name: "relay join: the claim's submitter_verified filter dropped (a peer's forward counts)",
+    edits: [
+      {
+        file: ROUTING,
+        from: "                   AND c.submitter_verified = 1\n",
+        to: "",
+      },
+    ],
+    pkg: RELAY,
+    test: SPOOF_TEST,
+    red: SPOOF,
+  },
+  {
+    name: "relay join: the claim's submitted_by match dropped",
+    edits: [
+      {
+        file: ROUTING,
+        from: "                   AND c.submitted_by = s.delegator_id\n",
+        to: "",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${P2P} a verified P2P payment whose proof claim names another submitter does not count`,
+  },
+  {
+    name: "regression guard: the P2P branch removed",
+    edits: [
+      {
+        file: ROUTING,
+        from: "              s.settlement_mode = 'p2p'\n",
+        to: "              0 = 1 AND s.settlement_mode = 'p2p'\n",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${P2P} an honest P2P hire — payment verified, submitter proven by its own token — counts`,
+  },
+  {
+    name: "regression guard: the relay-custody branch removed",
+    edits: [
+      {
+        file: ROUTING,
+        from: "            COALESCE(s.settlement_mode, 'relay') = 'relay'\n",
+        to: "            0 = 1\n",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${R} regression: an honest issuer with N real hires and a matching credential contributes min(N, claim)`,
+  },
+  {
+    name: "relay join: holder source succession accepted",
+    edits: [
+      {
+        file: ROUTING,
+        from: SOURCE_CHECK,
+        to: '    const sovereign =\n      held?.source === "register" ||\n      held?.source === "register-self" ||\n      held?.source === "succession";',
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${ESOV} a delegator whose holder key was recorded by succession counts 0`,
+  },
+  {
+    name: "relay join: holder source backfill:registry accepted",
+    edits: [
+      {
+        file: ROUTING,
+        from: SOURCE_CHECK,
+        to: '    const sovereign =\n      held?.source === "register" ||\n      held?.source === "register-self" ||\n      held?.source === "backfill:registry";',
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${ESOV} a delegator whose holder key was recorded by backfill:registry counts 0`,
+  },
+  {
+    name: "relay join: holder source migration accepted",
+    edits: [
+      {
+        file: ROUTING,
+        from: SOURCE_CHECK,
+        to: '    const sovereign =\n      held?.source === "register" ||\n      held?.source === "register-self" ||\n      held?.source === "migration";',
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${ESOV} a delegator whose holder key was recorded by migration counts 0`,
+  },
+  {
+    name: "reputation: an unparsable validFrom kept as NaN",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    const issuedAtOrZero = Number.isFinite(issuedAt) ? issuedAt : 0;\n    const entry = { issuerDid, vc, issuedAt: issuedAtOrZero };",
+        to: "    const issuedAtOrZero = issuedAt;\n    const entry = { issuerDid, vc, issuedAt: issuedAtOrZero };",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${DATES} an unparsable validFrom reads as issuance time 0, so a dated credential of the same issuer replaces it`,
+  },
+  {
+    name: "hardware: keeps the first credential of an issuer, not the newest",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    const entry = { issuerDid, claim, issuedAt: issuedAtOrZero };\n    const slot = slotOf.get(issuerDid);\n    if (slot === undefined) {\n      slotOf.set(issuerDid, kept.length);\n      kept.push(entry);\n    } else if (entry.issuedAt > kept[slot]!.issuedAt) {",
+        to: "    const entry = { issuerDid, claim, issuedAt: issuedAtOrZero };\n    const slot = slotOf.get(issuerDid);\n    if (slot === undefined) {\n      slotOf.set(issuerDid, kept.length);\n      kept.push(entry);\n    } else if (entry.issuedAt < kept[slot]!.issuedAt) {",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${DATES} hardware: the most recent credential of an issuer is the one that contributes`,
+  },
+  {
+    name: "hardware: an unparsable validUntil kept",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    // Expiry filter: a credential past its `validUntil` contributes nothing.\n    if (vc.validUntil !== undefined && !(Date.parse(vc.validUntil) > now)) continue;",
+        to: "    // Expiry filter: a credential past its `validUntil` contributes nothing.\n    if (vc.validUntil !== undefined && Date.parse(vc.validUntil) < now) continue;",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${DATES} hardware: an unparsable validUntil contributes nothing`,
+  },
+  {
+    name: "reputation: an unparsable validUntil kept",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    // 0c. Expiry: a credential past its `validUntil` contributes nothing.\n    if (vc.validUntil !== undefined && !(Date.parse(vc.validUntil) > now)) continue;",
+        to: "    // 0c. Expiry: a credential past its `validUntil` contributes nothing.\n    if (vc.validUntil !== undefined && Date.parse(vc.validUntil) < now) continue;",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${EXP} an unparsable validUntil contributes nothing; an unexpired one still counts`,
   },
 ];
 

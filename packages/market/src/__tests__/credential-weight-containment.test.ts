@@ -276,3 +276,39 @@ describe("hardware-attestation containment (observed-hire rule)", () => {
     ).toBeNull();
   });
 });
+
+describe("credential-weight containment: unparsable dates and keep-newest", () => {
+  const SE: HardwareAttestationClaim = { platform: "secure_enclave", key_exported: false };
+  const SOFTWARE: HardwareAttestationClaim = { platform: "software", key_exported: false };
+
+  it("an unparsable validFrom reads as issuance time 0, so a dated credential of the same issuer replaces it", () => {
+    const garbled = { ...rep(ISSUER, 5, { successRate: 0.9 }), validFrom: "not-a-date" };
+    const dated = rep(ISSUER, 5, { ageMs: 3_600_000, successRate: 0.2 });
+    const result = aggregateCredentialReputation(
+      [garbled, dated],
+      unknownIssuerTrust,
+      observed({ [ISSUER]: 5 }),
+    );
+    expect(result).not.toBeNull();
+    expect(result!.success_rate).toBeCloseTo(0.2, 12);
+  });
+
+  it("hardware: the most recent credential of an issuer is the one that contributes", () => {
+    const older = hw(ISSUER, SE, 3_600_000);
+    const newer = hw(ISSUER, SOFTWARE, 0);
+    const result = aggregateHardwareAttestation(
+      [older, newer],
+      unknownIssuerTrust,
+      observed({ [ISSUER]: 1 }),
+    );
+    expect(result).not.toBeNull();
+    expect(result!.attestation_score).toBeCloseTo(0.1, 12);
+  });
+
+  it("hardware: an unparsable validUntil contributes nothing", () => {
+    const garbled = hw(ISSUER, SE, 0, "not-a-date");
+    expect(
+      aggregateHardwareAttestation([garbled], unknownIssuerTrust, observed({ [ISSUER]: 1 })),
+    ).toBeNull();
+  });
+});

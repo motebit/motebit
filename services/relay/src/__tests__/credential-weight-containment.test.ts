@@ -33,7 +33,7 @@ import type { SyncRelay } from "../index.js";
 import { createTaskRouter, observedHiresByIssuer } from "../task-routing.js";
 import type { RelayIdentity } from "../federation.js";
 import { createTestRelay, JSON_AUTH, jsonAuthWithIdempotency } from "./test-helpers.js";
-import { identityKey } from "../identity-keys.js";
+import { identityKey, recordIdentityKey } from "../identity-keys.js";
 
 const CAP = "containment_cap";
 
@@ -537,4 +537,104 @@ describe("the observed-hire join attributes hires only through a sovereign bindi
     expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
     expect(observedHiresByIssuer(relay.moteDb.db, other.motebitId)(issuer.did)).toBe(1);
   });
+});
+
+/**
+ * Seed a P2P hire as the relay records it: the archived depth-0 receipt, the
+ * P2P settlement audit row (payment status as given), and the proof claim
+ * admission wrote (`submitted_by` and whether a signed token proved it).
+ */
+function seedP2pHire(
+  worker: Agent,
+  delegatorId: string,
+  opts: { status: "pending" | "verified" | "failed"; claimedBy?: string; submitterVerified: 0 | 1 },
+): string {
+  const db = relay.moteDb.db;
+  const taskId = `p2p-task-${crypto.randomUUID()}`;
+  const sig = `sig-${crypto.randomUUID()}`;
+  const tx = `tx-${crypto.randomUUID()}`;
+  db.prepare(
+    `INSERT INTO relay_receipts
+       (motebit_id, task_id, parent_task_id, depth, status, suite, public_key, signature,
+        invocation_origin, receipt_json, received_at)
+     VALUES (?, ?, NULL, 0, 'completed', 'motebit-jcs-ed25519-b64-v1', ?, ?, NULL, '{}', ?)`,
+  ).run(worker.motebitId, taskId, bytesToHex(worker.kp.publicKey), sig, Date.now());
+  db.prepare(
+    `INSERT INTO relay_settlements
+       (settlement_id, allocation_id, task_id, motebit_id, receipt_hash, amount_settled,
+        platform_fee, platform_fee_rate, status, settled_at, settlement_mode, delegator_id,
+        receipt_signature, p2p_tx_hash, payment_verification_status)
+     VALUES (?, ?, ?, ?, '', 1000, 50, 0.05, 'completed', ?, 'p2p', ?, ?, ?, ?)`,
+  ).run(
+    crypto.randomUUID(),
+    `p2p-${taskId}`,
+    taskId,
+    worker.motebitId,
+    Date.now(),
+    delegatorId,
+    sig,
+    tx,
+    opts.status,
+  );
+  db.prepare(
+    "INSERT INTO relay_p2p_proof_claims (tx_hash, task_id, submitted_by, submitter_verified, claimed_at) VALUES (?, ?, ?, ?, ?)",
+  ).run(tx, taskId, opts.claimedBy ?? delegatorId, opts.submitterVerified, Date.now());
+  return taskId;
+}
+
+describe("P2P settlement rows count only for a verified payment by a verified submitter", () => {
+  it("an honest P2P hire — payment verified, submitter proven by its own token — counts", async () => {
+    const [issuer, subject] = [await newAgent(), await newAgent()];
+    seedP2pHire(subject, issuer.motebitId, { status: "verified", submitterVerified: 1 });
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(1);
+  });
+
+  it("a P2P hire whose payment is still pending does not count", async () => {
+    const [issuer, subject] = [await newAgent(), await newAgent()];
+    seedP2pHire(subject, issuer.motebitId, { status: "pending", submitterVerified: 1 });
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
+  });
+
+  it("a P2P hire whose payment failed verification does not count", async () => {
+    const [issuer, subject] = [await newAgent(), await newAgent()];
+    seedP2pHire(subject, issuer.motebitId, { status: "failed", submitterVerified: 1 });
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
+  });
+
+  it("a verified P2P payment whose submitter was only asserted (a peer's forward, the operator) does not count", async () => {
+    const [issuer, subject] = [await newAgent(), await newAgent()];
+    seedP2pHire(subject, issuer.motebitId, { status: "verified", submitterVerified: 0 });
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
+  });
+
+  it("a verified P2P payment whose proof claim names another submitter does not count", async () => {
+    const [issuer, other, subject] = [await newAgent(), await newAgent(), await newAgent()];
+    seedP2pHire(subject, issuer.motebitId, {
+      status: "verified",
+      submitterVerified: 1,
+      claimedBy: other.motebitId,
+    });
+    expect(observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(issuer.did)).toBe(0);
+  });
+});
+
+describe("only an E-sov holder key binds an issuer to a delegator", () => {
+  for (const source of ["succession", "backfill:registry", "migration"] as const) {
+    it(`a delegator whose holder key was recorded by ${source} counts 0`, async () => {
+      const subject = await newAgent();
+      const kp = await generateKeypair();
+      const hex = bytesToHex(kp.publicKey);
+      const delegatorId = `legacy-${crypto.randomUUID()}`;
+      recordIdentityKey(relay.moteDb.db, {
+        motebitId: delegatorId,
+        publicKey: hex,
+        source,
+        now: Date.now(),
+      });
+      seedHire(subject, delegatorId, `task-${crypto.randomUUID()}`, 0);
+      expect(
+        observedHiresByIssuer(relay.moteDb.db, subject.motebitId)(hexPublicKeyToDidKey(hex)),
+      ).toBe(0);
+    });
+  }
 });

@@ -2036,10 +2036,26 @@ export function receiptRelayTaskId(receipt: {
  *     ANOTHER task's tree, archived unverified, and never counts);
  *   - joined on `task_id` to the task's ONE `relay_settlements` row (the
  *     table guards allow one per task, for exactly the claimed receipt —
- *     `receipt_signature`, NULL on rows written before that column), whose
- *     `delegator_id` is the submitter the relay admitted the task for. Every
- *     answered task this relay admitted and paid or settled at zero gross
- *     writes that row, P2P (audit row) and relay-custody alike.
+ *     `receipt_signature`, NULL on rows written before that column). The
+ *     row's `delegator_id` is the submitter only where THIS relay
+ *     authenticated it, so a row counts only when:
+ *       - it is a relay-custody row (`settlement_mode` 'relay'): written only
+ *         for a task this relay admitted itself (tasks.ts: the executor of a
+ *         peer's forward writes none — `!isP2pTask && !isFederatedExecutor`),
+ *         and the submit door is always authenticated (middleware.ts
+ *         `dualAuth`), so `delegator_id` is the verified token's identity or
+ *         the operator's own assertion under the master token; or
+ *       - it is a P2P row whose payment the verifier CONFIRMED on chain
+ *         (`payment_verification_status` 'verified', p2p-verifier.ts
+ *         `markVerified` — both legs found, never the payer) AND whose proof
+ *         claim (`relay_p2p_proof_claims`, same tx, same task) records
+ *         `submitter_verified = 1` for that same `delegator_id`: the
+ *         submitter proved by a signed token on this relay, which admission
+ *         also binds the proof's PAYER to (tasks.ts, #918 round 2: the
+ *         transaction's payer must be an address the verified key derives).
+ *         A peer's forward records its asserted `submitted_by` with
+ *         `submitter_verified = 0` (federation-callbacks.ts) and a pending or
+ *         failed payment proves nothing, so neither counts.
  *   - the issuer's did:key resolves to a delegator ONLY through a SOVEREIGN
  *     binding: the key is the delegator's holder key AND that holder was
  *     recorded by E-sov (source `register` / `register-self`) — the write that
@@ -2058,8 +2074,11 @@ export function receiptRelayTaskId(receipt: {
  * issuer loses its credential weight until arc A3 (paid, verified hires only).
  *
  * Blind spots (each UNDER-counts, so the credential weighs less, never more):
- * a task this relay executed for a PEER relay's submitter (the executor writes
- * no settlement row; its origin's row lives on the origin), a self-delegation
+ * a task this relay executed for a PEER relay's submitter (a free one writes
+ * no settlement row here; a P2P one writes a row whose submitter only the peer
+ * asserted, which never counts), a P2P hire whose payment is not yet (or
+ * never) verified on chain, a P2P hire submitted under the master token
+ * (`submitter_verified = 0`), a self-delegation
  * (`delegator_id` is the subject, excluded), a task answered but never settled,
  * a task whose failed receipt was replaced by a completed one (the archive
  * keeps the first signature, the settlement row names the replacement's), a
@@ -2084,6 +2103,20 @@ export function observedHiresByIssuer(
         WHERE r.motebit_id = ?
           AND r.depth = 0
           AND (s.receipt_signature IS NULL OR s.receipt_signature = r.signature)
+          AND (
+            COALESCE(s.settlement_mode, 'relay') = 'relay'
+            OR (
+              s.settlement_mode = 'p2p'
+              AND s.payment_verification_status = 'verified'
+              AND EXISTS (
+                SELECT 1 FROM relay_p2p_proof_claims c
+                 WHERE c.tx_hash = s.p2p_tx_hash
+                   AND c.task_id = s.task_id
+                   AND c.submitted_by = s.delegator_id
+                   AND c.submitter_verified = 1
+              )
+            )
+          )
           AND s.delegator_id IS NOT NULL
           AND s.delegator_id <> ''
           AND s.delegator_id <> r.motebit_id`,
