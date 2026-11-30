@@ -143,17 +143,30 @@ export class TauriEventStore implements EventStoreAdapter {
    * desktop shares `~/.motebit/motebit.db` with the CLI, whose persistence
    * ladder sets a higher `user_version` (55+) — a desktop booting on that
    * file skips its own v11, so the migration alone cannot be relied on.
+   *
+   * A failed ensure (e.g. SQLITE_BUSY on the shared file) is never cached:
+   * the use that sees it fails, and the next use tries again.
    */
-  private readonly tombstoneTable: Promise<unknown>;
+  private tombstoneTable: Promise<unknown> | null = null;
 
   constructor(private invoke: InvokeFn) {
-    this.tombstoneTable = dbExecute(invoke, DELETED_MEMORY_NODES_DDL, []);
-    // Handled here so a failure surfaces at first use, not as an unhandled rejection.
-    this.tombstoneTable.catch(() => undefined);
+    // Started now; a failure surfaces at first use, never as an unhandled rejection.
+    this.ensureTombstoneTable().catch(() => undefined);
+  }
+
+  private ensureTombstoneTable(): Promise<unknown> {
+    if (this.tombstoneTable === null) {
+      const attempt = dbExecute(this.invoke, DELETED_MEMORY_NODES_DDL, []);
+      this.tombstoneTable = attempt;
+      attempt.catch(() => {
+        if (this.tombstoneTable === attempt) this.tombstoneTable = null;
+      });
+    }
+    return this.tombstoneTable;
   }
 
   async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
-    await this.tombstoneTable;
+    await this.ensureTombstoneTable();
     // Deletion redaction: record the node in the tombstone set FIRST, then
     // erase the content it left in this log (memory_formed.content,
     // memory_consolidated.reason), keeping the envelope, ids and
@@ -193,7 +206,7 @@ export class TauriEventStore implements EventStoreAdapter {
     // deleted_memory_nodes) and the write are atomic, so no delete can land
     // between a check and the INSERT (deleted-memory.ts in @motebit/event-log).
     const payload = storedPayloadSql(entry);
-    if (payload.expr !== "?") await this.tombstoneTable;
+    if (payload.expr !== "?") await this.ensureTombstoneTable();
     await dbExecute(
       this.invoke,
       `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)

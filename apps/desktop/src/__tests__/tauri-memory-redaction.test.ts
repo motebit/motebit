@@ -206,6 +206,48 @@ describe("TauriEventStore local memory redaction (file-backed)", () => {
     );
   });
 
+  it("a failed table ensure is not cached: the next use retries and succeeds", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "motebit-tauri-busy-"));
+    const db = new Database(join(dir, "motebit.db"));
+    cleanup.push(() => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    db.exec(`CREATE TABLE events (
+      event_id TEXT PRIMARY KEY, motebit_id TEXT NOT NULL, device_id TEXT,
+      event_type TEXT NOT NULL, payload TEXT NOT NULL, version_clock INTEGER NOT NULL,
+      timestamp INTEGER NOT NULL, tombstoned INTEGER NOT NULL DEFAULT 0
+    )`);
+    // No tombstone migration; the first CREATE TABLE attempt fails as busy.
+    let ddlAttempts = 0;
+    const invoke: InvokeFn = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      const sql = args!.sql as string;
+      if (sql.includes("CREATE TABLE IF NOT EXISTS deleted_memory_nodes") && ddlAttempts++ === 0) {
+        throw new Error("SQLITE_BUSY: database is locked");
+      }
+      const stmt = db.prepare(sql);
+      const params = (args!.params as unknown[]) ?? [];
+      if (cmd === "db_query") return stmt.all(...params) as T;
+      return stmt.run(...params).changes as T;
+    };
+    const store = new TauriEventStore(invoke);
+    const formed = (id: string): EventLogEntry => ({
+      event_id: id,
+      motebit_id: MOTEBIT_ID,
+      timestamp: 1,
+      version_clock: 1,
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: id, content: "x" },
+      tombstoned: false,
+    });
+    // The first use sees the construction-time attempt fail.
+    await expect(store.append(formed("a"))).rejects.toThrow(/SQLITE_BUSY/);
+    // The next use retries the ensure, and it succeeds.
+    await store.append(formed("b"));
+    expect(await store.redactMemoryContent(MOTEBIT_ID, "b")).toBe(1);
+    expect(ddlAttempts).toBe(2);
+  });
+
   it("deleting n1 does not redact n10", async () => {
     const store = new TauriEventStore(fileInvoke());
     await store.redactMemoryContent(MOTEBIT_ID, "n1");

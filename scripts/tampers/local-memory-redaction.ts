@@ -361,11 +361,22 @@ const TAMPERS: TamperEntry[] = [
     [
       {
         file: TAURI,
-        from: "    this.tombstoneTable = dbExecute(invoke, DELETED_MEMORY_NODES_DDL, []);\n",
-        to: "    this.tombstoneTable = Promise.resolve(DELETED_MEMORY_NODES_DDL);\n",
+        from: "      const attempt = dbExecute(this.invoke, DELETED_MEMORY_NODES_DDL, []);\n",
+        to: "      const attempt = Promise.resolve(DELETED_MEMORY_NODES_DDL);\n",
       },
     ],
     "on a file the CLI already migrated past the desktop's v11 (user_version 55, no tombstone table), a desktop boot can form and delete a memory",
+  ),
+  tauri(
+    "Tauri: a failed table ensure is cached forever",
+    [
+      {
+        file: TAURI,
+        from: "        if (this.tombstoneTable === attempt) this.tombstoneTable = null;\n",
+        to: "        if (this.tombstoneTable === null) this.tombstoneTable = attempt;\n",
+      },
+    ],
+    "a failed table ensure is not cached: the next use retries and succeeds",
   ),
 
   // --- Expo (mobile) ---

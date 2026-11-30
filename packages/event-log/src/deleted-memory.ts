@@ -15,13 +15,20 @@
  * `MEMORY_CONTENT_EVENT_TYPES` for the event types that can carry the same
  * text without naming the node, which this rule does not reach.
  *
- * Every adapter (in-memory, SQLite, IndexedDB, Tauri, Expo — and the relay,
- * which runs the SQLite adapter) keeps a durable TOMBSTONE SET of deleted
- * node ids per motebit, keyed (motebit_id, node_id): written by
- * `redactMemoryContent`, never removed by `compact` or horizon truncation.
- * Its write path is an indexed lookup in that set, so an event carrying a
- * deleted node's content (a sync pull, a re-pull after compaction, a late
- * consolidation log) is stored redacted.
+ * Every local adapter (in-memory, SQLite, IndexedDB, Tauri, Expo) keeps a
+ * durable TOMBSTONE SET of deleted node ids per motebit, keyed
+ * (motebit_id, node_id): written by `redactMemoryContent`, never removed by
+ * `compact` or horizon truncation. Its `append` / `appendWithClock` path is
+ * an indexed lookup in that set, so an event carrying a deleted node's
+ * content (a sync pull, a re-pull after compaction, a late consolidation
+ * log) is stored redacted.
+ *
+ * The relay runs the SQLite adapter, so its deletion propagation RECORDS
+ * tombstones too, but it does NOT apply them to pushed events: the relay's
+ * sync push doors write through `appendBoundEvent`
+ * (services/relay/src/identity-binding.ts), which bypasses this write path,
+ * so a re-push of a deleted node's `memory_formed` is stored as pushed.
+ * Open.
  *
  * Redaction keeps the event envelope (event_id, version_clock, timestamp)
  * and every id, so the audit trail and sync cursors are undisturbed.
