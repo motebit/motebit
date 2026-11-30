@@ -348,7 +348,8 @@ export async function absorbDelegationReceipts(
      * Credit trust only for a receipt whose signature VERIFIES — under the
      * delegatee's stored key, or else its embedded `public_key` (#943 round
      * 5, the owner record's intake). Without it, a receipt with no stored
-     * key keeps the old first-contact credit (the task path, unchanged).
+     * key earns nothing (the served-task path): an unverified receipt never
+     * credits trust. Arc A replaces this option with one admission boundary.
      */
     requireVerifiable?: boolean;
   } = {},
@@ -401,8 +402,12 @@ export async function absorbDelegationReceipts(
             ));
           if (verified) await deps.bumpTrustFromReceipt(dr, true);
         } else {
-          // No stored key — record as unverified first contact
-          await deps.bumpTrustFromReceipt(dr, true);
+          // No stored key and no `requireVerifiable` (the served-task path):
+          // credit nothing. An unverified receipt never credits trust — it
+          // was credited here as "first contact" with no signature check, so
+          // any receipt a task turn carried back raised `agent_trust` and
+          // issued reputation credentials. Arc A replaces this intake with
+          // one admission boundary.
         }
 
         // Compose chain trust through delegation tree (best-effort)
