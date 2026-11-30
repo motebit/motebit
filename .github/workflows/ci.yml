@@ -848,7 +848,9 @@ jobs:
     # npm-to-Rust version-mismatch and frontendDist checks run. What it no
     # longer proves per PR is a native arm64 build; release-desktop.yml still
     # builds the aarch64-apple-darwin release target before any desktop
-    # release. Revert to macos-latest when arm64 capacity is reliable.
+    # release. release-desktop.yml stays on macos-latest for both macOS
+    # targets, so a desktop release still needs arm64 capacity. Revert to
+    # macos-latest when arm64 capacity is reliable.
     runs-on: macos-15-intel
     timeout-minutes: 45
     env:
