@@ -128,20 +128,48 @@ export function boundIssuerDid(vc: {
 }
 
 /**
+ * How many of the subject's tasks the CALLER itself observed this issuer hire
+ * the subject for — `N_observed` in the containment rule below. The caller
+ * answers from its own records (the relay: distinct depth-0 receipts it
+ * admitted for tasks this issuer submitted to this subject), never from the
+ * credential. `0` (or anything not a positive number) means "not observed"
+ * and the issuer's credential contributes nothing.
+ */
+export type ObservedTaskCount = (issuerDid: string) => number;
+
+/**
  * Aggregate multiple peer-issued reputation credentials into a single
  * weighted reputation, using issuer trust as the authority signal.
  *
  * Pure function — no graph access, no side effects.
  *
+ * CONTAINMENT (2026-11-30, "contain the credential weight"; NOT the end-game —
+ * the reputation redesign is arc A): a credential never determines its own
+ * weight. Before this, every credential contributed, and its sample-size
+ * confidence came from the `task_count` it CLAIMS, so one issuer with one real
+ * hire posting 20 credentials at `task_count: 50` moved the subject's routing
+ * weight from 0.002 to 2.002. Now:
+ *   1. at most ONE credential contributes per (issuer, subject): the most
+ *      recent (`validFrom`) one that passes every per-credential filter;
+ *   2. its task count is `min(claimed, observedTaskCount(issuer))`, and an
+ *      issuer the caller never observed hiring the subject (`N_observed` 0, or
+ *      not establishable) contributes NOTHING.
+ *
  * @param credentials Reputation VCs about a single subject agent, each already
- *                    VERIFIED (issuer bound to signer) — see `issuerDidOf`.
+ *                    VERIFIED (issuer bound to signer) — see `issuerDidOf`. The
+ *                    per-pair rule keys on the issuer alone, because every
+ *                    credential here is about the same subject.
  * @param getIssuerTrust Returns the issuer's trust score [0,1] from the trust closure.
  *                       Accepts a did:key URI (the VC issuer field).
+ * @param observedTaskCount The caller's own count of this issuer's hires of the
+ *                          subject (required: there is no default that trusts
+ *                          the credential's claim).
  * @param config Optional tuning parameters.
  */
 export function aggregateCredentialReputation(
   credentials: ReadonlyArray<ReputationVC>,
   getIssuerTrust: (issuerDid: string) => number,
+  observedTaskCount: ObservedTaskCount,
   config?: CredentialWeightConfig,
 ): CredentialReputation | null {
   const halfLife = config?.freshnessHalfLifeMs ?? DEFAULT_FRESHNESS_HALF_LIFE_MS;
@@ -150,15 +178,10 @@ export function aggregateCredentialReputation(
 
   const now = Date.now();
 
-  // Weighted accumulators
-  let wSum = 0;
-  let wSuccessRate = 0;
-  let wLatency = 0;
-  let wTrustScore = 0;
-  let wAvailability = 0;
-  let wTaskCount = 0;
-  const issuers = new Set<string>();
-
+  // Pass 1 — per-credential filters, then the per-(issuer, subject) rule:
+  // keep only the most recent surviving credential of each issuer.
+  const kept: Array<{ issuerDid: string; vc: ReputationVC; issuedAt: number }> = [];
+  const slotOf = new Map<string, number>();
   for (const vc of credentials) {
     // Only process reputation credentials
     if (!vc.type.includes(VC_TYPE_REPUTATION)) continue;
@@ -174,22 +197,50 @@ export function aggregateCredentialReputation(
     // 0b. Revocation check: skip revoked credentials.
     if (config?.checkRevoked && vc.id && config.checkRevoked(vc.id)) continue;
 
+    const issuedAt = vc.validFrom ? new Date(vc.validFrom).getTime() : 0;
+    const issuedAtOrZero = Number.isFinite(issuedAt) ? issuedAt : 0;
+    const entry = { issuerDid, vc, issuedAt: issuedAtOrZero };
+    const slot = slotOf.get(issuerDid);
+    if (slot === undefined) {
+      slotOf.set(issuerDid, kept.length);
+      kept.push(entry);
+    } else if (entry.issuedAt > kept[slot]!.issuedAt) {
+      kept[slot] = entry;
+    }
+  }
+
+  // Weighted accumulators
+  let wSum = 0;
+  let wSuccessRate = 0;
+  let wLatency = 0;
+  let wTrustScore = 0;
+  let wAvailability = 0;
+  let wTaskCount = 0;
+  const issuers = new Set<string>();
+
+  // Pass 2 — weight the one credential each issuer may contribute.
+  for (const { issuerDid, vc, issuedAt } of kept) {
+    const subject = vc.credentialSubject;
+
     // 1. Issuer authority: how much do we trust the attester?
     const issuerTrust = getIssuerTrust(issuerDid);
     if (issuerTrust < minTrust) continue;
 
     // 2. Freshness: exponential decay from issuance time
-    const issuedAt = vc.validFrom ? new Date(vc.validFrom).getTime() : 0;
     const age = Math.max(0, now - issuedAt);
     const freshness = Math.exp((-age * Math.LN2) / halfLife);
 
-    // 3. Sample confidence: saturating function of task count
-    const taskCount = subject.task_count ?? subject.sample_size ?? 1;
+    // 3. Sample confidence: saturating function of the task count — the
+    //    claim, capped by what the caller itself observed. Unobserved ⇒ none.
+    const claimed = subject.task_count ?? subject.sample_size ?? 1;
+    const observed = observedTaskCount(issuerDid);
+    if (!(observed > 0)) continue;
+    const taskCount = Math.min(claimed, observed);
     const confidence = Math.min(taskCount, satK) / satK;
 
     // Combined weight: authority × freshness × confidence
     const w = issuerTrust * freshness * confidence;
-    if (w <= 0) continue;
+    if (!(w > 0)) continue;
 
     wSum += w;
     wSuccessRate += w * subject.success_rate;
@@ -259,6 +310,9 @@ export interface HardwareAttestationAggregate {
  *   - revoked credentials are filtered out (caller-supplied predicate)
  *   - issuer trust below `minIssuerTrust` is filtered out
  *   - freshness decays exponentially with `freshnessHalfLifeMs` half-life
+ *   - at most one credential per (issuer, subject) contributes: the most
+ *     recent (the reputation containment's rule 1; rule 2, the observed-hire
+ *     cap, does not apply — a hardware claim carries no task count)
  *
  * Confidence is fixed at 1.0 per credential (a hardware-attestation claim
  * is not a sample-size measurement — it's a single binary "this device
@@ -281,11 +335,12 @@ export function aggregateHardwareAttestation(
 
   const now = Date.now();
 
-  let wSum = 0;
-  let wScore = 0;
-  const issuers = new Set<string>();
-  const platforms: Record<string, number> = {};
-
+  // Per-(issuer, subject) rule, the sibling of the reputation containment
+  // above: one issuer re-posting its claim N times must not outvote another
+  // issuer's single claim in the weighted average. The most recent surviving
+  // credential of each issuer is the only one that contributes.
+  const kept: Array<{ issuerDid: string; claim: HardwareAttestationClaim; issuedAt: number }> = [];
+  const slotOf = new Map<string, number>();
   for (const vc of credentials) {
     // Only AgentTrustCredentials contribute to hardware-attestation aggregation.
     if (!vc.type.includes(VC_TYPE_TRUST)) continue;
@@ -305,19 +360,36 @@ export function aggregateHardwareAttestation(
     // Revocation filter.
     if (config?.checkRevoked && vc.id && config.checkRevoked(vc.id)) continue;
 
+    const issuedAt = vc.validFrom ? new Date(vc.validFrom).getTime() : 0;
+    const issuedAtOrZero = Number.isFinite(issuedAt) ? issuedAt : 0;
+    const entry = { issuerDid, claim, issuedAt: issuedAtOrZero };
+    const slot = slotOf.get(issuerDid);
+    if (slot === undefined) {
+      slotOf.set(issuerDid, kept.length);
+      kept.push(entry);
+    } else if (entry.issuedAt > kept[slot]!.issuedAt) {
+      kept[slot] = entry;
+    }
+  }
+
+  let wSum = 0;
+  let wScore = 0;
+  const issuers = new Set<string>();
+  const platforms: Record<string, number> = {};
+
+  for (const { issuerDid, claim, issuedAt } of kept) {
     // Issuer authority.
     const issuerTrust = getIssuerTrust(issuerDid);
     if (issuerTrust < minTrust) continue;
 
     // Freshness decay.
-    const issuedAt = vc.validFrom ? new Date(vc.validFrom).getTime() : 0;
     const age = Math.max(0, now - issuedAt);
     const freshness = Math.exp((-age * Math.LN2) / halfLife);
 
     // Combined weight: authority × freshness. (Confidence omitted — see
     // function-level doc; a single hardware claim is not a sample.)
     const w = issuerTrust * freshness;
-    if (w <= 0) continue;
+    if (!(w > 0)) continue;
 
     const claimScore = scoreAttestation(claim);
 

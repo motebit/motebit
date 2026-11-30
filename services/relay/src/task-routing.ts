@@ -8,7 +8,7 @@
 
 import type { CandidateProfile, TaskRequirements } from "@motebit/market";
 import { aggregateCredentialReputation, aggregateHardwareAttestation } from "@motebit/market";
-import type { ReputationVC, TrustVC } from "@motebit/market";
+import type { ObservedTaskCount, ReputationVC, TrustVC } from "@motebit/market";
 import type {
   CapabilityPrice,
   AgentTrustRecord,
@@ -47,7 +47,7 @@ import type { CircuitBreakerConfig, CircuitBreakerState } from "@motebit/circuit
 import { createLogger } from "./logger.js";
 import { UNSETTLED_CLAIM_IN_ARCHIVE, UNSETTLED_CLAIM_IN_QUEUE } from "./task-queue.js";
 import { ON_SHELF, ON_SHELF_PREDICATE } from "./registry-delist.js";
-import { verificationKeyFor } from "./identity-keys.js";
+import { keysHeldBy, verificationKeyFor } from "./identity-keys.js";
 import {
   readBoundReputationCredentialsForRouting,
   readBoundTrustCredentialsForRouting,
@@ -415,7 +415,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
             .filter((vc): vc is ReputationVC => vc != null);
           if (vcs.length > 0) {
             credential_reputation =
-              aggregateCredentialReputation(vcs, getIssuerTrust, { checkRevoked }) ?? undefined;
+              containedReputation(db, mid, vcs, getIssuerTrust, checkRevoked) ?? undefined;
           }
         }
       } catch {
@@ -2019,4 +2019,109 @@ export function receiptRelayTaskId(receipt: {
   const r = receipt.relay_task_id;
   if (typeof r === "string" && r !== "") return r;
   return typeof receipt.task_id === "string" ? receipt.task_id : "";
+}
+
+/**
+ * `N_observed` for the credential-weight CONTAINMENT (2026-11-30; not the
+ * end-game — the reputation redesign is arc A): for each reputation
+ * credential's issuer, how many of `subjectMotebitId`'s tasks THIS relay saw
+ * that issuer hire the subject for. `aggregateCredentialReputation`
+ * (`@motebit/market`) caps the credential's claimed `task_count` at this
+ * number and drops an issuer whose count is 0, so a credential never
+ * determines its own weight.
+ *
+ * The join, from records the relay already holds and never prunes:
+ *   - `relay_receipts` at depth 0 signed by the subject — the answers this
+ *     relay admitted (a row at any other depth is a nested copy out of
+ *     ANOTHER task's tree, archived unverified, and never counts);
+ *   - joined on `task_id` to the task's ONE `relay_settlements` row (the
+ *     table guards allow one per task, for exactly the claimed receipt —
+ *     `receipt_signature`, NULL on rows written before that column), whose
+ *     `delegator_id` is the submitter the relay admitted the task for. Every
+ *     answered task this relay admitted and paid or settled at zero gross
+ *     writes that row, P2P (audit row) and relay-custody alike.
+ *   - the issuer's did:key resolves to a delegator when it is one of the keys
+ *     the relay holds for that delegator (`keysHeldBy` — every key a
+ *     submission token from that identity could have verified under).
+ *
+ * Blind spots (each UNDER-counts, so the credential weighs less, never more):
+ * a task this relay executed for a PEER relay's submitter (the executor writes
+ * no settlement row; its origin's row lives on the origin), a self-delegation
+ * (`delegator_id` is the subject, excluded), a task answered but never settled,
+ * and an issuer whose signing key this relay holds for no identity. Not a blind
+ * spot but a limit of containment: free hires ARE real hires and count, so a
+ * submitter can still raise its own `N_observed` with zero-cost tasks — bounded
+ * by the saturation constant and by one credential per issuer (arc A).
+ */
+export function observedHiresByIssuer(
+  db: DatabaseDriver,
+  subjectMotebitId: string,
+): ObservedTaskCount {
+  const rows = db
+    .prepare(
+      `SELECT s.delegator_id AS delegator_id, r.task_id AS task_id
+         FROM relay_receipts r
+         JOIN relay_settlements s ON s.task_id = r.task_id
+        WHERE r.motebit_id = ?
+          AND r.depth = 0
+          AND (s.receipt_signature IS NULL OR s.receipt_signature = r.signature)
+          AND s.delegator_id IS NOT NULL
+          AND s.delegator_id <> ''
+          AND s.delegator_id <> r.motebit_id`,
+    )
+    .all(subjectMotebitId) as Array<{ delegator_id: string; task_id: string }>;
+
+  // Delegator → the distinct tasks this relay saw it hire the subject for,
+  // and the keys this relay holds for that delegator (lowercased).
+  const tasksByDelegator = new Map<string, Set<string>>();
+  for (const row of rows) {
+    let tasks = tasksByDelegator.get(row.delegator_id);
+    if (tasks === undefined) {
+      tasks = new Set();
+      tasksByDelegator.set(row.delegator_id, tasks);
+    }
+    tasks.add(row.task_id);
+  }
+  const keysByDelegator = new Map<string, Set<string>>();
+  for (const delegator of tasksByDelegator.keys()) {
+    keysByDelegator.set(
+      delegator,
+      new Set([...keysHeldBy(db, delegator)].map((k) => k.toLowerCase())),
+    );
+  }
+
+  return (issuerDid: string): number => {
+    let issuerKey: string;
+    try {
+      issuerKey = bytesToHex(didKeyToPublicKey(issuerDid)).toLowerCase();
+    } catch {
+      return 0; // not a did:key — no identity this relay can attribute hires to
+    }
+    const tasks = new Set<string>();
+    for (const [delegator, delegatorTasks] of tasksByDelegator) {
+      if (!keysByDelegator.get(delegator)?.has(issuerKey)) continue;
+      for (const t of delegatorTasks) tasks.add(t);
+    }
+    return tasks.size;
+  };
+}
+
+/**
+ * The candidate's reputation for scored routing, under the credential-weight
+ * containment: `aggregateCredentialReputation` with this relay's own
+ * observed-hire count (`observedHiresByIssuer`), never the credentials' claims.
+ */
+function containedReputation(
+  db: DatabaseDriver,
+  subjectMotebitId: string,
+  vcs: ReadonlyArray<ReputationVC>,
+  getIssuerTrust: (issuerDid: string) => number,
+  checkRevoked: (credentialId: string) => boolean,
+): ReturnType<typeof aggregateCredentialReputation> {
+  return aggregateCredentialReputation(
+    vcs,
+    getIssuerTrust,
+    observedHiresByIssuer(db, subjectMotebitId),
+    { checkRevoked },
+  );
 }

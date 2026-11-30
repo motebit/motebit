@@ -12,6 +12,13 @@ import {
 } from "../credential-weight.js";
 import type { ReputationVC, TrustVC } from "../credential-weight.js";
 
+/**
+ * Every hire the credential claims was observed: these tests exercise the other
+ * filters, so the containment's observed-hire cap must not be what decides them
+ * (`credential-weight-containment.test.ts` tests the cap).
+ */
+const observedAll = (): number => Number.POSITIVE_INFINITY;
+
 const SUBJECT = "did:key:z6MkSubject";
 const TRUSTED = "did:key:z6MkTrusted";
 
@@ -68,13 +75,17 @@ const trustsEverything = (_did: unknown) => 1;
 
 describe("issuer form in credential aggregation", () => {
   it("filters a self-issued credential whose issuer is the object form {id: subject}", () => {
-    expect(aggregateCredentialReputation([rep({ id: SUBJECT })], trustsEverything)).toBeNull();
+    expect(
+      aggregateCredentialReputation([rep({ id: SUBJECT })], trustsEverything, observedAll),
+    ).toBeNull();
     expect(aggregateHardwareAttestation([trust({ id: SUBJECT })], trustsEverything)).toBeNull();
   });
 
   it("gives no weight to a credential whose issuer names no DID", () => {
     for (const issuer of [{}, { id: 7 }, null, ""]) {
-      expect(aggregateCredentialReputation([rep(issuer)], trustsEverything)).toBeNull();
+      expect(
+        aggregateCredentialReputation([rep(issuer)], trustsEverything, observedAll),
+      ).toBeNull();
       expect(aggregateHardwareAttestation([trust(issuer)], trustsEverything)).toBeNull();
     }
   });
@@ -85,8 +96,8 @@ describe("issuer form in credential aggregation", () => {
       seen.push(did);
       return did === TRUSTED ? 1 : 0;
     };
-    const asObject = aggregateCredentialReputation([rep({ id: TRUSTED })], byDid);
-    const asString = aggregateCredentialReputation([rep(TRUSTED)], byDid);
+    const asObject = aggregateCredentialReputation([rep({ id: TRUSTED })], byDid, observedAll);
+    const asString = aggregateCredentialReputation([rep(TRUSTED)], byDid, observedAll);
     expect(asObject?.total_weight).toBeGreaterThan(0);
     expect(asObject?.total_weight).toBeCloseTo(asString!.total_weight, 6);
     expect(seen.every((d) => d === TRUSTED)).toBe(true);

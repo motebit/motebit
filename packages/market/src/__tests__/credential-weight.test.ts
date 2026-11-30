@@ -7,6 +7,13 @@ import {
 import type { CredentialReputation, ReputationVC, TrustVC } from "../credential-weight.js";
 import type { HardwareAttestationClaim } from "@motebit/protocol";
 
+/**
+ * Every hire the credential claims was observed: these tests exercise the other
+ * filters, so the containment's observed-hire cap must not be what decides them
+ * (`credential-weight-containment.test.ts` tests the cap).
+ */
+const observedAll = (): number => Number.POSITIVE_INFINITY;
+
 // ── Helpers ─────────────────────────────────────────────────────────
 
 function makeRepVC(
@@ -40,19 +47,19 @@ const lowTrust = () => 0.02;
 
 describe("aggregateCredentialReputation", () => {
   it("returns null for empty credentials array", () => {
-    const result = aggregateCredentialReputation([], highTrust);
+    const result = aggregateCredentialReputation([], highTrust, observedAll);
     expect(result).toBeNull();
   });
 
   it("returns null when all issuers below minimum trust", () => {
     const vc = makeRepVC("did:key:untrusted");
-    const result = aggregateCredentialReputation([vc], lowTrust);
+    const result = aggregateCredentialReputation([vc], lowTrust, observedAll);
     expect(result).toBeNull();
   });
 
   it("aggregates a single credential from a trusted issuer", () => {
     const vc = makeRepVC("did:key:trusted-1");
-    const result = aggregateCredentialReputation([vc], highTrust);
+    const result = aggregateCredentialReputation([vc], highTrust, observedAll);
 
     expect(result).not.toBeNull();
     expect(result!.success_rate).toBeCloseTo(0.95);
@@ -67,7 +74,7 @@ describe("aggregateCredentialReputation", () => {
 
     const getIssuerTrust = (did: string) => (did === "did:key:high-trust" ? 0.9 : 0.1);
 
-    const result = aggregateCredentialReputation([vcHigh, vcLow], getIssuerTrust);
+    const result = aggregateCredentialReputation([vcHigh, vcLow], getIssuerTrust, observedAll);
 
     expect(result).not.toBeNull();
     // Weighted toward high-trust issuer's 1.0, not the average 0.75
@@ -82,7 +89,7 @@ describe("aggregateCredentialReputation", () => {
       validFrom: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString(), // 7 days ago
     });
 
-    const result = aggregateCredentialReputation([fresh, stale], highTrust, {
+    const result = aggregateCredentialReputation([fresh, stale], highTrust, observedAll, {
       freshnessHalfLifeMs: 24 * 60 * 60 * 1000, // 1 day
     });
 
@@ -95,7 +102,7 @@ describe("aggregateCredentialReputation", () => {
     const manyTasks = makeRepVC("did:key:issuer-a", { task_count: 100, success_rate: 0.7 });
     const fewTasks = makeRepVC("did:key:issuer-b", { task_count: 2, success_rate: 1.0 });
 
-    const result = aggregateCredentialReputation([manyTasks, fewTasks], highTrust);
+    const result = aggregateCredentialReputation([manyTasks, fewTasks], highTrust, observedAll);
 
     expect(result).not.toBeNull();
     // The 100-task credential should dominate over the 2-task one
@@ -107,7 +114,7 @@ describe("aggregateCredentialReputation", () => {
     const vc2 = makeRepVC("did:key:bob");
     const vc3 = makeRepVC("did:key:alice"); // duplicate issuer
 
-    const result = aggregateCredentialReputation([vc1, vc2, vc3], highTrust);
+    const result = aggregateCredentialReputation([vc1, vc2, vc3], highTrust, observedAll);
 
     expect(result).not.toBeNull();
     expect(result!.issuer_count).toBe(2); // alice + bob
@@ -120,7 +127,11 @@ describe("aggregateCredentialReputation", () => {
       type: ["VerifiableCredential", "AgentTrustCredential"],
     };
 
-    const result = aggregateCredentialReputation([repVC, nonRepVC as ReputationVC], highTrust);
+    const result = aggregateCredentialReputation(
+      [repVC, nonRepVC as ReputationVC],
+      highTrust,
+      observedAll,
+    );
 
     expect(result).not.toBeNull();
     expect(result!.issuer_count).toBe(1); // Only the reputation VC counted
@@ -133,7 +144,11 @@ describe("aggregateCredentialReputation", () => {
     // Map: trusted issuer gets 0.9, untrusted gets 0.01 (below default min 0.05)
     const getIssuerTrust = (did: string) => (did === "did:key:trusted" ? 0.9 : 0.01);
 
-    const result = aggregateCredentialReputation([trustedVC, untrustedVC], getIssuerTrust);
+    const result = aggregateCredentialReputation(
+      [trustedVC, untrustedVC],
+      getIssuerTrust,
+      observedAll,
+    );
 
     expect(result).not.toBeNull();
     // Only the trusted issuer should contribute
@@ -148,7 +163,7 @@ describe("aggregateCredentialReputation", () => {
     // Both issuers return 0.3, but minTrust is 0.5
     const getIssuerTrust = () => 0.3;
 
-    const result = aggregateCredentialReputation([vc1, vc2], getIssuerTrust, {
+    const result = aggregateCredentialReputation([vc1, vc2], getIssuerTrust, observedAll, {
       minIssuerTrust: 0.5,
     });
 
@@ -167,7 +182,7 @@ describe("aggregateCredentialReputation", () => {
       return 0.9;
     };
 
-    const result = aggregateCredentialReputation([vc1, vc2, vc3], getIssuerTrust);
+    const result = aggregateCredentialReputation([vc1, vc2, vc3], getIssuerTrust, observedAll);
 
     expect(result).not.toBeNull();
     // Low-trust issuer skipped, only medium and high contribute
@@ -321,7 +336,7 @@ describe("Revocation-aware credential aggregation", () => {
     const vc2 = { ...makeRepVC("did:key:issuer-b"), id: "cred-2" };
 
     const revoked = new Set(["cred-1"]);
-    const result = aggregateCredentialReputation([vc1, vc2], highTrust, {
+    const result = aggregateCredentialReputation([vc1, vc2], highTrust, observedAll, {
       checkRevoked: (id) => revoked.has(id),
     });
 
@@ -331,14 +346,14 @@ describe("Revocation-aware credential aggregation", () => {
 
   it("works without checkRevoked callback (backward compat)", () => {
     const vc = { ...makeRepVC("did:key:issuer"), id: "cred-1" };
-    const result = aggregateCredentialReputation([vc], highTrust);
+    const result = aggregateCredentialReputation([vc], highTrust, observedAll);
     expect(result).not.toBeNull();
     expect(result!.issuer_count).toBe(1);
   });
 
   it("skips credentials without id even with checkRevoked set", () => {
     const vc = makeRepVC("did:key:issuer"); // no id field
-    const result = aggregateCredentialReputation([vc], highTrust, {
+    const result = aggregateCredentialReputation([vc], highTrust, observedAll, {
       checkRevoked: () => true, // would revoke everything with an id
     });
     expect(result).not.toBeNull(); // id-less VC not checked
@@ -348,7 +363,7 @@ describe("Revocation-aware credential aggregation", () => {
     const vc1 = { ...makeRepVC("did:key:issuer-a"), id: "cred-1" };
     const vc2 = { ...makeRepVC("did:key:issuer-b"), id: "cred-2" };
 
-    const result = aggregateCredentialReputation([vc1, vc2], highTrust, {
+    const result = aggregateCredentialReputation([vc1, vc2], highTrust, observedAll, {
       checkRevoked: () => true,
     });
     expect(result).toBeNull();
@@ -359,13 +374,13 @@ describe("Sybil defense — self-attestation filtering", () => {
   it("ignores credentials where issuer === subject", () => {
     // Agent vouching for itself — tautological, zero trust signal
     const selfVC = makeRepVC("did:motebit:subject-1", { id: "did:motebit:subject-1" });
-    const result = aggregateCredentialReputation([selfVC], highTrust);
+    const result = aggregateCredentialReputation([selfVC], highTrust, observedAll);
     expect(result).toBeNull(); // Self-attestation filtered, no credentials left
   });
 
   it("keeps credentials where issuer !== subject", () => {
     const peerVC = makeRepVC("did:motebit:peer-agent", { id: "did:motebit:subject-1" });
-    const result = aggregateCredentialReputation([peerVC], highTrust);
+    const result = aggregateCredentialReputation([peerVC], highTrust, observedAll);
     expect(result).not.toBeNull();
     expect(result!.success_rate).toBeCloseTo(0.95);
   });
@@ -381,7 +396,7 @@ describe("Sybil defense — self-attestation filtering", () => {
       success_rate: 0.7,
       task_count: 10,
     });
-    const result = aggregateCredentialReputation([selfVC, peerVC], highTrust);
+    const result = aggregateCredentialReputation([selfVC, peerVC], highTrust, observedAll);
     expect(result).not.toBeNull();
     // Result should reflect the peer's 0.7, not the self-inflated 1.0
     expect(result!.success_rate).toBeCloseTo(0.7);
