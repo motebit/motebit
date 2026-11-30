@@ -3,10 +3,12 @@
  * `sla.availability_guarantee`, `regulatory_risk`) at the relay — containment
  * under arc A's default-deny principle.
  *
- *  - Write time: a claim outside its published range (spec/schemas
- *    agent-service-listing: availability a fraction in [0, 1], latency a
- *    positive number of ms, regulatory risk in [0, ∞)) or non-finite is
- *    refused 400 and nothing is stored.
+ *  - Write time: a non-finite or out-of-range claim is refused 400 and
+ *    nothing is stored (an existing listing stays as it was). Availability in
+ *    [0, 1] and regulatory risk in [0, ∞) are the published ranges
+ *    (spec/schemas agent-service-listing); latency > 0 is a bound this relay
+ *    chose, stricter than the published schema, which gives max_latency_ms
+ *    no bound.
  *  - Ranking: through the relay's own routing call site
  *    (`GET /api/v1/market/candidates`), a worker's claims move nothing; a
  *    relay-measured latency still does. The ranking rule itself lives in
@@ -44,7 +46,7 @@ function listingCount(r: SyncRelay, motebitId: string): number {
   ).n;
 }
 
-describe("POST /listing — self-declared claims must be in their published range", () => {
+describe("POST /listing — self-declared claims must be in range", () => {
   // Raw JSON bodies: `1e400` parses to Infinity, which JSON.stringify cannot emit.
   const REFUSED: Array<[string, string]> = [
     ["availability 50", '{"sla":{"max_latency_ms":5000,"availability_guarantee":50}}'],
@@ -79,6 +81,30 @@ describe("POST /listing — self-declared claims must be in their published rang
     const res = await postListing(relay, AGENT, rawBody);
     expect(res.status).toBe(200);
     expect(listingCount(relay, AGENT)).toBe(1);
+  });
+
+  it("a refused update leaves the prior listing stored unchanged", async () => {
+    relay = await createTestRelay();
+    const ok = await postListing(
+      relay,
+      AGENT,
+      '{"capabilities":["prior-cap"],"description":"prior","sla":{"max_latency_ms":2000,"availability_guarantee":0.9},"regulatory_risk":0.1}',
+    );
+    expect(ok.status).toBe(200);
+    const read = (): unknown =>
+      relay!.moteDb.db
+        .prepare("SELECT * FROM relay_service_listings WHERE motebit_id = ?")
+        .all(AGENT);
+    const before = read();
+    expect(before).toHaveLength(1);
+
+    const refused = await postListing(
+      relay,
+      AGENT,
+      '{"capabilities":["new-cap"],"description":"new","sla":{"max_latency_ms":2000,"availability_guarantee":50}}',
+    );
+    expect(refused.status).toBe(400);
+    expect(read()).toEqual(before);
   });
 });
 

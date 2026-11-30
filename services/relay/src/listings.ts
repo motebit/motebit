@@ -80,9 +80,12 @@ export function registerListingsRoutes(deps: ListingsDeps): void {
     // Self-declared SLA / risk claims are stored and shown as unverified
     // claims and never ranked (@motebit/market UNVERIFIED_LISTING_CLAIMS_NOTE —
     // containment under arc A's default-deny principle). What is stored must
-    // still be in the published range (spec/schemas agent-service-listing):
-    // availability a fraction in [0, 1], latency a positive number of ms,
-    // regulatory risk in [0, ∞). Non-finite and out-of-range values refuse.
+    // still be sane: availability a fraction in [0, 1] and regulatory risk in
+    // [0, ∞) (the published ranges, spec/schemas agent-service-listing), and
+    // latency a positive number of ms — a bound this relay chose, stricter
+    // than the published schema, which gives max_latency_ms no bound.
+    // Non-finite and out-of-range values refuse before the old listing is
+    // replaced.
     const claimRefusal = listingClaimRefusal(body);
     if (claimRefusal) throw new HTTPException(400, { message: claimRefusal });
 

@@ -32,7 +32,7 @@ const RELAY_TEST = "src/__tests__/listing-claims-no-ranking.test.ts";
 
 const M = "listing claims contribute nothing to ranking";
 const G = "listing claims containment — regression guards";
-const V = "POST /listing — self-declared claims must be in their published range";
+const V = "POST /listing — self-declared claims must be in range";
 const C = "GET /market/candidates — listing claims move nothing; measured latency still does";
 
 const RED = {
@@ -45,6 +45,7 @@ const RED = {
   availRange: `${V} refuses availability 50 with 400 and stores no listing`,
   latRange: `${V} refuses latency 0 with 400 and stores no listing`,
   riskRange: `${V} refuses risk -0.9 with 400 and stores no listing`,
+  priorKept: `${V} a refused update leaves the prior listing stored unchanged`,
   callSite: `${C} a worker declaring latency 1, availability 1, risk 0 scores exactly a worker declaring nothing`,
 };
 
@@ -141,6 +142,24 @@ const TAMPERS: TamperEntry[] = [
       file: LISTINGS,
       from: "(isFiniteNumber(risk) && risk >= 0)",
       to: "isFiniteNumber(risk)",
+    },
+  ]),
+
+  relay("range check moved below the DELETE of the prior listing", RED.priorKept, [
+    {
+      file: LISTINGS,
+      from: `    const claimRefusal = listingClaimRefusal(body);
+    if (claimRefusal) throw new HTTPException(400, { message: claimRefusal });
+
+    const now = Date.now();
+    moteDb.db.prepare("DELETE FROM relay_service_listings WHERE motebit_id = ?").run(motebitId);
+`,
+      to: `    const now = Date.now();
+    moteDb.db.prepare("DELETE FROM relay_service_listings WHERE motebit_id = ?").run(motebitId);
+
+    const claimRefusal = listingClaimRefusal(body);
+    if (claimRefusal) throw new HTTPException(400, { message: claimRefusal });
+`,
     },
   ]),
 
