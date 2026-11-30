@@ -444,7 +444,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
             .filter((vc): vc is TrustVC => vc != null);
           if (vcs.length > 0) {
             hardware_attestation_aggregate =
-              aggregateHardwareAttestation(vcs, getIssuerTrust, { checkRevoked }) ?? undefined;
+              containedHardwareAttestation(db, mid, vcs, getIssuerTrust, checkRevoked) ?? undefined;
           }
         }
       } catch {
@@ -2119,6 +2119,29 @@ function containedReputation(
   checkRevoked: (credentialId: string) => boolean,
 ): ReturnType<typeof aggregateCredentialReputation> {
   return aggregateCredentialReputation(
+    vcs,
+    getIssuerTrust,
+    observedHiresByIssuer(db, subjectMotebitId),
+    { checkRevoked },
+  );
+}
+
+/**
+ * The candidate's hardware-attestation aggregate for scored routing, under the
+ * same containment: a peer's AgentTrustCredential counts only when this relay
+ * saw its issuer hire the candidate (`observedHiresByIssuer`), one per issuer.
+ * Its `attestation_score` replaces the candidate's own claim in the routing
+ * edge (`graph-routing.ts` `edgeHwScores`), and nothing re-verifies the claim
+ * a peer credential carries, so an unhired key holder must not set it.
+ */
+function containedHardwareAttestation(
+  db: DatabaseDriver,
+  subjectMotebitId: string,
+  vcs: ReadonlyArray<TrustVC>,
+  getIssuerTrust: (issuerDid: string) => number,
+  checkRevoked: (credentialId: string) => boolean,
+): ReturnType<typeof aggregateHardwareAttestation> {
+  return aggregateHardwareAttestation(
     vcs,
     getIssuerTrust,
     observedHiresByIssuer(db, subjectMotebitId),

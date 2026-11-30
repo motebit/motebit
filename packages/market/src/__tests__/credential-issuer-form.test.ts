@@ -78,7 +78,9 @@ describe("issuer form in credential aggregation", () => {
     expect(
       aggregateCredentialReputation([rep({ id: SUBJECT })], trustsEverything, observedAll),
     ).toBeNull();
-    expect(aggregateHardwareAttestation([trust({ id: SUBJECT })], trustsEverything)).toBeNull();
+    expect(
+      aggregateHardwareAttestation([trust({ id: SUBJECT })], trustsEverything, observedAll),
+    ).toBeNull();
   });
 
   it("gives no weight to a credential whose issuer names no DID", () => {
@@ -86,7 +88,9 @@ describe("issuer form in credential aggregation", () => {
       expect(
         aggregateCredentialReputation([rep(issuer)], trustsEverything, observedAll),
       ).toBeNull();
-      expect(aggregateHardwareAttestation([trust(issuer)], trustsEverything)).toBeNull();
+      expect(
+        aggregateHardwareAttestation([trust(issuer)], trustsEverything, observedAll),
+      ).toBeNull();
     }
   });
 

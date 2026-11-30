@@ -213,8 +213,43 @@ async function storeCredentials(
   }
 }
 
+/** Store a signed AgentTrustCredential from `issuer` about `subject` claiming secure_enclave hardware. */
+async function storeHardwareCredential(issuer: Agent, subject: Agent): Promise<void> {
+  const now = Date.now();
+  const vc = (await signVerifiableCredential(
+    {
+      "@context": ["https://www.w3.org/ns/credentials/v2"],
+      type: ["VerifiableCredential", "AgentTrustCredential"],
+      id: `urn:uuid:${crypto.randomUUID()}`,
+      issuer: issuer.did,
+      credentialSubject: {
+        id: `did:motebit:${subject.motebitId}`,
+        trust_level: "verified",
+        interaction_count: 1,
+        successful_tasks: 1,
+        failed_tasks: 0,
+        first_seen_at: now,
+        last_seen_at: now,
+        hardware_attestation: { platform: "secure_enclave", key_exported: false },
+      },
+      validFrom: new Date(now).toISOString(),
+    } as never,
+    issuer.kp.privateKey,
+    issuer.kp.publicKey,
+  )) as unknown as { id: string };
+  relay.moteDb.db
+    .prepare(
+      "INSERT INTO relay_credentials (credential_id, subject_motebit_id, issuer_did, credential_type, credential_json, issued_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .run(vc.id, subject.motebitId, issuer.did, "AgentTrustCredential", JSON.stringify(vc), now);
+}
+
 /** What scored routing computes for `subject`, asked by `caller` (an issuer it does not know). */
 function credentialReputationOf(subject: Agent, caller: Agent) {
+  return profileOf(subject, caller).credential_reputation;
+}
+
+function profileOf(subject: Agent, caller: Agent) {
   const idRow = relay.moteDb.db.prepare("SELECT * FROM relay_identity").get() as {
     relay_motebit_id: string;
     public_key: string;
@@ -232,7 +267,7 @@ function credentialReputationOf(subject: Agent, caller: Agent) {
   const { profiles } = router.buildCandidateProfiles(CAP, undefined, 20, caller.motebitId);
   const profile = profiles.find((p) => p.motebit_id === subject.motebitId);
   expect(profile, "arrange: the subject is a routing candidate").toBeDefined();
-  return profile!.credential_reputation;
+  return profile!;
 }
 
 describe("credential-weight containment at the routing call site", () => {
@@ -308,5 +343,25 @@ describe("credential-weight containment at the routing call site", () => {
     await list(subject);
     await realHire(issuer, subject);
     expect(credentialReputationOf(subject, caller)).toBeUndefined();
+  });
+});
+
+describe("hardware-attestation containment at the routing call site", () => {
+  it("a peer hardware claim from an issuer that never hired the subject sets no attestation score", async () => {
+    const [unhired, subject, caller] = [await newAgent(), await newAgent(), await newAgent()];
+    await list(subject);
+    await storeHardwareCredential(unhired, subject);
+    expect(profileOf(subject, caller).hardware_attestation_aggregate).toBeUndefined();
+  });
+
+  it("regression: a peer hardware claim from an issuer that hired the subject still scores", async () => {
+    const [issuer, subject, caller] = [await newAgent(), await newAgent(), await newAgent()];
+    await list(subject);
+    await realHire(issuer, subject);
+    await storeHardwareCredential(issuer, subject);
+    const agg = profileOf(subject, caller).hardware_attestation_aggregate;
+    expect(agg).toBeDefined();
+    expect(agg!.attestation_score).toBeCloseTo(1, 9);
+    expect(agg!.issuer_count).toBe(1);
   });
 });

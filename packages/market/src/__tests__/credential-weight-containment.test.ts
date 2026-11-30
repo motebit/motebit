@@ -29,13 +29,14 @@ const unknownIssuerTrust = (): number => 0.1;
 function rep(
   issuer: string,
   taskCount: number,
-  opts: { id?: string; ageMs?: number; successRate?: number } = {},
+  opts: { id?: string; ageMs?: number; successRate?: number; validUntil?: string } = {},
 ): ReputationVC {
   return {
     id: opts.id,
     type: ["VerifiableCredential", "AgentReputationCredential"],
     issuer,
     validFrom: new Date(NOW - (opts.ageMs ?? 0)).toISOString(),
+    ...(opts.validUntil !== undefined ? { validUntil: opts.validUntil } : {}),
     credentialSubject: {
       id: SUBJECT,
       success_rate: opts.successRate ?? 1,
@@ -177,13 +178,39 @@ describe("credential-weight containment", () => {
   });
 });
 
-// ── The sibling: hardware-attestation aggregation, rule 1 only ──────────
+describe("credential-weight containment: expiry", () => {
+  it("an expired reputation credential contributes nothing", () => {
+    const expired = rep(ISSUER, 5, { validUntil: new Date(NOW - 1).toISOString() });
+    expect(
+      aggregateCredentialReputation([expired], unknownIssuerTrust, observed({ [ISSUER]: 5 })),
+    ).toBeNull();
+  });
 
-function hw(issuer: string, claim: HardwareAttestationClaim, ageMs = 0): TrustVC {
+  it("an unparsable validUntil contributes nothing; an unexpired one still counts", () => {
+    const garbled = rep(ISSUER, 5, { validUntil: "not-a-date" });
+    expect(
+      aggregateCredentialReputation([garbled], unknownIssuerTrust, observed({ [ISSUER]: 5 })),
+    ).toBeNull();
+    const live = rep(ISSUER, 5, { validUntil: new Date(NOW + 3_600_000).toISOString() });
+    expect(
+      aggregateCredentialReputation([live], unknownIssuerTrust, observed({ [ISSUER]: 5 })),
+    ).not.toBeNull();
+  });
+});
+
+// ── The sibling: hardware-attestation aggregation ───────────────────────
+
+function hw(
+  issuer: string,
+  claim: HardwareAttestationClaim,
+  ageMs = 0,
+  validUntil?: string,
+): TrustVC {
   return {
     type: ["VerifiableCredential", "AgentTrustCredential"],
     issuer,
     validFrom: new Date(NOW - ageMs).toISOString(),
+    ...(validUntil !== undefined ? { validUntil } : {}),
     credentialSubject: {
       id: SUBJECT,
       trust_level: "verified",
@@ -204,10 +231,48 @@ describe("hardware-attestation containment (per-issuer rule)", () => {
       hw(ISSUER, { platform: "secure_enclave", key_exported: false }, i * 1000),
     );
     const fromB = hw(OTHER, { platform: "software", key_exported: false });
-    const result = aggregateHardwareAttestation([...fromA, fromB], () => 0.9);
+    const result = aggregateHardwareAttestation(
+      [...fromA, fromB],
+      () => 0.9,
+      observed({ [ISSUER]: 1, [OTHER]: 1 }),
+    );
     expect(result).not.toBeNull();
     // (1.0 + 0.1) / 2 — one claim per issuer — never (5 × 1.0 + 0.1) / 6.
     expect(result!.attestation_score).toBeCloseTo(0.55, 2);
     expect(result!.issuer_count).toBe(2);
+  });
+});
+
+describe("hardware-attestation containment (observed-hire rule)", () => {
+  const SE: HardwareAttestationClaim = { platform: "secure_enclave", key_exported: false };
+  const SOFTWARE: HardwareAttestationClaim = { platform: "software", key_exported: false };
+
+  it("a hardware claim from an issuer with zero observed hires of the subject contributes nothing", () => {
+    expect(
+      aggregateHardwareAttestation([hw(ISSUER, SE)], unknownIssuerTrust, observed({})),
+    ).toBeNull();
+  });
+
+  it("the cold-review probe: 20 unhired issuers claiming secure_enclave set nothing", () => {
+    const vcs = Array.from({ length: 20 }, (_, i) => hw(`did:key:z6MkUnhired${i}`, SE));
+    expect(aggregateHardwareAttestation(vcs, unknownIssuerTrust, observed({}))).toBeNull();
+  });
+
+  it("an unhired issuer does not move a hired issuer's score", () => {
+    const result = aggregateHardwareAttestation(
+      [hw(ISSUER, SE), hw(OTHER, SOFTWARE)],
+      unknownIssuerTrust,
+      observed({ [OTHER]: 1 }),
+    );
+    expect(result).not.toBeNull();
+    expect(result!.issuer_count).toBe(1);
+    expect(result!.attestation_score).toBeCloseTo(0.1, 12);
+  });
+
+  it("an expired hardware credential contributes nothing", () => {
+    const expired = hw(ISSUER, SE, 0, new Date(NOW - 1).toISOString());
+    expect(
+      aggregateHardwareAttestation([expired], unknownIssuerTrust, observed({ [ISSUER]: 1 })),
+    ).toBeNull();
   });
 });

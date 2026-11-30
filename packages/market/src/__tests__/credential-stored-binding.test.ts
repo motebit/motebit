@@ -69,7 +69,9 @@ describe("stored credentials count only when the signer is the issuer", () => {
     expect(
       aggregateCredentialReputation([rep(TRUSTED, TRUSTED)], trusted, observedAll),
     ).not.toBeNull();
-    expect(aggregateHardwareAttestation([trust(TRUSTED, TRUSTED)], trusted)).not.toBeNull();
+    expect(
+      aggregateHardwareAttestation([trust(TRUSTED, TRUSTED)], trusted, observedAll),
+    ).not.toBeNull();
   });
 
   it("a forged reputation credential (signed by another key) carries none", () => {
@@ -77,7 +79,7 @@ describe("stored credentials count only when the signer is the issuer", () => {
   });
 
   it("a forged hardware-attestation credential carries none", () => {
-    expect(aggregateHardwareAttestation([trust(TRUSTED, FORGER)], trusted)).toBeNull();
+    expect(aggregateHardwareAttestation([trust(TRUSTED, FORGER)], trusted, observedAll)).toBeNull();
   });
 
   it("a credential with no proof carries none", () => {

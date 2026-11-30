@@ -14,6 +14,15 @@
  *   - the relay's issuer-key match dropped (another delegator's hires count);
  *   - the routing call site passing "everything observed" instead of the join.
  *
+ * Scope extension (same approval, same class): the hardware-attestation
+ * channel (AgentTrustCredential -> attestation_score -> the routing edge's hw
+ * score) and credential expiry:
+ *
+ *   - the hardware observed-hire rule dropped (an unhired issuer sets the score);
+ *   - over-containment of hardware (every issuer dropped) -> its regression;
+ *   - the reputation expiry check removed; the hardware expiry check removed;
+ *   - the hardware call site passing "everything observed" instead of the join.
+ *
  * Relay tests read `@motebit/market` through its `dist`, so no relay entry
  * edits the market package; market entries run the market's own tests (source).
  *
@@ -36,6 +45,9 @@ const RELAY_TEST = "src/__tests__/credential-weight-containment.test.ts";
 const M = "credential-weight containment";
 const HW = "hardware-attestation containment (per-issuer rule)";
 const R = "credential-weight containment at the routing call site";
+const HWO = "hardware-attestation containment (observed-hire rule)";
+const EXP = "credential-weight containment: expiry";
+const RHW = "hardware-attestation containment at the routing call site";
 
 const TAMPERS: TamperEntry[] = [
   {
@@ -150,13 +162,78 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ROUTING,
-        from: "    observedHiresByIssuer(db, subjectMotebitId),\n",
-        to: "    () => Number.POSITIVE_INFINITY,\n",
+        from: "return aggregateCredentialReputation(\n    vcs,\n    getIssuerTrust,\n    observedHiresByIssuer(db, subjectMotebitId),\n",
+        to: "return aggregateCredentialReputation(\n    vcs,\n    getIssuerTrust,\n    () => Number.POSITIVE_INFINITY,\n",
       },
     ],
     pkg: RELAY,
     test: RELAY_TEST,
     red: `${R} the cold-review probe: one issuer with one real hire and 20 credentials at task_count 50 weighs as one hire`,
+  },
+  {
+    name: "hardware: observed-hire rule dropped (an unhired issuer sets the score)",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    if (!(observedTaskCount(issuerDid) > 0)) continue;\n",
+        to: "",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${HWO} a hardware claim from an issuer with zero observed hires of the subject contributes nothing`,
+  },
+  {
+    name: "regression guard: hardware over-containment (every issuer dropped)",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    if (!(observedTaskCount(issuerDid) > 0)) continue;\n",
+        to: "    continue;\n",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${HWO} an unhired issuer does not move a hired issuer's score`,
+  },
+  {
+    name: "reputation: expiry check removed",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    // 0c. Expiry: a credential past its `validUntil` contributes nothing.\n    if (vc.validUntil !== undefined && !(Date.parse(vc.validUntil) > now)) continue;\n",
+        to: "",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${EXP} an expired reputation credential contributes nothing`,
+  },
+  {
+    name: "hardware: expiry check removed",
+    edits: [
+      {
+        file: WEIGHT,
+        from: "    // Expiry filter: a credential past its `validUntil` contributes nothing.\n    if (vc.validUntil !== undefined && !(Date.parse(vc.validUntil) > now)) continue;\n",
+        to: "",
+      },
+    ],
+    pkg: MARKET,
+    test: MARKET_TEST,
+    red: `${HWO} an expired hardware credential contributes nothing`,
+  },
+  {
+    name: "relay hardware call site: every issuer treated as observed",
+    edits: [
+      {
+        file: ROUTING,
+        from: "return aggregateHardwareAttestation(\n    vcs,\n    getIssuerTrust,\n    observedHiresByIssuer(db, subjectMotebitId),\n",
+        to: "return aggregateHardwareAttestation(\n    vcs,\n    getIssuerTrust,\n    () => Number.POSITIVE_INFINITY,\n",
+      },
+    ],
+    pkg: RELAY,
+    test: RELAY_TEST,
+    red: `${RHW} a peer hardware claim from an issuer that never hired the subject sets no attestation score`,
   },
 ];
 

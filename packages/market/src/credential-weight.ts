@@ -27,6 +27,8 @@ export interface ReputationVC {
   type: string[];
   issuer: string;
   validFrom?: string;
+  /** Expiry; a credential past it (or with an unparsable one) contributes nothing. */
+  validUntil?: string;
   credentialSubject: ReputationCredentialSubject & { id: string };
   /** The Data Integrity proof; only `verificationMethod` is read here. */
   proof?: { verificationMethod?: unknown };
@@ -42,6 +44,8 @@ export interface TrustVC {
   type: string[];
   issuer: string;
   validFrom?: string;
+  /** Expiry; a credential past it (or with an unparsable one) contributes nothing. */
+  validUntil?: string;
   credentialSubject: TrustCredentialSubject & { id: string };
   /** The Data Integrity proof; only `verificationMethod` is read here. */
   proof?: { verificationMethod?: unknown };
@@ -197,6 +201,9 @@ export function aggregateCredentialReputation(
     // 0b. Revocation check: skip revoked credentials.
     if (config?.checkRevoked && vc.id && config.checkRevoked(vc.id)) continue;
 
+    // 0c. Expiry: a credential past its `validUntil` contributes nothing.
+    if (vc.validUntil !== undefined && !(Date.parse(vc.validUntil) > now)) continue;
+
     const issuedAt = vc.validFrom ? new Date(vc.validFrom).getTime() : 0;
     const issuedAtOrZero = Number.isFinite(issuedAt) ? issuedAt : 0;
     const entry = { issuerDid, vc, issuedAt: issuedAtOrZero };
@@ -310,9 +317,15 @@ export interface HardwareAttestationAggregate {
  *   - revoked credentials are filtered out (caller-supplied predicate)
  *   - issuer trust below `minIssuerTrust` is filtered out
  *   - freshness decays exponentially with `freshnessHalfLifeMs` half-life
- *   - at most one credential per (issuer, subject) contributes: the most
- *     recent (the reputation containment's rule 1; rule 2, the observed-hire
- *     cap, does not apply — a hardware claim carries no task count)
+ *   - expired credentials (`validUntil` past or unparsable) are filtered out
+ *   - CONTAINMENT (2026-11-30; not the end-game — arc A): at most one
+ *     credential per (issuer, subject) contributes, the most recent; and an
+ *     issuer contributes only when `observedTaskCount(issuer) > 0` — the
+ *     caller observed it hiring the subject. There is no task-count cap here
+ *     (a hardware claim is not a sample). The claim a peer credential carries
+ *     is the ISSUER's word: nothing re-verifies it against the platform
+ *     verifiers at submission or here, which is why the issuer must be one
+ *     the caller saw hire the subject
  *
  * Confidence is fixed at 1.0 per credential (a hardware-attestation claim
  * is not a sample-size measurement — it's a single binary "this device
@@ -328,6 +341,7 @@ export interface HardwareAttestationAggregate {
 export function aggregateHardwareAttestation(
   credentials: ReadonlyArray<TrustVC>,
   getIssuerTrust: (issuerDid: string) => number,
+  observedTaskCount: ObservedTaskCount,
   config?: CredentialWeightConfig,
 ): HardwareAttestationAggregate | null {
   const halfLife = config?.freshnessHalfLifeMs ?? DEFAULT_FRESHNESS_HALF_LIFE_MS;
@@ -360,6 +374,9 @@ export function aggregateHardwareAttestation(
     // Revocation filter.
     if (config?.checkRevoked && vc.id && config.checkRevoked(vc.id)) continue;
 
+    // Expiry filter: a credential past its `validUntil` contributes nothing.
+    if (vc.validUntil !== undefined && !(Date.parse(vc.validUntil) > now)) continue;
+
     const issuedAt = vc.validFrom ? new Date(vc.validFrom).getTime() : 0;
     const issuedAtOrZero = Number.isFinite(issuedAt) ? issuedAt : 0;
     const entry = { issuerDid, claim, issuedAt: issuedAtOrZero };
@@ -381,6 +398,11 @@ export function aggregateHardwareAttestation(
     // Issuer authority.
     const issuerTrust = getIssuerTrust(issuerDid);
     if (issuerTrust < minTrust) continue;
+
+    // Containment: only an issuer the caller observed hiring the subject may
+    // vouch for its hardware. An unhired key holder at unknown-issuer trust
+    // otherwise set the whole weighted average with one credential.
+    if (!(observedTaskCount(issuerDid) > 0)) continue;
 
     // Freshness decay.
     const age = Math.max(0, now - issuedAt);

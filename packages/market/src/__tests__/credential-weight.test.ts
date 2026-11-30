@@ -437,17 +437,17 @@ function makeTrustVC(
 
 describe("aggregateHardwareAttestation", () => {
   it("returns null on empty input", () => {
-    expect(aggregateHardwareAttestation([], highTrust)).toBeNull();
+    expect(aggregateHardwareAttestation([], highTrust, observedAll)).toBeNull();
   });
 
   it("returns null when no credentials carry a hardware_attestation", () => {
     const vc = makeTrustVC(ISSUER_A, undefined);
-    expect(aggregateHardwareAttestation([vc], highTrust)).toBeNull();
+    expect(aggregateHardwareAttestation([vc], highTrust, observedAll)).toBeNull();
   });
 
   it("scores a single secure_enclave-attested peer credential at HW_ATTESTATION_HARDWARE (1.0)", () => {
     const vc = makeTrustVC(ISSUER_A, { platform: "secure_enclave", key_exported: false });
-    const result = aggregateHardwareAttestation([vc], highTrust);
+    const result = aggregateHardwareAttestation([vc], highTrust, observedAll);
     expect(result).not.toBeNull();
     expect(result!.attestation_score).toBeCloseTo(1.0);
     expect(result!.issuer_count).toBe(1);
@@ -456,7 +456,7 @@ describe("aggregateHardwareAttestation", () => {
 
   it("scores a software-sentinel claim at HW_ATTESTATION_SOFTWARE (0.1) — the truthful no-hardware case", () => {
     const vc = makeTrustVC(ISSUER_A, { platform: "software", key_exported: false });
-    const result = aggregateHardwareAttestation([vc], highTrust);
+    const result = aggregateHardwareAttestation([vc], highTrust, observedAll);
     expect(result).not.toBeNull();
     expect(result!.attestation_score).toBeCloseTo(0.1);
     expect(result!.platform_breakdown.software).toBe(1);
@@ -465,7 +465,7 @@ describe("aggregateHardwareAttestation", () => {
   it("rejects self-attestation — issuer === subject.id contributes nothing", () => {
     const selfVC = makeTrustVC(SUBJECT_DID, { platform: "tpm", key_exported: false });
     const peerVC = makeTrustVC(ISSUER_A, { platform: "software", key_exported: false });
-    const result = aggregateHardwareAttestation([selfVC, peerVC], highTrust);
+    const result = aggregateHardwareAttestation([selfVC, peerVC], highTrust, observedAll);
     expect(result).not.toBeNull();
     expect(result!.attestation_score).toBeCloseTo(0.1); // peer's software, not self's tpm
     expect(result!.issuer_count).toBe(1);
@@ -474,13 +474,15 @@ describe("aggregateHardwareAttestation", () => {
   it("filters out revoked credentials", () => {
     const vc = makeTrustVC(ISSUER_A, { platform: "tpm", key_exported: false }, { id: "vc-1" });
     const checkRevoked = (id: string) => id === "vc-1";
-    const result = aggregateHardwareAttestation([vc], highTrust, { checkRevoked });
+    const result = aggregateHardwareAttestation([vc], highTrust, observedAll, { checkRevoked });
     expect(result).toBeNull();
   });
 
   it("filters out low-trust issuers", () => {
     const vc = makeTrustVC(ISSUER_A, { platform: "secure_enclave", key_exported: false });
-    const result = aggregateHardwareAttestation([vc], () => 0.01, { minIssuerTrust: 0.05 });
+    const result = aggregateHardwareAttestation([vc], () => 0.01, observedAll, {
+      minIssuerTrust: 0.05,
+    });
     expect(result).toBeNull();
   });
 
@@ -491,7 +493,7 @@ describe("aggregateHardwareAttestation", () => {
       { platform: "secure_enclave", key_exported: false },
       { validFrom: oldDate.toISOString() },
     );
-    const result = aggregateHardwareAttestation([oldVC], highTrust);
+    const result = aggregateHardwareAttestation([oldVC], highTrust, observedAll);
     expect(result).not.toBeNull();
     // The score itself doesn't decay (it's a binary "this hardware exists"),
     // only the weight does. With one issuer, the score is still 1.0; what
@@ -503,7 +505,7 @@ describe("aggregateHardwareAttestation", () => {
   it("aggregates multiple peer issuers with different platforms", () => {
     const vcA = makeTrustVC(ISSUER_A, { platform: "secure_enclave", key_exported: false });
     const vcB = makeTrustVC(ISSUER_B, { platform: "software", key_exported: false });
-    const result = aggregateHardwareAttestation([vcA, vcB], highTrust);
+    const result = aggregateHardwareAttestation([vcA, vcB], highTrust, observedAll);
     expect(result).not.toBeNull();
     // Weighted average: (1.0 × w + 0.1 × w) / (2w) = 0.55
     expect(result!.attestation_score).toBeCloseTo(0.55);
@@ -516,13 +518,17 @@ describe("aggregateHardwareAttestation", () => {
     const repVC = makeRepVC(ISSUER_A);
     // ReputationVC's credentialSubject doesn't have hardware_attestation —
     // we just confirm the type-filter rejects it before the claim lookup.
-    const result = aggregateHardwareAttestation([repVC as unknown as TrustVC], highTrust);
+    const result = aggregateHardwareAttestation(
+      [repVC as unknown as TrustVC],
+      highTrust,
+      observedAll,
+    );
     expect(result).toBeNull();
   });
 
   it("downgrades exported-key claims via scoreAttestation (HW_ATTESTATION_HARDWARE_EXPORTED = 0.5)", () => {
     const vc = makeTrustVC(ISSUER_A, { platform: "secure_enclave", key_exported: true });
-    const result = aggregateHardwareAttestation([vc], highTrust);
+    const result = aggregateHardwareAttestation([vc], highTrust, observedAll);
     expect(result).not.toBeNull();
     expect(result!.attestation_score).toBeCloseTo(0.5);
   });
