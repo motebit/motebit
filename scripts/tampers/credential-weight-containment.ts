@@ -160,4 +160,4 @@ const TAMPERS: TamperEntry[] = [
   },
 ];
 
-await runTampers(TAMPERS, { root: ROOT });
+void runTampers(TAMPERS, { root: ROOT });
