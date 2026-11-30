@@ -35,7 +35,10 @@ export interface ApprovalRequestView {
   args: Record<string, unknown>;
   riskLevel?: number;
   quorum?: { required: number; approvers: string[]; collected: string[] };
-  /** Hard ceiling from `--budget`, in USD, when the session set one. */
+  /**
+   * The session's `--budget`, in USD, when set. Display only: the REPL
+   * payment path does not enforce it, and the band says so.
+   */
   budgetUsd?: number;
   /**
    * #522 — paid delegations that already SETTLED this exchange (stamped by
@@ -118,9 +121,10 @@ export function renderApprovalRequest(req: ApprovalRequestView): string[] {
     lines.push(`  ${dim("Pays from your sovereign wallet — onchain, not refundable.")}`);
     lines.push(
       req.budgetUsd != null
-        ? `  ${dim(`Amount: the worker's listing price, capped at $${req.budgetUsd.toFixed(2)} by --budget.`)}`
-        : // No ceiling set: say so plainly rather than implying one exists.
-          `  ${dim("Amount: set by the worker's listing at hire time (no --budget ceiling set).")}`,
+        ? // Nothing on this path checks the REPL --budget before paying, so
+          // the band says so; promising a cap here would be a false consent.
+          `  ${dim(`Amount: set by the worker's listing at hire time. --budget $${req.budgetUsd.toFixed(2)} is not enforced at payment time.`)}`
+        : `  ${dim("Amount: set by the worker's listing at hire time (no --budget set).")}`,
     );
     // Route honesty (#458): the route is LATE-BOUND, like the amount. The
     // 2026-07-29 validation run approved under the sovereign-wallet framing

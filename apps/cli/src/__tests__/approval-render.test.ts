@@ -54,11 +54,14 @@ describe("renderApprovalRequest", () => {
     // so no exact figure exists at consent time. Displaying a fabricated or
     // stale number at a consent boundary is worse than displaying none.
     expect(out).toMatch(/worker's listing at hire time/);
-    expect(out).toMatch(/no --budget ceiling set/);
+    expect(out).toMatch(/no --budget set/);
     expect(out).not.toMatch(/\$\d/); // no dollar figure when none is known
+    // Nothing enforces a REPL --budget at payment time, so the band must not
+    // suggest a ceiling exists, set or unset.
+    expect(out).not.toMatch(/capped|ceiling|cap at/i);
   });
 
-  it("shows the --budget ceiling when the session set one", () => {
+  it("names a set --budget as NOT enforced, never as a cap (consent honesty)", () => {
     const out = plain(
       renderApprovalRequest({
         name: "delegate_to_agent",
@@ -67,8 +70,14 @@ describe("renderApprovalRequest", () => {
         budgetUsd: 0.5,
       }),
     );
-    expect(out).toContain("$0.50");
-    expect(out).not.toMatch(/no --budget ceiling set/);
+    const amountLine = out.split("\n").find((l) => l.includes("Amount:"));
+    expect(amountLine).toBeDefined();
+    // The REPL --budget reaches only this render; no payment path checks it.
+    // A consent line that promises a ceiling nothing enforces is a lie.
+    expect(amountLine).toContain("$0.50");
+    expect(amountLine).toContain("not enforced");
+    expect(amountLine).toMatch(/worker's listing at hire time/);
+    expect(out).not.toMatch(/capped|ceiling|cap at/i);
   });
 
   it("renders the action in human language, never raw tool JSON", () => {

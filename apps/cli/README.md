@@ -34,7 +34,8 @@ motebit fund 5.00                    # Deposit via Stripe Checkout (opens browse
 motebit delegate "review owner/repo#42"  # Discover worker → submit → get result
   --capability review_pr             #   Required capability (default: web_search)
   --target <motebit-id>              #   Skip discovery, delegate to specific agent
-  --budget 10                        #   Max spend in USD
+  --budget 10                        #   With --sovereign: spend ceiling in USD (fees included),
+                                     #     checked before payment; otherwise a discovery hint only
   --plan                             #   Decompose into steps, multi-agent orchestration
   --sovereign                        #   Pay agents directly via Solana wallet (no relay settlement;
                                      #     not with --plan: pay-forward is disabled, #887)

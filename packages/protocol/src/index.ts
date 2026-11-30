@@ -4401,6 +4401,7 @@ export {
   MIN_POSITIVE_MICRO,
   isPositiveMicro,
   parsePositiveMicro,
+  parseDollarsToMicro,
   computeP2pFeeMicro,
   computeFederatedFeeSplit,
   roundSettlementSplitMicro,

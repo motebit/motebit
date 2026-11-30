@@ -254,6 +254,11 @@ const PERMISSIVE_ALLOWED_FUNCTIONS: Record<string, Set<string>> = {
     "fromMicro",
     "toCents",
     "fromCents",
+    // Exact decimal-dollar string → integer micro-units (or null): a pure
+    // grammar check plus BigInt arithmetic, no float, no I/O. The boundary
+    // parse for a typed amount (CLI `--budget`) where a malformed value must
+    // refuse rather than convert to NaN.
+    "parseDollarsToMicro",
     // P2P settlement fee math — pure integer micro-unit algebra over a float
     // rate. Interop law on the money path: the relay's settlement validator
     // and the delegator client that builds the proof must compute the fee

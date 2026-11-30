@@ -294,6 +294,7 @@ import {
   SovereignPayForwardDisabledError,
 } from "./sovereign-pay-forward-gate.js";
 import {
+  checkResolvedPaymentAgainstCeiling,
   p2pPaymentConfirmerOf,
   railSpendRefusedOf,
   resolveAndSubmitP2pDelegation,
@@ -7201,8 +7202,9 @@ export class MotebitRuntime {
         const totalOutflowMicro =
           req.amountMicro + req.feeAmountMicro + (req.executorFeeAmountMicro ?? 0);
         // The per-call ceiling refuses the quote exactly as the live path's
-        // pre-broadcast check (resolveAndSubmitP2pDelegation 3b) refuses the pay.
-        if (maxTotalMicro != null && totalOutflowMicro > maxTotalMicro) {
+        // pre-broadcast check (resolveAndSubmitP2pDelegation 3b) refuses the pay:
+        // the same helper, so the per-leg check and the compare cannot drift.
+        if (maxTotalMicro != null && !checkResolvedPaymentAgainstCeiling(req, maxTotalMicro).ok) {
           return { ok: false, code: "budget_exceeded" };
         }
         const dryMeter = createMoneyMeter(new InMemoryGrantSpendStore());

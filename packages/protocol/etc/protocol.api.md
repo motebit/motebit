@@ -3075,6 +3075,9 @@ export interface P2pPaymentProof {
 export const PAIR_AUDIENCE: TokenAudience;
 
 // @public
+export function parseDollarsToMicro(dollars: string): number | null;
+
+// @public
 export function parsePositiveMicro(dollars: unknown): number | null;
 
 // @public

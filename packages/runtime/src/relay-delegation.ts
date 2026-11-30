@@ -1624,7 +1624,10 @@ export interface ResolveAndSubmitP2pDelegationParams {
    * leg + every fee leg). Checked after pricing and BEFORE the atomic
    * broadcast — an over-budget resolution fails `budget_exceeded` with no
    * money moved and nothing submitted. Absent ⇒ no ceiling (caller trusts
-   * the listing price).
+   * the listing price). Present but not a non-negative safe integer (NaN,
+   * Infinity, negative, fractional) ⇒ `budget_exceeded` before any request,
+   * never "no ceiling". With a ceiling set, every resolved leg must also be a
+   * non-negative safe integer.
    */
   maxTotalMicro?: number;
   /** Upper bound on end-to-end wait. Default 120s. */
@@ -2314,9 +2317,71 @@ async function recheckP2pPreflight(
   }
 }
 
+/**
+ * The resolved-payment side of a spend ceiling, shared by the live pre-broadcast
+ * check (`resolveAndSubmitP2pDelegation` 3b) and the granted dry-run quote
+ * (`MotebitRuntime.executeGrantedDelegation`), so the quote and the pay cannot
+ * drift. Called only when a ceiling is set; the ceiling itself is validated by
+ * the caller before anything is requested.
+ *
+ * Every leg (worker, origin fee, executor fee when present) must be a
+ * non-negative safe integer of micro-units, or the payment refuses: the legs
+ * come from the relay, and a sum-only check would pass worker 5000000 + fee
+ * -4000000 under a 1000000 ceiling, leaving the stop to the SPL encoder. Then
+ * the total must not exceed the ceiling (inclusive). No separate check on the
+ * sum: with every leg a non-negative safe integer and the ceiling one too, a
+ * sum above `MAX_SAFE_INTEGER` is at least 2^53, above every valid ceiling, so
+ * the compare refuses it.
+ */
+export function checkResolvedPaymentAgainstCeiling(
+  request: Pick<
+    SovereignP2pPaymentRequest,
+    "amountMicro" | "feeAmountMicro" | "executorFeeAmountMicro"
+  >,
+  maxTotalMicro: number,
+): { ok: true; totalMicro: number } | { ok: false; message: string } {
+  const legs: Array<[string, number]> = [
+    ["worker", request.amountMicro],
+    ["fee", request.feeAmountMicro],
+  ];
+  if (request.executorFeeAmountMicro != null) {
+    legs.push(["executor fee", request.executorFeeAmountMicro]);
+  }
+  for (const [name, micro] of legs) {
+    if (!(Number.isSafeInteger(micro) && micro >= 0)) {
+      return {
+        ok: false,
+        message: `The relay resolved a ${name} leg of ${String(micro)} micro, which is not a non-negative whole number of micro-units, under the budget ceiling ${maxTotalMicro} micro — nothing was broadcast.`,
+      };
+    }
+  }
+  const totalMicro = legs.reduce((sum, [, micro]) => sum + micro, 0);
+  if (totalMicro > maxTotalMicro) {
+    return {
+      ok: false,
+      message: `Resolved payment total ${totalMicro} micro (worker + fees) exceeds the budget ceiling ${maxTotalMicro} micro — nothing was broadcast.`,
+    };
+  }
+  return { ok: true, totalMicro };
+}
+
 export async function resolveAndSubmitP2pDelegation(
   params: ResolveAndSubmitP2pDelegationParams,
 ): Promise<DelegationResult> {
+  // 0. A ceiling that is present must be a non-negative safe integer, checked
+  //    before discovery, the paid-intent interlock, pricing, signing or any
+  //    request. A malformed one (NaN, Infinity, negative, fractional) refuses;
+  //    it never degrades to "no ceiling" (`x > NaN` is false). Same predicate
+  //    and code as `MotebitRuntime.executeGrantedDelegation`.
+  if (
+    params.maxTotalMicro != null &&
+    !(Number.isSafeInteger(params.maxTotalMicro) && params.maxTotalMicro >= 0)
+  ) {
+    return fail(
+      "budget_exceeded",
+      `The budget ceiling ${String(params.maxTotalMicro)} micro is not a non-negative whole number of micro-units — refused before anything was requested; nothing was sent.`,
+    );
+  }
   if (params.buildP2pPayment == null) {
     return fail(
       "no_sovereign_rail",
@@ -2381,17 +2446,13 @@ export async function resolveAndSubmitP2pDelegation(
   // 3b. Budget ceiling — enforced on the RESOLVED total (worker + all fee
   //     legs), before any irreversible broadcast. The relay's price is the
   //     truth being checked, so client-side listing math can't under-guard.
+  //     Each leg is checked too (one helper, shared with the dry-run quote).
   if (params.maxTotalMicro != null) {
-    const totalMicro =
-      resolved.paymentRequest.amountMicro +
-      resolved.paymentRequest.feeAmountMicro +
-      (resolved.paymentRequest.executorFeeAmountMicro ?? 0);
-    if (totalMicro > params.maxTotalMicro) {
-      return fail(
-        "budget_exceeded",
-        `Resolved payment total ${totalMicro} micro (worker + fees) exceeds the budget ceiling ${params.maxTotalMicro} micro — nothing was broadcast.`,
-      );
-    }
+    const ceiling = checkResolvedPaymentAgainstCeiling(
+      resolved.paymentRequest,
+      params.maxTotalMicro,
+    );
+    if (!ceiling.ok) return fail("budget_exceeded", ceiling.message);
   }
 
   // 3c. Admission, as far as the client can secure it (M3a), immediately
