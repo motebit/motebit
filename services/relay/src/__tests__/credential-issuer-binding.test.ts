@@ -151,10 +151,18 @@ function heldRows(subjectMid: string): Array<{ credential_json: string; issuer_d
     .all(subjectMid) as Array<{ credential_json: string; issuer_did: string }>;
 }
 
-/** The weight routing would give the held credentials, with `trusted` fully trusted. */
+/**
+ * The weight routing would give the held credentials, with `trusted` fully
+ * trusted and every claimed hire treated as observed — this suite tests the
+ * issuer binding, not the observed-hire cap (`credential-weight-containment.test.ts`).
+ */
 function routingWeight(subjectMid: string, trusted: string): number {
   const vcs = heldRows(subjectMid).map((r) => JSON.parse(r.credential_json) as ReputationVC);
-  const agg = aggregateCredentialReputation(vcs, (did) => (did === trusted ? 1 : 0));
+  const agg = aggregateCredentialReputation(
+    vcs,
+    (did) => (did === trusted ? 1 : 0),
+    () => Number.POSITIVE_INFINITY,
+  );
   return agg?.total_weight ?? 0;
 }
 
