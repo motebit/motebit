@@ -176,16 +176,19 @@ const TAMPERS: TamperEntry[] = [
     red: "MotebitRuntime bumpTrustFromReceipt credential-blended trust affects graph edge weight",
   },
   {
-    name: "receipt-edge trust map at 0.3 (exact leaf edge in agent-graph.test.ts)",
+    // The first edge `find` returns for "leaf" is the self→leaf profile edge
+    // (buildAgentGraph), so this assertion pins the agent-network site.
+    name: "buildAgentGraph edge trust at 0.3 (exact leaf edge in agent-graph.test.ts)",
     edits: [
       {
-        file: GRAPH,
-        from: "trustMap.set(id, routingTrustScore(rec?.trust_level));",
-        to: `trustMap.set(id, ${firstContactAt03("rec?.trust_level")});`,
+        file: NETWORK,
+        from: "routingTrustScore(agent.trust_record?.trust_level);",
+        to: `${firstContactAt03("agent.trust_record?.trust_level")};`,
       },
     ],
     pkg: RUNTIME,
     test: "src/__tests__/agent-graph.test.ts",
+    rebuild: [SEMIRING],
     red: "AgentGraphManager.addReceiptEdges — async store + latency wiring walks the entire receipt tree to pre-fetch trust + latency in one pass",
   },
   {
