@@ -15,7 +15,8 @@
  *   - `requireVerifiable` handling is flipped (the owner intake stops crediting);
  *   - the owner intake stops requiring its embedded-key verification.
  *
- *   node scripts/tampers/served-task-receipt-trust.ts
+ *   node_modules/.bin/tsx scripts/tampers/served-task-receipt-trust.ts
+ *   (plain `node` cannot resolve the runner's `.js` import specifier)
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
