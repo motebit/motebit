@@ -381,64 +381,68 @@ export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 // === SqliteEventStore ===
 
 export class SqliteEventStore implements EventStoreAdapter {
-  private stmtAppend: PreparedStatement;
   private stmtGetLatestClock: PreparedStatement;
   private stmtTombstone: PreparedStatement;
-  private stmtAppendWithClock: PreparedStatement;
+  /** Event INSERTs prepared once per distinct SQL text (the payload expression varies). */
+  private insertStmts = new Map<string, PreparedStatement>();
 
   constructor(private db: DatabaseDriver) {
-    this.stmtAppend = db.prepare(
-      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
     this.stmtGetLatestClock = db.prepare(
       `SELECT MAX(version_clock) as max_clock FROM events WHERE motebit_id = ?`,
     );
     this.stmtTombstone = db.prepare(
       `UPDATE events SET tombstoned = 1 WHERE event_id = ? AND motebit_id = ?`,
     );
-    // Atomic clock assignment: COALESCE(MAX(version_clock), 0) + 1 in a single INSERT
-    // SQLite's single-writer model guarantees no concurrent INSERT can observe the same MAX.
-    this.stmtAppendWithClock = db.prepare(
-      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`,
-    );
+  }
+
+  private prepared(sql: string): PreparedStatement {
+    let stmt = this.insertStmts.get(sql);
+    if (stmt === undefined) {
+      stmt = this.db.prepare(sql);
+      this.insertStmts.set(sql, stmt);
+    }
+    return stmt;
   }
 
   async append(entry: EventLogEntry): Promise<void> {
     // The stored payload is decided inside the INSERT (one statement, so
     // atomic): redacted when it carries a node in the deleted_memory_nodes
     // tombstone set (indexed lookup) — deleted-memory.ts in @motebit/event-log.
+    // An event naming no node has the plain `?` expression.
     const payload = storedPayloadSql(entry);
-    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];
-    const tail = [entry.version_clock, entry.timestamp, entry.tombstoned ? 1 : 0];
-    if (payload.expr === "?") {
-      this.stmtAppend.run(...values, payload.params[0], ...tail);
-      return;
-    }
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-         VALUES (?, ?, ?, ?, ${payload.expr}, ?, ?, ?)`,
-      )
-      .run(...values, ...payload.params, ...tail);
+    this.prepared(
+      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
+       VALUES (?, ?, ?, ?, ${payload.expr}, ?, ?, ?)`,
+    ).run(
+      entry.event_id,
+      entry.motebit_id,
+      entry.device_id ?? null,
+      entry.event_type,
+      ...payload.params,
+      entry.version_clock,
+      entry.timestamp,
+      entry.tombstoned ? 1 : 0,
+    );
   }
 
   async appendWithClock(entry: Omit<EventLogEntry, "version_clock">): Promise<number> {
+    // Atomic clock assignment: COALESCE(MAX(version_clock), 0) + 1 in a single INSERT
+    // SQLite's single-writer model guarantees no concurrent INSERT can observe the same MAX.
+    // The payload is decided in the same statement (see append).
     const payload = storedPayloadSql(entry);
-    const values = [entry.event_id, entry.motebit_id, entry.device_id ?? null, entry.event_type];
-    // entry.motebit_id feeds the clock subquery's WHERE clause.
-    const tail = [entry.motebit_id, entry.timestamp, entry.tombstoned ? 1 : 0];
-    if (payload.expr === "?") {
-      this.stmtAppendWithClock.run(...values, payload.params[0], ...tail);
-    } else {
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-           VALUES (?, ?, ?, ?, ${payload.expr}, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`,
-        )
-        .run(...values, ...payload.params, ...tail);
-    }
+    this.prepared(
+      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
+       VALUES (?, ?, ?, ?, ${payload.expr}, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`,
+    ).run(
+      entry.event_id,
+      entry.motebit_id,
+      entry.device_id ?? null,
+      entry.event_type,
+      ...payload.params,
+      entry.motebit_id, // for the subquery WHERE clause
+      entry.timestamp,
+      entry.tombstoned ? 1 : 0,
+    );
     // Return the assigned clock (the row we just inserted, or existing if deduped)
     const row = this.db
       .prepare("SELECT version_clock FROM events WHERE event_id = ?")

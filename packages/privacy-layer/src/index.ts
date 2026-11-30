@@ -280,8 +280,8 @@ export class DeleteManager {
       this.signer.privateKey,
     );
 
-    // Remove the node row (decision 7: erase, not soft tombstone). Logical
-    // removal: physical erasure of the store's old bytes is not claimed.
+    // Erase the memory node row (decision 7: erase, not soft tombstone).
+    // Logical removal: physical erasure of the store's old bytes is not claimed.
     await this.memoryGraph.deleteMemory(nodeId);
 
     // Audit trail. Events live in append_only_horizon space and survive
