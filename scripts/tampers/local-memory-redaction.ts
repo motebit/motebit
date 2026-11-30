@@ -236,7 +236,7 @@ const TAMPERS: TamperEntry[] = [
     rebuild: ["@motebit/event-log"],
     pkg: "@motebit/persistence",
     test: "src/__tests__/local-memory-redaction.test.ts",
-    red: `${SQLITE} the write-path check is an indexed lookup: appends stay fast on a 20k-event log`,
+    red: `${SQLITE} the write-path check is an indexed lookup: appends stay fast on a 100k-event log`,
   },
 
   // --- IndexedDB ---
@@ -304,7 +304,9 @@ const TAMPERS: TamperEntry[] = [
         from: "    if (ids.length === 0) return entry;\n",
         to:
           "    if (ids.length === 0) return entry;\n" +
-          '    await idbRequest(tx.objectStore("events").count());\n',
+          '    await idbRequest(tx.objectStore("events").index("motebit_clock").count(\n' +
+          "      IDBKeyRange.bound([entry.motebit_id, -Infinity], [entry.motebit_id, Infinity]),\n" +
+          "    ));\n",
       },
     ],
     "the write-path check is a keyed lookup: appends stay fast on a 20k-event log",

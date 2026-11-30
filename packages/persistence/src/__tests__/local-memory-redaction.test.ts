@@ -177,11 +177,11 @@ describe("SqliteEventStore local memory redaction (file-backed)", () => {
     expect(text).toContain("keep-after");
   });
 
-  it("the write-path check is an indexed lookup: appends stay fast on a 20k-event log", async () => {
+  it("the write-path check is an indexed lookup: appends stay fast on a 100k-event log", async () => {
     const { mdb } = await deleteSetup();
     const store = mdb.eventStore;
     mdb.db.transaction(() => {
-      for (let i = 0; i < 20_000; i++) {
+      for (let i = 0; i < 100_000; i++) {
         void store.append({
           event_id: `bulk-${i}`,
           motebit_id: MOTEBIT_ID,
