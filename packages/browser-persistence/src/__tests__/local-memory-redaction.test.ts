@@ -168,40 +168,62 @@ describe("IdbEventStore local memory redaction", () => {
     expect(JSON.stringify(await store.query({ motebit_id: MOTEBIT_ID }))).toContain(SECRET);
   });
 
-  it("the write-path check is a keyed lookup: appends stay fast on a 20k-event log", async () => {
-    const db = await openMotebitDB(`test-redaction-perf-${crypto.randomUUID()}`);
-    const store = new IdbEventStore(db);
-    const tx = db.transaction("events", "readwrite");
-    const events = tx.objectStore("events");
-    for (let i = 0; i < 20_000; i++) {
-      events.add({
-        event_id: `bulk-${i}`,
-        motebit_id: MOTEBIT_ID,
-        timestamp: i,
-        version_clock: 1000 + i,
-        event_type: EventType.StateUpdated,
-        payload: { blob: "y".repeat(300), i },
-        tombstoned: false,
+  it("the write-path check is a keyed lookup: an append touches deleted_memory_nodes by key and events only to add", async () => {
+    // Structural, not wall-clock: record every object-store and index call
+    // the append makes inside its transaction.
+    const db = await openMotebitDB(`test-redaction-calls-${crypto.randomUUID()}`);
+    const calls: string[] = [];
+    let recording = false;
+    const record = <T extends object>(target: T, label: string): T =>
+      new Proxy(target, {
+        get(t, prop) {
+          const v = Reflect.get(t, prop) as unknown;
+          if (typeof v !== "function") return v;
+          return (...args: unknown[]) => {
+            if (recording) calls.push(`${label}.${String(prop)}`);
+            const out = (v as (...a: unknown[]) => unknown).apply(t, args);
+            if (prop === "index" && out !== null && typeof out === "object") {
+              return record(out, `${label}.index(${String(args[0])})`);
+            }
+            return out;
+          };
+        },
       });
-    }
-    await new Promise<void>((resolve) => {
-      tx.oncomplete = () => resolve();
+    const wrapped = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return (...args: Parameters<IDBDatabase["transaction"]>) => {
+            const tx = target.transaction(...args);
+            const objectStore = tx.objectStore.bind(tx);
+            tx.objectStore = (name: string) => record(objectStore(name), name);
+            return tx;
+          };
+        }
+        const v = Reflect.get(target, prop) as unknown;
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
     });
-    const t0 = performance.now();
-    for (let k = 0; k < 20; k++) {
+    const store = new IdbEventStore(wrapped);
+    await store.redactMemoryContent(MOTEBIT_ID, "gone");
+    for (const [i, nodeId] of ["gone", "kept"].entries()) {
+      calls.length = 0;
+      recording = true;
       await store.append({
-        event_id: `m-${k}`,
+        event_id: `m-${i}`,
         motebit_id: MOTEBIT_ID,
         timestamp: 1,
-        version_clock: 100_000 + k,
+        version_clock: 100 + i,
         event_type: EventType.MemoryFormed,
-        payload: { node_id: `n-${k}`, content: "x" },
+        payload: { node_id: nodeId, content: "x" },
         tombstoned: false,
       });
+      recording = false;
+      expect(calls).toEqual(["deleted_memory_nodes.getKey", "events.add"]);
     }
-    const perAppendMs = (performance.now() - t0) / 20;
-    expect(perAppendMs, `per-append ${perAppendMs.toFixed(3)} ms`).toBeLessThan(2);
-  }, 120_000);
+    const rows = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(rows.find((e) => e.event_id === "m-0")!.payload.content).toBe("[REDACTED]");
+    expect(rows.find((e) => e.event_id === "m-1")!.payload.content).toBe("x");
+  });
 });
 
 async function formed() {

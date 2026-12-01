@@ -236,7 +236,7 @@ const TAMPERS: TamperEntry[] = [
     rebuild: ["@motebit/event-log"],
     pkg: "@motebit/persistence",
     test: "src/__tests__/local-memory-redaction.test.ts",
-    red: `${SQLITE} the write-path check is an indexed lookup: appends stay fast on a 100k-event log`,
+    red: `${SQLITE} the write-path check is an indexed lookup: the INSERT's plan SEARCHes deleted_memory_nodes and never SCANs events`,
   },
 
   // --- IndexedDB ---
@@ -309,7 +309,7 @@ const TAMPERS: TamperEntry[] = [
           "    ));\n",
       },
     ],
-    "the write-path check is a keyed lookup: appends stay fast on a 20k-event log",
+    "the write-path check is a keyed lookup: an append touches deleted_memory_nodes by key and events only to add",
   ),
 
   // --- Tauri (desktop) ---

@@ -177,37 +177,59 @@ describe("SqliteEventStore local memory redaction (file-backed)", () => {
     expect(text).toContain("keep-after");
   });
 
-  it("the write-path check is an indexed lookup: appends stay fast on a 100k-event log", async () => {
+  it("the write-path check is an indexed lookup: the INSERT's plan SEARCHes deleted_memory_nodes and never SCANs events", async () => {
+    // Structural, not wall-clock: the query plan of the exact statement the
+    // store runs for an event naming a node (deterministic under coverage
+    // instrumentation and machine load).
     const { mdb } = await deleteSetup();
     const store = mdb.eventStore;
-    mdb.db.transaction(() => {
-      for (let i = 0; i < 100_000; i++) {
-        void store.append({
-          event_id: `bulk-${i}`,
+    await store.redactMemoryContent!(MOTEBIT_ID, "gone");
+    const captured: { sql: string; params: unknown[] }[] = [];
+    const prepare = mdb.db.prepare.bind(mdb.db);
+    mdb.db.prepare = (sql: string) => {
+      const stmt = prepare(sql);
+      if (!sql.includes("INSERT OR IGNORE INTO events")) return stmt;
+      return {
+        ...stmt,
+        run: (...params: unknown[]) => {
+          captured.push({ sql, params });
+          return stmt.run(...params);
+        },
+      } as typeof stmt;
+    };
+    try {
+      for (const [i, nodeId] of ["gone", "kept"].entries()) {
+        await store.append({
+          event_id: `m-${i}`,
           motebit_id: MOTEBIT_ID,
-          timestamp: i,
-          version_clock: 1000 + i,
-          event_type: EventType.StateUpdated,
-          payload: { blob: "y".repeat(300), i },
+          timestamp: 1,
+          version_clock: 100 + i,
+          event_type: EventType.MemoryFormed,
+          payload: { node_id: nodeId, content: "x" },
           tombstoned: false,
         });
       }
-    });
-    for (let k = 0; k < 50; k++) await store.redactMemoryContent!(MOTEBIT_ID, `gone-${k}`);
-    const t0 = performance.now();
-    for (let k = 0; k < 100; k++) {
-      await store.append({
-        event_id: `m-${k}`,
-        motebit_id: MOTEBIT_ID,
-        timestamp: 1,
-        version_clock: 100_000 + k,
-        event_type: EventType.MemoryFormed,
-        payload: { node_id: `gone-${k % 50}`, content: "x" },
-        tombstoned: false,
-      });
+    } finally {
+      mdb.db.prepare = prepare;
     }
-    const perAppendMs = (performance.now() - t0) / 100;
-    expect(perAppendMs, `per-append ${perAppendMs.toFixed(3)} ms`).toBeLessThan(0.2);
+    expect(captured).toHaveLength(2);
+    for (const { sql, params } of captured) {
+      const plan = (
+        mdb.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]
+      ).map((r) => r.detail);
+      expect(
+        plan.some((d) => /^SEARCH deleted_memory_nodes\b/.test(d)),
+        plan.join(" | "),
+      ).toBe(true);
+      expect(
+        plan.some((d) => /\bSCAN\b/.test(d)),
+        plan.join(" | "),
+      ).toBe(false);
+    }
+    // And the lookup decided correctly for both.
+    const rows = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(rows.find((e) => e.event_id === "m-0")!.payload.content).toBe("[REDACTED]");
+    expect(rows.find((e) => e.event_id === "m-1")!.payload.content).toBe("x");
   });
 });
 

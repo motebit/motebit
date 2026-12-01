@@ -76,6 +76,16 @@ describe("redactPayloadForDeletedNode", () => {
     ).toBeNull();
   });
 
+  it("treats a missing or non-object payload as carrying nothing", () => {
+    for (const payload of [null, undefined, "content", 7]) {
+      expect(redactPayloadForDeletedNode(EventType.MemoryFormed, payload, "n1")).toBeNull();
+      expect(memoryNodeIdsCarried(EventType.MemoryFormed, payload)).toEqual([]);
+    }
+    expect(
+      memoryNodeIdsCarried(EventType.MemoryFormed, { _encrypted: true, node_id: "n1" }),
+    ).toEqual([]);
+  });
+
   it("names carried nodes, once each", () => {
     expect(
       memoryNodeIdsCarried(EventType.MemoryConsolidated, {
