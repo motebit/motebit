@@ -509,6 +509,49 @@ describe("F3 matrix: each registry path on each backend", () => {
   }
 });
 
+// ── A tier rise from every writer, at each registry path's mutation point ──
+
+const TIER_WRITERS: Array<[string, (r: MotebitRuntime) => void]> = [
+  ["session", (r) => r.setSessionSensitivity(SensitivityLevel.Medical)],
+  [
+    "slab openItem with sensitivity",
+    (r) =>
+      r.slab.openItem({
+        id: "f3-open",
+        kind: "fetch",
+        mode: "shared_gaze",
+        sensitivity: SensitivityLevel.Medical,
+      }),
+  ],
+  [
+    "slab setItemSensitivity on an open item",
+    (r) => {
+      r.slab.openItem({ id: "f3-tag", kind: "fetch", mode: "shared_gaze" });
+      r.slab.setItemSensitivity("f3-tag", SensitivityLevel.Medical);
+    },
+  ],
+  [
+    "content floor",
+    (r) =>
+      (r as unknown as { raiseContentFloor(t: SensitivityLevel): () => void }).raiseContentFloor(
+        SensitivityLevel.Medical,
+      ),
+  ],
+];
+
+describe("F3 5b: a tier rise from any writer after the decision", () => {
+  for (const p of PATHS) {
+    for (const [writer, raise] of TIER_WRITERS) {
+      it(`${p}, ${writer}: refused, nothing consumed, recorded denied`, async () => {
+        const env = await setup();
+        const g = await grantFor(env.owner);
+        const out = await runCall(env, p, g, { mutate: () => raise(env.runtime) });
+        expectRefusedUnspent(env, g.grant.grant_id, out);
+      });
+    }
+  }
+});
+
 // ── The loop-only refusers (model and presence), at the `calling` yield ──
 
 describe("F3 loop-only refusers at the calling yield", () => {
