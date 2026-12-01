@@ -437,14 +437,16 @@ export interface LoopPolicyGate {
    * Close the audit row `validate` opened for this call with the tool's
    * outcome — the completion half of the intent/completion ledger. The
    * loop calls it right after `tools.execute` returns or throws. Optional
-   * for duck-typed gates; the real `PolicyGate` implements it.
+   * for duck-typed gates; the real `PolicyGate` implements it. `"denied"`:
+   * the runtime refused the call before its handler ran
+   * (`MotebitLoopDependencies.isRuntimeRefusal`).
    */
   recordResult?(
     ctx: TurnContext,
     decision: PolicyDecision,
     tool: string,
     args: Record<string, unknown>,
-    ok: boolean,
+    ok: boolean | "denied",
     durationMs: number,
   ): void;
   recordToolCall(ctx: TurnContext, cost?: number): TurnContext;
@@ -610,6 +612,16 @@ export interface MotebitLoopDependencies {
    * relay-bound unless its current registry says otherwise.
    */
   isRelayBoundTool?: (name: string) => boolean;
+  /**
+   * True when a tool result is a refusal the RUNTIME minted before the
+   * handler ran (the outbound-while-elevated refusal, outbound-sensitivity
+   * containment A0) — decided by the runtime's own mark, never by the
+   * result's text. The loop records such a call as DENIED, not failed: the
+   * ledger row (`recordResult(..., "denied")`) and the chunk's `outcome`,
+   * which the runtime signs as the receipt status. Absent ⇒ every `ok:false`
+   * result is the tool's own failure.
+   */
+  isRuntimeRefusal?: (result: ToolResult) => boolean;
 }
 
 /**
@@ -1656,6 +1668,39 @@ export async function* runTurnStreaming(
           });
           continue;
         }
+        // A refusal the runtime minted before the handler ran (A0): the
+        // call did not run, so it is DENIED — ledger row and chunk outcome
+        // (the runtime signs the outcome as the receipt status) — never a
+        // tool failure. Decided by the runtime's mark, never by text.
+        if (deps.isRuntimeRefusal?.(result) === true) {
+          toolCallsBlocked++;
+          toolCallsDenied++;
+          deps.policyGate.recordResult?.(
+            turnCtx,
+            decision,
+            toolCall.name,
+            toolCall.args,
+            "denied",
+            Date.now() - dispatchedAt,
+          );
+          const reason = result.error ?? "denied";
+          yield {
+            type: "tool_status",
+            name: toolCall.name,
+            status: "done",
+            outcome: "denied",
+            result: reason,
+            tool_call_id: toolCall.id,
+            mode: toolDef.embodimentMode,
+            slabProjection: toolDef.slabProjection,
+          };
+          conversationHistory.push({
+            role: "tool",
+            tool_call_id: toolCall.id,
+            content: JSON.stringify({ ok: false, error: reason }),
+          });
+          continue;
+        }
         // Completion row for the intent the gate wrote — the tool's own
         // verdict, recorded the moment execution returns and before any
         // projection/sanitization can throw. Attribution + the tool's
@@ -1913,6 +1958,27 @@ export async function* runTurnStreaming(
           ok: false,
           data: null,
           errorReason: thrownReason ?? null,
+        });
+        continue;
+      }
+      // Same as the gated path: a runtime-minted refusal is DENIED (A0).
+      if (deps.isRuntimeRefusal?.(result) === true) {
+        toolCallsBlocked++;
+        toolCallsDenied++;
+        const reason = result.error ?? "denied";
+        yield {
+          type: "tool_status",
+          name: toolCall.name,
+          status: "done",
+          outcome: "denied",
+          result: reason,
+          tool_call_id: toolCall.id,
+          mode: toolDef?.embodimentMode,
+        };
+        conversationHistory.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify({ ok: false, error: reason }),
         });
         continue;
       }

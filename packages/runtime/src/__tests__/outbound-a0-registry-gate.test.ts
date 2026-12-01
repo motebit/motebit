@@ -254,6 +254,18 @@ describe("A0: an on-device runtime at Medical refuses an outbound tool on every 
     expect(JSON.stringify(done?.result)).toMatch(OWNER_REFUSAL);
   });
 
+  it("the AI loop: the refusal is recorded DENIED (chunk outcome, signed receipt, ledger)", async () => {
+    const { runtime, audit, receipts } = await setup({ mode: "on-device" });
+    const chunks = await drain(runtime.sendMessageStreaming("look it up"));
+    const done = chunks.find(
+      (c) => c.type === "tool_status" && c.status === "done" && c.name === OUT.name,
+    ) as { outcome?: string } | undefined;
+    expect(done?.outcome).toBe("denied");
+    const mine = receipts.list().filter((x) => x.tool_name === OUT.name);
+    expect(mine.map((x) => x.status)).toEqual(["denied"]);
+    expectDeniedLedger(audit, OUT.name);
+  });
+
   it("invokeLocalTool: refused, recorded DENIED (receipt and ledger), never failed", async () => {
     const { runtime, ran, audit, receipts } = await setup({ mode: "on-device" });
     const r = await runtime.invokeLocalTool(OUT.name, {});

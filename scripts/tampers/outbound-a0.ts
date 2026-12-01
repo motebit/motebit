@@ -353,6 +353,46 @@ const TAMPERS: TamperEntry[] = [
     test: "src/__tests__/record-result-denied.test.ts",
     red: "recordResult: the denied outcome closes the row as a denial: decision not allowed, reason named, result ok:false",
   },
+  {
+    name: "ai-core loop records a runtime refusal as failed",
+    edits: [
+      {
+        file: "packages/ai-core/src/loop.ts",
+        from: "        if (deps.isRuntimeRefusal?.(result) === true) {\n          toolCallsBlocked++;",
+        to: "        if (deps.isRuntimeRefusal?.(result) === true && Date.now() < 0) {\n          toolCallsBlocked++;",
+      },
+    ],
+    pkg: "@motebit/ai-core",
+    test: "src/__tests__/loop-record-result.test.ts",
+    red: "runTurnStreaming — a runtime refusal is DENIED, not failed (A0) records the ledger row as denied and the chunk outcome (the receipt status) as denied",
+  },
+  {
+    name: "ai-core loop records a runtime refusal as failed (runtime end to end: receipt + ledger)",
+    edits: [
+      {
+        file: "packages/ai-core/src/loop.ts",
+        from: "        if (deps.isRuntimeRefusal?.(result) === true) {\n          toolCallsBlocked++;",
+        to: "        if (deps.isRuntimeRefusal?.(result) === true && Date.now() < 0) {\n          toolCallsBlocked++;",
+      },
+    ],
+    pkg: RUNTIME,
+    test: RT_TEST,
+    rebuild: ["@motebit/ai-core"],
+    red: `${P} the AI loop: the refusal is recorded DENIED (chunk outcome, signed receipt, ledger)`,
+  },
+  {
+    name: "the runtime stops telling the loop which results are its refusals",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "        isRuntimeRefusal: (result) => isOutboundSensitivityRefusal(result),\n",
+        to: "",
+      },
+    ],
+    pkg: RUNTIME,
+    test: RT_TEST,
+    red: `${P} the AI loop: the refusal is recorded DENIED (chunk outcome, signed receipt, ledger)`,
+  },
 
   // ── No meter spent on a refused R4 call ──
   {

@@ -5468,6 +5468,9 @@ export class MotebitRuntime {
         // the paused tool is relay-bound by the registry's own flag.
         relayIdentity: () => this.getRelayIdentity(),
         isRelayBoundTool: (name) => this.toolRegistry.isRelayBound(name),
+        // A0: the loop records the registry hook's refusal as DENIED (ledger
+        // + chunk outcome → receipt), decided by the runtime's own mark.
+        isRuntimeRefusal: (result) => isOutboundSensitivityRefusal(result),
       };
     }
   }
