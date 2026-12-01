@@ -92,7 +92,7 @@
  * Exit 1 on violation. Runs in CI via `pnpm check`.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -500,10 +500,20 @@ function checkOutboundHook(src: string, slices: MethodSlice[]): string[] {
   const execAt = reg.indexOf("async execute(");
   const execBody = execAt === -1 ? "" : reg.slice(execAt);
   const sensAt = execBody.indexOf("#sensitivityGuard");
-  const consumeAt = execBody.indexOf(".consume(");
-  if (sensAt === -1 || consumeAt === -1 || sensAt > consumeAt) {
+  // The admission consume — the one with the registered entry's definition
+  // (F3-core). The only other consume is the unknown-tool branch's, which
+  // has no entry and no handler to reach (`undefined` definition).
+  const consumeAt = execBody.indexOf(".consume(capability, name, args, entry.definition)");
+  const otherConsumes = (execBody.match(/\.consume\(/g) ?? []).length;
+  const unknownConsume = /\.consume\(capability, name, args, undefined\)/.test(execBody);
+  if (
+    sensAt === -1 ||
+    consumeAt === -1 ||
+    sensAt > consumeAt ||
+    otherConsumes !== (unknownConsume ? 2 : 1)
+  ) {
     v.push(
-      "packages/runtime/src/simple-tool-registry.ts `execute` must evaluate `#sensitivityGuard` BEFORE the money guard's `consume(` — a refused outbound money call must consume no capability.",
+      "packages/runtime/src/simple-tool-registry.ts `execute` must evaluate `#sensitivityGuard` BEFORE the money guard's `consume(capability, name, args, entry.definition)` — a refused outbound money call must consume no capability (the only other consume is the unknown-tool branch's, with an `undefined` definition).",
     );
   }
 
@@ -539,21 +549,27 @@ function checkOutboundHook(src: string, slices: MethodSlice[]): string[] {
   if (gated) {
     const b = stripComments(gated.body);
     const r = b.indexOf("outboundToolRefusal(");
-    const m = b.indexOf("moneyMeter(");
-    if (r === -1 || (m !== -1 && r > m)) {
+    const m = b.indexOf("moneyPrepare(");
+    if (r === -1 || m === -1 || r > m || /moneyMeter\(/.test(b)) {
       v.push(
-        `executeToolGated (lines ${gated.startLine}–${gated.endLine}) must call \`this.outboundToolRefusal(...)\` BEFORE \`this.moneyMeter(...)\` — a refused R4 outbound tool must spend no ceiling and no nonce.`,
+        `executeToolGated (lines ${gated.startLine}–${gated.endLine}) must call \`this.outboundToolRefusal(...)\` BEFORE \`this.moneyPrepare(...)\`, and never the committing \`this.moneyMeter(...)\` — a refused R4 outbound tool must spend no ceiling and no nonce, and a registry path commits only in the money guard (F3-core I1).`,
       );
     }
   }
   const meter = slices.find((s) => s.name === "meterForLoop");
   if (meter) {
     const b = stripComments(meter.body);
-    const r = b.indexOf("outboundRefusedAt(");
-    const m = b.indexOf("this.moneyMeter(");
-    if (r === -1 || (m !== -1 && r > m)) {
+    const r = b.indexOf("outboundToolRefusal(");
+    const m = b.indexOf("this.moneyPrepare(");
+    if (
+      r === -1 ||
+      m === -1 ||
+      r > m ||
+      /moneyMeter\(/.test(b) ||
+      /allowed:\s*true/.test(b.slice(0, m))
+    ) {
       v.push(
-        `meterForLoop (lines ${meter.startLine}–${meter.endLine}) must refuse an outbound-refused tool (\`outboundRefusedAt\`) BEFORE \`this.moneyMeter(...)\`.`,
+        `meterForLoop (lines ${meter.startLine}–${meter.endLine}) must refuse an outbound-refused tool with the hook's principal-correct refusal (\`this.outboundToolRefusal(...)\`) BEFORE \`this.moneyPrepare(...)\`, never answer \`allowed: true\` before preparing, and never call the committing \`this.moneyMeter(...)\` (F3-core).`,
       );
     }
   }
@@ -563,6 +579,153 @@ function checkOutboundHook(src: string, slices: MethodSlice[]): string[] {
       "registerOwnerConnectedTool must force `outbound: true` on every owner-connected / external (MCP) tool, whatever the definition carries.",
     );
   }
+  v.push(...checkMoneyAdmission(slices));
+  return v;
+}
+
+/** Files the money admission lives in (F3-core). */
+const MONEY_CAPABILITY = resolve(ROOT, "packages/runtime/src/money-capability.ts");
+const MONEY_METER = resolve(ROOT, "packages/runtime/src/money-meter.ts");
+const SPEND_STORES: readonly string[] = [
+  "packages/policy/src/grant-blast-radius.ts",
+  "packages/persistence/src/index.ts",
+  "packages/runtime/src/money-capability.ts",
+  "packages/runtime/src/money-meter.ts",
+];
+
+/** Non-test .ts sources under packages/apps/services `src`. */
+function sourceFiles(): string[] {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name === "node_modules" || e.name === "dist" || e.name === "__tests__") continue;
+      const p = resolve(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (
+        /\.tsx?$/.test(e.name) &&
+        !/\.(test|spec)\.tsx?$/.test(e.name) &&
+        !e.name.endsWith(".d.ts")
+      )
+        out.push(p);
+    }
+  };
+  for (const top of ["packages", "apps", "services"]) {
+    let pkgs: string[] = [];
+    try {
+      pkgs = readdirSync(resolve(ROOT, top));
+    } catch {
+      continue;
+    }
+    for (const pkg of pkgs) walk(resolve(ROOT, top, pkg, "src"));
+  }
+  return out;
+}
+
+/**
+ * Race-safe money admission (outbound-sensitivity containment rev 13.14,
+ * F3-core). On registry paths the grant's ceiling and nonce are committed
+ * ONLY by `tryConsumeSync` inside the money guard's `consume`, the last step
+ * before the handler (I1); the dispatch-chain refusers run before it in one
+ * synchronous run (I2: unknown tool → the A0 hook → the guard); the guard's
+ * trigger is the fail-closed union; every grant-decided eager mint carries a
+ * ticket, every late mint is bound late, only the approval resume mints
+ * human-approved (I3a, in check-money-authority); the A0 hook stays installed
+ * before the guard (I4, above). The async `tryConsume` is called only by the
+ * late seam's `createMoneyMeter`, and no refund exists.
+ */
+function checkMoneyAdmission(slices: MethodSlice[]): string[] {
+  const v: string[] = [];
+  const reg = existsSync(REGISTRY) ? stripComments(readFileSync(REGISTRY, "utf-8")) : "";
+  const exec = reg.slice(Math.max(0, reg.indexOf("async execute(")));
+  const unknownAt = exec.indexOf("Unknown tool");
+  const sensAt = exec.indexOf("#sensitivityGuard");
+  const consumeAt = exec.indexOf(".consume(capability, name, args, entry.definition)");
+  // The handler CALL: `result = await (entry.handler …)(args, call)` — the
+  // await there is the handler's own, after the commit.
+  const handlerAt = exec.indexOf("result = await (entry.handler as CallAwareToolHandler)");
+  if (!(unknownAt !== -1 && unknownAt < sensAt && sensAt < consumeAt && consumeAt < handlerAt)) {
+    v.push(
+      "packages/runtime/src/simple-tool-registry.ts `execute`: the dispatch chain must run in ONE order — unknown tool, the A0 hook (`#sensitivityGuard`), the money guard's `consume(capability, name, args, entry.definition)`, then the handler (F3-core I2).",
+    );
+  } else if (/\bawait\b|\byield\b/.test(exec.slice(unknownAt, handlerAt))) {
+    v.push(
+      "packages/runtime/src/simple-tool-registry.ts `execute`: no `await`/`yield` may sit between the first dispatch refuser and the handler call — the commit and the handler share one synchronous run (F3-core I1).",
+    );
+  }
+  if (
+    !/capability != null\s*\|\|\s*guard\.isMoney\(entry\.definition\)\s*\|\|\s*guard\.isMoneyFresh\(entry\.definition\)/.test(
+      exec,
+    )
+  ) {
+    v.push(
+      "packages/runtime/src/simple-tool-registry.ts `execute`: the money guard's trigger must be the fail-closed union — `capability != null || guard.isMoney(entry.definition) || guard.isMoneyFresh(entry.definition)` (a capability presented, the cached classification, OR the current definition read uncached).",
+    );
+  }
+  const cap = existsSync(MONEY_CAPABILITY)
+    ? stripComments(readFileSync(MONEY_CAPABILITY, "utf-8"))
+    : "";
+  const consumeBody = cap.slice(Math.max(0, cap.indexOf("consume(cap, name, args, def)")));
+  if (
+    !/store\.tryConsumeSync\(/.test(consumeBody) ||
+    /\bawait\b/.test(consumeBody.slice(0, consumeBody.indexOf("// ─── The loop")))
+  ) {
+    v.push(
+      "packages/runtime/src/money-capability.ts: the guard's `consume` must commit a metered capability with `store.tryConsumeSync(...)`, synchronously (no `await`) — F3-core I1/I3.",
+    );
+  }
+  if (!/code\.startsWith\("SQLITE_BUSY"\)/.test(cap)) {
+    v.push(
+      'packages/runtime/src/money-capability.ts: the guard must refuse the WHOLE `SQLITE_BUSY*` family (`code.startsWith("SQLITE_BUSY")`, `SQLITE_BUSY_SNAPSHOT` included) as a marked refusal — never an unmarked error.',
+    );
+  }
+  // I1 + the seam boundary: who calls the store's commits.
+  for (const file of sourceFiles()) {
+    const rel = file.slice(ROOT.length + 1);
+    const text = stripComments(readFileSync(file, "utf-8"));
+    if (/\.tryConsumeSync\(/.test(text) && rel !== "packages/runtime/src/money-capability.ts") {
+      v.push(
+        `${rel}: calls \`tryConsumeSync(...)\` — on registry paths the ceiling and nonce are committed ONLY by the money guard's \`consume\` (packages/runtime/src/money-capability.ts), as the last step before the handler (F3-core I1).`,
+      );
+    }
+    if (/\.tryConsume\(/.test(text)) {
+      const meterSrc = rel === "packages/runtime/src/money-meter.ts" ? text : "";
+      const start = meterSrc.indexOf("export function createMoneyMeter(");
+      const end = meterSrc.indexOf("\n}\n", start);
+      const inside = start !== -1 && end !== -1 ? meterSrc.slice(start, end) : "";
+      const outside = meterSrc === "" ? text : meterSrc.slice(0, start) + meterSrc.slice(end);
+      if (/\.tryConsume\(/.test(outside) || (meterSrc !== "" && !/\.tryConsume\(/.test(inside))) {
+        v.push(
+          `${rel}: calls the async \`GrantSpendStore.tryConsume(...)\` outside \`createMoneyMeter\` — the committing meter is the late seam's and \`executeGrantedDelegation\`'s only; a registry path prepares (\`createMoneyPrepare\`) and the guard commits.`,
+        );
+      }
+    }
+  }
+  // No refund: committed authority is never restored.
+  for (const rel of SPEND_STORES) {
+    const file = resolve(ROOT, rel);
+    if (!existsSync(file)) continue;
+    const text = stripComments(readFileSync(file, "utf-8"));
+    if (
+      /\brefund\w*\s*[(:=]|\b(?:unconsume|restoreSpend|releaseCeiling|creditBack)\b/i.test(text)
+    ) {
+      v.push(
+        `${rel}: defines or calls a refund — committed money authority is never restored (an admitted call interrupted after the commit stays consumed; a refusal BEFORE the commit spends nothing). Remove it.`,
+      );
+    }
+  }
+  const meterSrc = existsSync(MONEY_METER) ? stripComments(readFileSync(MONEY_METER, "utf-8")) : "";
+  if (!/export function createMoneyPrepare\(/.test(meterSrc)) {
+    v.push(
+      "packages/runtime/src/money-meter.ts must export `createMoneyPrepare` — the registry paths' phase 1 (consumes nothing).",
+    );
+  }
+  void slices;
   return v;
 }
 
@@ -710,7 +873,7 @@ function main(): void {
 
   if (violations.length === 0) {
     console.log(
-      `✓ check-sensitivity-routing: ${GUARD_INSTALL_SELF_TESTS.length} guard-install self-test(s) passed; AI-call entries (runTurn / runTurnStreaming / direct provider.generate) gate on \`assertSensitivityPermitsAiCall\`, the tool registry carries the outbound-sensitivity hook (exactly once, in the constructor, the real \`outboundToolRefusal\` guard, installed before the money guard, no provider term; executeToolGated and the loop meter refuse before metering; external tools forced outbound), every registered surface (${SURFACE_AFFORDANCES.map((s) => s.surface).join(", ")}) exposes \`/sensitivity\` routed through the canonical runtime setter, and every surface routes recall_memories / list_events through \`recallMemoriesForTool\` / \`queryEventsForTool\` (held to the tool send tier). ${outbound.summary}\n`,
+      `✓ check-sensitivity-routing: ${GUARD_INSTALL_SELF_TESTS.length} guard-install self-test(s) passed; AI-call entries (runTurn / runTurnStreaming / direct provider.generate) gate on \`assertSensitivityPermitsAiCall\`, the tool registry carries the outbound-sensitivity hook (exactly once, in the constructor, the real \`outboundToolRefusal\` guard, installed before the money guard, no provider term; executeToolGated and the loop meter refuse before preparing; external tools forced outbound), the money admission commits only in the registry guard (dispatch order unknown → A0 hook → consume → handler with no await between; fail-closed union trigger; \`tryConsumeSync\` called only from money-capability.ts; async \`tryConsume\` only inside \`createMoneyMeter\`; whole \`SQLITE_BUSY*\` family refused; no refund in ${SPEND_STORES.length} spend files; scanned packages/apps/services src, tests excluded), every registered surface (${SURFACE_AFFORDANCES.map((s) => s.surface).join(", ")}) exposes \`/sensitivity\` routed through the canonical runtime setter, and every surface routes recall_memories / list_events through \`recallMemoriesForTool\` / \`queryEventsForTool\` (held to the tool send tier). ${outbound.summary}\n`,
     );
     return;
   }

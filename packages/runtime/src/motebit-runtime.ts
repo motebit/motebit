@@ -266,6 +266,13 @@ type LoopMoneyMeter = (
   args: Record<string, unknown>,
 ) => Promise<{ allowed: boolean; denial?: string; refusal?: string; ledgerReason?: string }>;
 
+/** What `loopDepsForTurn` rebinds per turn. */
+type LoopDepsRebindableForEachTurn = {
+  policyGate?: unknown;
+  tools?: unknown;
+  meterMoneyAction?: unknown;
+};
+
 type McpClientAdapter = {
   disconnect(): Promise<void>;
   isMotebit?: boolean;
@@ -1949,9 +1956,10 @@ export class MotebitRuntime {
     }
   }
 
-  private loopDepsForTurn<
-    D extends { policyGate?: unknown; tools?: unknown; meterMoneyAction?: unknown },
-  >(deps: D, principal: TurnPrincipal): D {
+  private loopDepsForTurn<D extends LoopDepsRebindableForEachTurn>(
+    deps: D,
+    principal: TurnPrincipal,
+  ): D {
     const foreignPrincipal = principal.foreign;
     // #943: this turn's tool calls carry this turn's key and principal, so a
     // hire's receipt is attributed to THIS turn at capture and every handler
@@ -5593,9 +5601,10 @@ export class MotebitRuntime {
         // absent — wiring it here is what makes metered auto-money
         // possible at all. The loop's view records the meter's allow so
         // the registry wrapper may mint for exactly that call.
-        // Rebound per turn in `loopDepsForTurn` with the turn's principal;
-        // this default is the content-free (foreign) one — fail closed.
-        meterMoneyAction: this.meterForLoop(TurnPrincipal.of(true)),
+        // Rebound per turn in `loopDepsForTurn` with the turn's principal.
+        // This default names no principal, which the outbound refusal treats
+        // as foreign (content-free) — fail closed.
+        meterMoneyAction: this.meterForLoop(undefined),
         memoryGovernor: this.memoryGovernor,
         consolidationProvider,
         // Memory-candidate sensitivity floor. The loop reads this at
@@ -5680,7 +5689,7 @@ export class MotebitRuntime {
    * yield. Every refusal leaves nothing takeable (the decided entry is
    * dropped) — never an allow without a ticket.
    */
-  private meterForLoop(principal: TurnPrincipal): LoopMoneyMeter {
+  private meterForLoop(principal: TurnPrincipal | undefined): LoopMoneyMeter {
     return async (grant, toolName, args) => {
       const turn = this._turnReceiptKey;
       if (!isProducedGrant(grant)) {
@@ -5693,10 +5702,10 @@ export class MotebitRuntime {
       // the owner is elevated. Recorded DENIED by the loop.
       const def = this.toolRegistry.get(toolName);
       if (def != null) {
-        const refused = this.outboundToolRefusal(def, {
-          destination: turn ?? OWNER_ACT,
-          principal,
-        });
+        const refused = this.outboundToolRefusal(
+          def,
+          principal != null ? { destination: turn ?? OWNER_ACT, principal } : undefined,
+        );
         if (refused != null) {
           this.#moneyDecisions.discardCall(turn, toolName, args);
           return {

@@ -607,10 +607,13 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
 //   - the registry's handler map is `#tools` and `execute` consumes the
 //     capability before any handler runs; the guard installs once;
 //   - the runtime constructs the authority, installs its guard, and keeps the
-//     minter `#mintMoney` — called at exactly three sites: executeToolGated
-//     (after verify + gate + meter), the loop registry wrapper (a decision the
-//     loop's gate view recorded under a PRODUCED grant, metered), and the
-//     approval resume (the exact call the gate paused);
+//     minter `#mintMoney`, whose KIND is chosen at the mint site (F3-core
+//     I3a): `mintMetered` (a grant-decided eager call, always with phase 1's
+//     ticket) at exactly two sites — executeToolGated (after verify + gate +
+//     prepare) and the loop registry wrapper (a decision the loop's gate view
+//     recorded under a PRODUCED grant, prepared); `mintLate` (bound to late +
+//     risk) at the same two; `mintHumanApproved` at exactly one — the
+//     approval resume, under the consumed approval `takePaused` returned;
 //   - `verifyGrantForTurn` pins the delegator to this runtime's identity and
 //     registers each value it produces (the runtime twin of the type brand).
 // Aperture: these four files, by source marker; the behaviour is proven by
@@ -632,6 +635,35 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
       "SimpleToolRegistry.execute must consume the money capability (guard.isMoney → guard.consume) BEFORE the handler runs",
     ],
     [
+      /readonly #mintMoney: Pick<[\s\S]{0,120}"mintMetered" \| "mintLate" \| "mintHumanApproved"/.test(
+        runtime,
+      ) &&
+        !/#mintMoney\.mint\(/.test(runtime) &&
+        !/\bmint\(name/.test(capability),
+      "the money capability's KIND must be chosen at the mint site from the closure-private authority (`mintMetered` / `mintLate` / `mintHumanApproved`) — never a single kindless `mint`, never a caller label",
+    ],
+    [
+      (runtime.match(/this\.#mintMoney\.mintMetered\(/g) ?? []).length === 2 &&
+        (runtime.match(/\.mintMetered\([^;]*?\b(?:prepared|entry)\.ticket\s*,?\s*\)/g) ?? [])
+          .length === 2,
+      `every grant-decided EAGER mint must be metered and carry phase 1's ticket, at exactly 2 sites (executeToolGated, the loop wrapper) — found ${(runtime.match(/this\.#mintMoney\.mintMetered\(/g) ?? []).length} mintMetered site(s)`,
+    ],
+    [
+      (runtime.match(/this\.#mintMoney\.mintLate\(/g) ?? []).length === 2,
+      `every grant-decided LATE mint must be bound late (\`mintLate\`), at exactly 2 sites — found ${(runtime.match(/this\.#mintMoney\.mintLate\(/g) ?? []).length}`,
+    ],
+    [
+      (runtime.match(/this\.#mintMoney\.mintHumanApproved\(/g) ?? []).length === 1 &&
+        /approvedCallCapability:[\s\S]{0,600}takePaused\([\s\S]{0,300}this\.#mintMoney\.mintHumanApproved\(/.test(
+          runtime,
+        ),
+      "only the approval resume (`approvedCallCapability`, under the consumed approval `takePaused` returned) may mint HUMAN-APPROVED — exactly 1 site",
+    ],
+    [
+      /if \(ticket == null\) return refuse\("missing_ticket"\)/.test(capability),
+      "the guard must refuse a metered capability with no ticket (`missing_ticket`) — a missing ticket never falls back to human-approved",
+    ],
+    [
       /if \(this\.#moneyGuard != null\) throw/.test(registry),
       "SimpleToolRegistry.installMoneyGuard must refuse a second install (code holding the registry must not replace the runtime's guard)",
     ],
@@ -641,8 +673,8 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
       "MotebitRuntime must build the money authority, install its guard on its registry, and keep the minter in the ECMAScript-private `#mintMoney`",
     ],
     [
-      (runtime.match(/this\.#mintMoney\(/g) ?? []).length === 3,
-      `MotebitRuntime must mint the money capability at exactly 3 gate-decided sites (executeToolGated, the loop wrapper, the approval resume) — found ${(runtime.match(/this\.#mintMoney\(/g) ?? []).length}`,
+      (runtime.match(/this\.#mintMoney\.mint(?:Metered|Late|HumanApproved)\(/g) ?? []).length === 5,
+      `MotebitRuntime must mint the money capability only at the gate-decided sites (executeToolGated and the loop wrapper: metered + late; the approval resume: human-approved) — found ${(runtime.match(/this\.#mintMoney\.mint(?:Metered|Late|HumanApproved)\(/g) ?? []).length} of 5`,
     ],
     [
       /isProducedGrant\(ctx\.verifiedGrant\)/.test(runtime) &&
@@ -671,7 +703,8 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
     console.log(
       "check-money-authority: runtime capability — 4 files checked (simple-tool-registry, " +
         "motebit-runtime, grant-verifier, money-capability): #tools private, capability consumed " +
-        "before the handler, guard install-once, 3 mint sites, produced-grant + delegator pinning.",
+        "before the handler, guard install-once, kind-at-mint (2 metered-with-ticket, 2 late, " +
+        "1 human-approved site; ticketless metered refused), produced-grant + delegator pinning.",
     );
   }
 }
