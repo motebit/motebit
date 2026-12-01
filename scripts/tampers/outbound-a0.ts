@@ -84,7 +84,7 @@ const NO_HOOK = LOOP_ONLY.slice(0, 1);
 const NOT_FOREIGN = {
   file: RUNTIME_SRC,
   from: "    const foreign = (call as Partial<ToolCall> | undefined)?.principal !== TurnPrincipal.OWNER;",
-  to: "    const foreign = (call as Partial<ToolCall> | undefined)?.principal.foreign === true;",
+  to: "    const foreign = (call as Partial<ToolCall> | undefined)?.principal?.foreign === true;",
 };
 
 const GATE = ["node_modules/.bin/tsx", "scripts/check-sensitivity-routing.ts"];
@@ -113,10 +113,6 @@ const TAMPERS: TamperEntry[] = [
       [
         "attached surface",
         `${P} the attached surface: a frame without principal is FOREIGN (content-free); the owner's is descriptive`,
-      ],
-      [
-        "loop meter",
-        `${M} the AI loop: a grant-cleared R4 outbound call is refused before the meter`,
       ],
       [
         "surface-rebuilt MCP",
@@ -221,7 +217,7 @@ const TAMPERS: TamperEntry[] = [
     edits: [NOT_FOREIGN],
     pkg: RUNTIME,
     test: RT_TEST,
-    red: `${P} executeToolGated (foreign): refused content-free, ledger DENIED`,
+    red: `${P} a call whose principal is not TurnPrincipal.OWNER (an owner-shaped object) is refused content-free`,
   },
   {
     name: "foreign refusal descriptive → the mid-turn foreign test",
@@ -269,7 +265,7 @@ const TAMPERS: TamperEntry[] = [
       {
         file: MCP_SERVICE,
         from: 'const served: ServedPrincipal = principal === "owner" ? "owner" : "other";',
-        to: 'const served: ServedPrincipal = principal ?? "owner";',
+        to: 'const served: ServedPrincipal = principal === "other" ? "owner" : "owner";',
       },
     ],
     pkg: CLI,

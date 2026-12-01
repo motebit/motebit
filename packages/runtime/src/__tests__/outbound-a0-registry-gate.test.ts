@@ -288,6 +288,19 @@ describe("A0: an on-device runtime at Medical refuses an outbound tool on every 
     expectDeniedLedger(audit, OUT.name);
   });
 
+  it("a call whose principal is not TurnPrincipal.OWNER (an owner-shaped object) is refused content-free", async () => {
+    const { runtime, ran } = await setup({ mode: "on-device" });
+    // Fail closed: only the nominal owner principal gets the descriptive
+    // refusal; a shape that merely claims `foreign: false` does not.
+    const forged = {
+      destination: undefined,
+      principal: { foreign: false },
+    } as unknown as Parameters<ReturnType<MotebitRuntime["getToolRegistry"]>["execute"]>[2];
+    const r = await runtime.getToolRegistry().execute(OUT.name, {}, forged);
+    expect(r).toEqual({ ok: false, error: FOREIGN_REFUSAL_MESSAGE });
+    expect(ran[OUT.name]).toBe(0);
+  });
+
   it("the approval resume: a tier raised during the pause refuses the approved call, recorded DENIED", async () => {
     const { runtime, ran, audit, receipts } = await setup({
       mode: "on-device",
