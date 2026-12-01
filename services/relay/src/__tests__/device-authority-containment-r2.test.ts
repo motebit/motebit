@@ -11,7 +11,7 @@
  *   - pairing provenance compares the row's key to the key pairing carried;
  *   - census Q7 never passes on an empty first-party list.
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import type { SyncRelay } from "../index.js";
 import {
   generateKeypair,
@@ -38,6 +38,7 @@ import {
   recordOperatorServiceKey,
 } from "../identity-keys.js";
 import { measureIdentityAuthority } from "../identity-authority-census.js";
+import { startP2pVerifierLoop } from "../p2p-verifier.js";
 
 let relay: SyncRelay | undefined;
 afterEach(async () => {
@@ -239,5 +240,96 @@ describe("device-authority containment r2: census Q7", () => {
     expect(q7.first_party_list_configured).toBe(true);
     expect(q7.pass).toBe(true);
     expect(q7.failure).toBeNull();
+  });
+});
+
+describe("device-authority containment r2: the p2p verifier's registry fallback", () => {
+  async function verifyPaymentTo(byHolder: boolean): Promise<string> {
+    relay = await createTestRelay();
+    const r = relay;
+    const W = await generateKeypair();
+    const mid = await deriveSovereignMotebitId(hex(W));
+    await registerSelf(r, mid, `w-${crypto.randomUUID()}`, W);
+    r.moteDb.db
+      .prepare(
+        "INSERT INTO agent_registry (motebit_id, public_key, endpoint_url, capabilities, registered_at, last_heartbeat, expires_at, settlement_address, settlement_address_by_holder) VALUES (?, ?, 'https://w.example', '[\"web_search\"]', ?, ?, ?, ?, ?)",
+      )
+      .run(mid, hex(W), Date.now(), Date.now(), Date.now() + 1e9, NOT_DERIVED, byHolder ? 1 : 0);
+    // A settlement row whose admission recorded NO worker address (the
+    // executor's admission of a device-written address, or a legacy row):
+    // the verifier falls back to the registry.
+    r.moteDb.db
+      .prepare(
+        `INSERT INTO relay_settlements (settlement_id, allocation_id, task_id, motebit_id, receipt_hash, amount_settled, platform_fee, platform_fee_rate, status, settled_at, settlement_mode, p2p_tx_hash, payment_verification_status, delegator_id, p2p_worker_leg, p2p_worker_address)
+         VALUES ('stl', 'alloc', ?, ?, '', 902500, 0, 0, 'completed', ?, 'p2p', 'TXHASH', 'pending', 'buyer', 'local', NULL)`,
+      )
+      .run(crypto.randomUUID(), mid, Date.now());
+    const adapter = {
+      ownAddress: "s",
+      getUsdcBalance: vi.fn(),
+      getUsdcBalanceOf: vi.fn(),
+      getSolBalance: vi.fn(),
+      sendUsdc: vi.fn(),
+      sendUsdcBatch: vi.fn(),
+      isReachable: vi.fn().mockResolvedValue(true),
+      getTransaction: vi.fn().mockResolvedValue({
+        status: "confirmed",
+        from: "buyer",
+        transfers: [{ to: NOT_DERIVED, amountMicro: 902_500n }],
+        slot: 1,
+        asset: "USDC",
+      }),
+    };
+    const h = startP2pVerifierLoop(r.moteDb.db, {
+      rpcUrl: "http://stub",
+      relayTreasuryAddress: "TreasuryUnused1111111111111111111111111111",
+      intervalMs: 20,
+      maxPerCycle: 10,
+      adapter: adapter as never,
+    });
+    await new Promise((res) => setTimeout(res, 150));
+    clearInterval(h);
+    return (
+      r.moteDb.db
+        .prepare(
+          "SELECT payment_verification_status AS s FROM relay_settlements WHERE settlement_id = 'stl'",
+        )
+        .get() as { s: string }
+    ).s;
+  }
+
+  it("a payment to a device-written registry address is never marked as paying the worker", async () => {
+    expect(await verifyPaymentTo(false)).not.toBe("verified");
+  });
+
+  it("a payment to a holder-written registry address verifies", async () => {
+    expect(await verifyPaymentTo(true)).toBe("verified");
+  });
+});
+
+describe("device-authority containment r2: pairing provenance by the transferred key", () => {
+  it("a paired row holding the key the transfer named (not the claiming key) has provenance — E-sov records K", async () => {
+    relay = await createTestRelay();
+    const db = relay.moteDb.db;
+    const K = await generateKeypair();
+    const claimed = await generateKeypair();
+    const transferred = await generateKeypair();
+    const mid = await deriveSovereignMotebitId(hex(K));
+    insertDevice(relay, mid, "dev-k", hex(K));
+    insertDevice(relay, mid, "dev-t", hex(transferred));
+    db.prepare(
+      "INSERT INTO pairing_sessions (pairing_id, motebit_id, initiator_device_id, pairing_code, status, created_at, expires_at, claiming_public_key, approved_device_id, key_transfer_payload) VALUES (?, ?, 'dev-k', ?, 'approved', 0, 0, ?, 'dev-t', ?)",
+    ).run(
+      crypto.randomUUID(),
+      mid,
+      crypto.randomUUID().slice(0, 6),
+      hex(claimed),
+      JSON.stringify({ identity_pubkey_check: hex(transferred) }),
+    );
+    const proof = (await proveSovereignFirstKey(mid, hex(K)))!;
+    expect(recordFirstIdentityKey(db, proof, { source: "register-self", now: Date.now() })).toBe(
+      true,
+    );
+    expect(holderKeyOf(db, mid)).toBe(hex(K));
   });
 });
