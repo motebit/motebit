@@ -333,3 +333,59 @@ describe("device-authority containment r2: pairing provenance by the transferred
     expect(holderKeyOf(db, mid)).toBe(hex(K));
   });
 });
+
+describe("device-authority containment r2: pairing provenance refuses a transfer naming another key", () => {
+  it("a paired row whose key is neither the claiming key nor the key the transfer named has no provenance — E-sov does not record K", async () => {
+    relay = await createTestRelay();
+    const db = relay.moteDb.db;
+    const K = await generateKeypair();
+    const claimed = await generateKeypair();
+    const transferred = await generateKeypair();
+    const rowKey = await generateKeypair();
+    const mid = await deriveSovereignMotebitId(hex(K));
+    insertDevice(relay, mid, "dev-k", hex(K));
+    insertDevice(relay, mid, "dev-x", hex(rowKey));
+    db.prepare(
+      "INSERT INTO pairing_sessions (pairing_id, motebit_id, initiator_device_id, pairing_code, status, created_at, expires_at, claiming_public_key, approved_device_id, key_transfer_payload) VALUES (?, ?, 'dev-k', ?, 'approved', 0, 0, ?, 'dev-x', ?)",
+    ).run(
+      crypto.randomUUID(),
+      mid,
+      crypto.randomUUID().slice(0, 6),
+      hex(claimed),
+      JSON.stringify({ identity_pubkey_check: hex(transferred) }),
+    );
+    const proof = (await proveSovereignFirstKey(mid, hex(K)))!;
+    expect(recordFirstIdentityKey(db, proof, { source: "register-self", now: Date.now() })).toBe(
+      false,
+    );
+    expect(holderKeyOf(db, mid)).toBeNull();
+  });
+});
+
+describe("device-authority containment r2: registry discovery serves only an honoured settlement address", () => {
+  it("GET /api/v1/agents/discover serves a device-written settlement_address as null, and a holder-written one as is", async () => {
+    relay = await createTestRelay();
+    const r = relay;
+    const W = await generateKeypair();
+    const mid = await deriveSovereignMotebitId(hex(W));
+    await registerSelf(r, mid, `w-${crypto.randomUUID()}`, W);
+    r.moteDb.db
+      .prepare(
+        "INSERT INTO agent_registry (motebit_id, public_key, endpoint_url, capabilities, registered_at, last_heartbeat, expires_at, settlement_address, settlement_address_by_holder) VALUES (?, ?, 'https://w.example', '[\"web_search\"]', ?, ?, ?, ?, 0)",
+      )
+      .run(mid, hex(W), Date.now(), Date.now(), Date.now() + 1e9, NOT_DERIVED);
+    const served = async () => {
+      const res = await r.app.request(`/api/v1/agents/discover?motebit_id=${mid}`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        agents: Array<{ motebit_id: string; settlement_address: string | null }>;
+      };
+      return body.agents.find((a) => a.motebit_id === mid)?.settlement_address;
+    };
+    expect(await served()).toBeNull();
+    r.moteDb.db
+      .prepare("UPDATE agent_registry SET settlement_address_by_holder = 1 WHERE motebit_id = ?")
+      .run(mid);
+    expect(await served()).toBe(NOT_DERIVED);
+  });
+});

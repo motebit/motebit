@@ -2,7 +2,7 @@
  * Tamper checks for device-authority containment, increment 1 (design
  * device-authority-containment-2026-11-30 rev 4.2, §6: 19 tampers; #20 for federated discovery,
  * a sibling reader found while building; #21–26 for the rules the first cold
- * review's tampers left green; #27–28 for the delta review).
+ * review's tampers left green; #27–28 for the delta review; #29–30 for the final review).
  *
  * Sites:
  *   - the verifier's key class (services/relay/src/auth.ts) and the route
@@ -37,6 +37,7 @@ const DISCOVERY = "services/relay/src/discovery.ts";
 const FED_CALLBACKS = "services/relay/src/federation-callbacks.ts";
 const CENSUS = "services/relay/src/identity-authority-census.ts";
 const VERIFIER = "services/relay/src/p2p-verifier.ts";
+const TASK_ROUTING = "services/relay/src/task-routing.ts";
 const R2_TEST = "src/__tests__/device-authority-containment-r2.test.ts";
 const R2 = "device-authority containment r2:";
 
@@ -72,6 +73,8 @@ const RED = {
   q7Unset: `${R2} census Q7 an unset first-party list fails the gate — it never passes vacuously`,
   verifier: `${R2} the p2p verifier's registry fallback a payment to a device-written registry address is never marked as paying the worker`,
   transferKey: `${R2} pairing provenance by the transferred key a paired row holding the key the transfer named (not the claiming key) has provenance — E-sov records K`,
+  transferOther: `${R2} pairing provenance refuses a transfer naming another key a paired row whose key is neither the claiming key nor the key the transfer named has no provenance — E-sov does not record K`,
+  registryDiscover: `${R2} registry discovery serves only an honoured settlement address GET /api/v1/agents/discover serves a device-written settlement_address as null, and a holder-written one as is`,
   chain: `${ESTABLISH} E-sov does not record K when a chain exists`,
   unpaired: `${ESTABLISH} E-sov does not record K when any D≠K row is unpaired`,
   eopEquals: `${ESTABLISH} the E-op allowance records only for a listed, non-sovereign id whose device keys all equal the listed key`,
@@ -330,6 +333,31 @@ const TAMPERS: TamperEntry[] = [
         file: KEYS,
         from: '    if (typeof r.transferred === "string" && r.transferred.toLowerCase() === want) return true;\n',
         to: "",
+      },
+    ],
+    R2_TEST,
+  ),
+  // The final review's findings.
+  relay(
+    "29. pairing provenance accepts any transferred string",
+    RED.transferOther,
+    [
+      {
+        file: KEYS,
+        from: '    if (typeof r.transferred === "string" && r.transferred.toLowerCase() === want) return true;',
+        to: '    if (typeof r.transferred === "string") return true;',
+      },
+    ],
+    R2_TEST,
+  ),
+  relay(
+    "30. registry discovery serves the raw settlement_address",
+    RED.registryDiscover,
+    [
+      {
+        file: TASK_ROUTING,
+        from: "          ? (r.settlement_address as string)\n          : null,",
+        to: "          ? (r.settlement_address as string)\n          : ((r.settlement_address as string | null) ?? null),",
       },
     ],
     R2_TEST,
