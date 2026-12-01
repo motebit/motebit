@@ -5598,11 +5598,14 @@ export class MotebitRuntime {
       if (def != null && outboundRefusedAt(this.getEffectiveSessionSensitivity(), def)) {
         return { allowed: true };
       }
-      // Known residual (not fixed here; money path, design-first): if the
-      // effective tier rises WHILE this meter call is awaited, the check
+      // KNOWN OPEN DEFECT against design acceptance criterion 5 (a refused
+      // R4 outbound tool leaves the money ceiling and nonce untouched): if
+      // the effective tier rises WHILE this meter call is awaited, the check
       // above has already passed, the meter charges, and the registry hook
-      // then refuses the call. Bounded loss: one metered allowance and its
-      // nonce. The tool never runs and nothing leaves the device. No refund.
+      // then refuses the call — one metered allowance and its nonce are
+      // spent for a call that never runs (nothing leaves the device).
+      // TODO(outbound-sensitivity-containment rev 13.4, F3 follow-up): close
+      // this in the money path, design-first; do not patch with a refund.
       const verdict = await this.moneyMeter(grant, toolName, args);
       if (verdict.allowed) this.#moneyDecisions.recordMetered(toolName, args);
       return verdict;
@@ -7107,7 +7110,8 @@ export class MotebitRuntime {
     // capability: a refused R4 outbound call spends no ceiling and no nonce.
     // The same hook the registry runs; recorded DENIED in the ledger. (A
     // tier that rises during the meter's await is refused later by the
-    // registry hook, after the charge — see the residual at the meter call.)
+    // registry hook, after the charge — an open defect against criterion 5;
+    // see the TODO at the meter call.)
     const refusedOutbound = this.outboundToolRefusal(toolDef, {
       destination: OWNER_ACT,
       principal,
@@ -7143,12 +7147,15 @@ export class MotebitRuntime {
           // under `_activeTurnGrant`). Only then is the capability minted —
           // bound to this name and these args, consumed by the registry.
           if (toolDef.moneyBinding !== "late") {
-            // Known residual (not fixed here; money path, design-first): the
-            // outbound refusal ran above, before this await. If the effective
-            // tier rises while the meter is awaited, the meter charges and the
-            // registry hook (`toolRegistry.execute` below) then refuses.
-            // Bounded loss: one metered allowance and its nonce. The tool
-            // never runs and nothing leaves the device. No refund.
+            // KNOWN OPEN DEFECT against design acceptance criterion 5 (a
+            // refused R4 outbound tool leaves the money ceiling and nonce
+            // untouched): the outbound refusal ran above, before this await.
+            // If the effective tier rises while the meter is awaited, the
+            // meter charges and the registry hook (`toolRegistry.execute`
+            // below) then refuses — one metered allowance and its nonce are
+            // spent for a call that never runs (nothing leaves the device).
+            // TODO(outbound-sensitivity-containment rev 13.4, F3 follow-up):
+            // close this in the money path, design-first; not with a refund.
             const verdict = await this.moneyMeter(presentedGrant, name, args);
             if (!verdict.allowed) {
               const refused: ToolResult = {
