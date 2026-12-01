@@ -82,6 +82,7 @@ export function relayEnv(): EnvSource {
     MOTEBIT_FEDERATION_MAX_PEERS: process.env.MOTEBIT_FEDERATION_MAX_PEERS,
     MOTEBIT_FEDERATION_REQUIRE_DISCOVER_SIGNATURE:
       process.env.MOTEBIT_FEDERATION_REQUIRE_DISCOVER_SIGNATURE,
+    MOTEBIT_FIRST_PARTY_IDENTITIES: process.env.MOTEBIT_FIRST_PARTY_IDENTITIES,
     MOTEBIT_PLATFORM_FEE_RATE: process.env.MOTEBIT_PLATFORM_FEE_RATE,
     MOTEBIT_RELAY_INSECURE_NO_AUTH: process.env.MOTEBIT_RELAY_INSECURE_NO_AUTH,
     MOTEBIT_RELAY_ISSUE_CREDENTIALS: process.env.MOTEBIT_RELAY_ISSUE_CREDENTIALS,
@@ -135,6 +136,38 @@ export function parseBoolEnv(
   if (BOOL_ON.has(normalized)) return true;
   if (BOOL_OFF.has(normalized)) return false;
   throw new RelayEnvConfigError(name, raw, "one of `true`, `1`, `false`, `0` (case-insensitive)");
+}
+
+/**
+ * Parse the operator's first-party identity list: comma-separated
+ * `motebit_id=public_key` entries (the key from each service's own
+ * `motebit.json`, 64 lowercase hex). Unset or empty ⇒ an empty map. Anything
+ * else malformed refuses to boot — the list scopes an identity-key write
+ * (the E-op allowance), so a typo must never widen or silently drop it.
+ */
+export function parseFirstPartyIdentitiesEnv(
+  name: string,
+  env: EnvSource = relayEnv(),
+): ReadonlyMap<string, string> {
+  const raw = env[name];
+  const out = new Map<string, string>();
+  if (raw == null || raw.trim() === "") return out;
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    if (entry === "") continue;
+    const eq = entry.indexOf("=");
+    const id = eq === -1 ? "" : entry.slice(0, eq).trim();
+    const key = eq === -1 ? "" : entry.slice(eq + 1).trim();
+    if (!/^[0-9A-Za-z_-]{1,256}$/.test(id) || !/^[0-9a-f]{64}$/.test(key) || out.has(id)) {
+      throw new RelayEnvConfigError(
+        name,
+        raw,
+        "comma-separated `motebit_id=public_key` entries (64 lowercase hex), each id once",
+      );
+    }
+    out.set(id, key);
+  }
+  return out;
 }
 
 /** Bounds for {@link parseIntEnv}. */

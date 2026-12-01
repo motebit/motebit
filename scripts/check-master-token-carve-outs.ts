@@ -52,7 +52,10 @@
  *        - call the fixed callee set listed in DOORS below (nothing else — a
  *          same-file helper such as `isLegacyPublic(c)` is refused);
  *        - touch `c` only as `c.req.method` / `c.req.path` in a matcher call,
- *          a `relayRouteAudience(…)` call or a `method:` / `path:` record
+ *          a `relayRouteAudience(…)` or `requiredKeyClass(…)` call (the
+ *          route's audience and its key class — lookups that only ever
+ *          TIGHTEN what a token must be, never exempt a route), or a
+ *          `method:` / `path:` record
  *          field; `c.req.header("authorization" | "x-correlation-id")`;
  *          `c.set(…)`; or `c` passed whole to a listed recorder /
  *          authenticator. Any other read is refused: an identifier bound
@@ -148,6 +151,11 @@ const DOORS: readonly TableSpec[] = [
         "recordRefusalBeforeVerify",
         "recordMasterTokenOnce",
         "relayRouteAudience",
+        // Device-authority containment (key-class.ts): the class of key the
+        // route demands, and the 403 an identity-class refusal answers.
+        "requiredKeyClass",
+        "isIdentityClassRefusal",
+        "identityClassError",
         "parseTokenPayloadUnsafe",
         "verifySignedTokenForDevice",
         "logger.warn",
@@ -465,7 +473,7 @@ function checkBody(fn: Fn, rules: BodyRules, spec: TableSpec, sf: ts.SourceFile)
         if (ctx === outer(n) && ctx.parent != null) ctx = ctx.parent;
         violations.push(
           `${at(n)} reads the request as \`${ctx.getText(sf).slice(0, 80)}\` — only c.req.method/c.req.path ` +
-            `(matcher, relayRouteAudience, record field), c.req.header("authorization"|"x-correlation-id"), c.set, ` +
+            `(matcher, relayRouteAudience, requiredKeyClass, record field), c.req.header("authorization"|"x-correlation-id"), c.set, ` +
             `or c passed to a listed recorder/authenticator`,
         );
       }
@@ -522,7 +530,7 @@ function contextUseAllowed(
   if (r == null) return false;
   if (ts.isCallExpression(r) && r.arguments.some((a) => a === use)) {
     const callee = calleeText(r, id.getSourceFile());
-    if (callee === "relayRouteAudience") return true;
+    if (callee === "relayRouteAudience" || callee === "requiredKeyClass") return true;
     // The matcher call: only the guard's.
     if (callee === rules.matcher) return guard != null && r === guard.expression;
     return false;

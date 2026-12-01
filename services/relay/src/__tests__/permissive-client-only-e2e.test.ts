@@ -62,6 +62,7 @@ import {
   jsonAuthWithIdempotency,
   buildP2pPaymentProof,
   seedBalance,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import type { SyncRelay } from "../index.js";
 
@@ -102,6 +103,7 @@ describe("Permissive-floor-only client — open-protocol proof", () => {
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(relay);
     await relay.app.request(`/api/v1/agents/${worker.motebitId}/listing`, {
       method: "POST",
       headers: JSON_AUTH,

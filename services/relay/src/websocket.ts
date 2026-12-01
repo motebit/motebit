@@ -8,7 +8,6 @@
  */
 
 import type { Hono } from "hono";
-import type { TokenAudience } from "@motebit/protocol";
 import type { createNodeWebSocket } from "@hono/node-ws";
 import type { WSContext } from "hono/ws";
 import type { EventStore } from "@motebit/event-log";
@@ -373,17 +372,7 @@ export interface WebSocketDeps {
   isAgentRevoked: (motebitId: string) => boolean;
   /** Durable auth-event record (auth-events.ts); optional for hand-built test deps. */
   recordAuthEvent?: (event: AuthEvent) => void;
-  verifySignedTokenForDevice: (
-    token: string,
-    motebitId: string,
-    identityManager: IdentityManager,
-    expectedAudience: TokenAudience,
-    blacklistCheck?: (jti: string, motebitId: string) => boolean,
-    agentRevokedCheck?: (motebitId: string) => boolean,
-    agentKeyLookup?: (motebitId: string) => string | null,
-    onReject?: (reason: string) => void,
-    onVerified?: (publicKey: string, source: import("./auth.js").VerifiedKeySource) => void,
-  ) => Promise<boolean>;
+  verifySignedTokenForDevice: typeof import("./auth.js").verifySignedTokenForDevice;
   parseTokenPayloadUnsafe: (token: string) => import("./auth.js").TokenPayload | null;
   /**
    * The key a signed token for (`motebitId`, `did`) would verify under RIGHT
@@ -558,6 +547,7 @@ export function registerWebSocketRoutes(deps: WebSocketDeps): void {
             mid,
             identityManager,
             "sync",
+            "device",
             isTokenBlacklisted,
             isAgentRevoked,
             undefined,

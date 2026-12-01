@@ -47,6 +47,7 @@ import { createLogger } from "./logger.js";
 import { insertRelayIssuedCredentialEvidence } from "./credential-store.js";
 import { sendToEach } from "./ws-send.js";
 import { routeToSockets } from "./task-presentation.js";
+import { honouredSettlementAddress } from "./settlement-destination.js";
 import { bindP2pProofToTask, p2pProofKey } from "./idempotency.js";
 import { admitReceipt, claimStoredAnswer } from "./task-answer.js";
 import type { AnswerQueue } from "./task-answer.js";
@@ -110,12 +111,15 @@ export function createFederationCallbacks(deps: FederationCallbackDeps) {
   // no registered address ⇒ not P2P-payable, as eligibility rules). With
   // none, no address is admitted and the verifier checks the worker leg
   // against the derived-bound rung alone.
+  // Device-authority containment (M3, settlement-destination.ts): only an
+  // address this relay would itself pay is admitted as the worker's
+  // registered one — the holder's derived address or a holder-written one. A
+  // device-written address is treated as absent, so the worker leg is
+  // checked against the derived-bound rung alone.
   const executorWorkerAdmission = (workerId: string): P2pAdmission => {
-    const reg = moteDb.db
-      .prepare("SELECT settlement_address FROM agent_registry WHERE motebit_id = ?")
-      .get(workerId) as { settlement_address: string | null } | undefined;
-    return reg?.settlement_address
-      ? localWorkerAdmission(moteDb.db, workerId, reg.settlement_address)
+    const honoured = honouredSettlementAddress(moteDb.db, workerId);
+    return honoured != null
+      ? localWorkerAdmission(moteDb.db, workerId, honoured)
       : { worker_leg: "local" };
   };
 

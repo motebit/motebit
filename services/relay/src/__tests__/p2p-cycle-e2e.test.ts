@@ -35,6 +35,7 @@ import {
   jsonAuthWithIdempotency,
   createTestRelay,
   createAgent,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 
 // Valid base58 Solana address (no 0/O/I/l)
@@ -108,6 +109,7 @@ describe("P2P Settlement Cycle E2E", () => {
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(relay);
 
     // Register delegator with p2p
     await relay.app.request("/api/v1/agents/register", {

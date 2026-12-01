@@ -62,6 +62,7 @@ import {
   createAgent,
   createTestRelay,
   jsonAuthWithIdempotency,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import { toMicro } from "../accounts.js";
 import { forwardTaskViaMcp } from "../task-routing.js";
@@ -316,6 +317,7 @@ async function scenario(
       ...(paid ? { settlement_address: WORKER_SOLANA_ADDR, settlement_modes: "relay,p2p" } : {}),
     }),
   });
+  holderWroteSettlementAddresses(relay);
   if (paid || mode === "ranked" || mode === "rankedSelf") {
     await relay.app.request(`/api/v1/agents/${worker}/listing`, {
       method: "POST",

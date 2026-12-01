@@ -25,6 +25,7 @@ import { insertRevocationEvent } from "./federation.js";
 import { bindCredentialSubject, didKeyProvenFor } from "./identity-binding.js";
 import type { AuthEvent } from "./auth-events.js";
 import { createLogger } from "./logger.js";
+import { requireIdentityClassFor } from "./key-class.js";
 import {
   getCredentialEvidenceParties,
   insertSubmittedCredential,
@@ -220,6 +221,10 @@ export function registerCredentialRoutes(deps: CredentialDeps): void {
   app.post("/api/v1/agents/:motebitId/revoke-credential", async (c) => {
     const motebitId = c.req.param("motebitId");
     const callerMotebitId = c.get("callerMotebitId" as never) as string | undefined;
+
+    // Revoking a credential is an identity act of the PRESENTER — subject or
+    // issuer (key-class.ts).
+    requireIdentityClassFor(c, db, callerMotebitId ?? motebitId);
 
     const body = await c.req.json<{ credential_id: string; reason?: string }>();
     if (!body.credential_id) {

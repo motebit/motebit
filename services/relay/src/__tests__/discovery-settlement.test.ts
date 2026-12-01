@@ -8,7 +8,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { SyncRelay } from "../index.js";
 import { generateKeypair, bytesToHex } from "@motebit/encryption";
 import type { AgentResolutionResult } from "@motebit/protocol";
-import { AUTH_HEADER, createTestRelay } from "./test-helpers.js";
+import { AUTH_HEADER, createTestRelay, holderWroteSettlementAddresses } from "./test-helpers.js";
 
 async function registerAgent(
   relay: SyncRelay,
@@ -28,6 +28,7 @@ async function registerAgent(
       ...(opts?.settlementModes ? { settlement_modes: opts.settlementModes } : {}),
     }),
   });
+  holderWroteSettlementAddresses(relay);
 }
 
 describe("Discovery — settlement capabilities", () => {

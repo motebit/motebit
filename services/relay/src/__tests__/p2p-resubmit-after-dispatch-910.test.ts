@@ -24,7 +24,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { SyncRelay } from "../index.js";
 // eslint-disable-next-line no-restricted-imports -- tests need direct keypair generation
 import { generateKeypair, bytesToHex } from "@motebit/encryption";
-import { createTestRelay, createAgent, buildP2pPaymentProof, JSON_AUTH } from "./test-helpers.js";
+import {
+  createTestRelay,
+  createAgent,
+  buildP2pPaymentProof,
+  JSON_AUTH,
+  holderWroteSettlementAddresses,
+} from "./test-helpers.js";
 import { toMicro } from "../accounts.js";
 
 const WORKER_SOLANA_ADDR = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgHkv";
@@ -65,6 +71,7 @@ describe("#910 a throw after dispatch never frees the claim for a same-proof res
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(relay);
     await relay.app.request(`/api/v1/agents/${worker.motebitId}/listing`, {
       method: "POST",
       headers: JSON_AUTH,

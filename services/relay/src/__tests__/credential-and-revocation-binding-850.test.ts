@@ -313,7 +313,10 @@ describe("credentials/submit files a credential only under the identity it is ab
     const filed = await submit(xp.mid, [vc]);
     expect(filed.accepted).toBe(0);
     expect(heldSubject(credId)).toBeUndefined();
-    expect((await revokeCredential(xp, xp.mid, credId)).status).toBe(404);
+    // 403 (was 404): revoking a credential is an identity act and X' — a
+    // legacy id with no identity key on file — is refused before the
+    // credential is looked up (device-authority containment, key-class.ts).
+    expect((await revokeCredential(xp, xp.mid, credId)).status).toBe(403);
     expect(await isRevoked(credId)).toBe(false);
 
     // V is sovereign: its id commits to its key, registered here or not.
