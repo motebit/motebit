@@ -527,6 +527,21 @@ export class PolicyGate {
     const cached = this.profileCache.get(tool.name);
     if (cached) return cached;
 
+    const profile = this.classifyFresh(tool);
+    this.profileCache.set(tool.name, profile);
+    return profile;
+  }
+
+  /**
+   * Classify `tool` from its CURRENT definition, bypassing (and never
+   * writing) the sticky name cache `classify` keeps. Used only by the
+   * runtime's money admission (the definition match and the fresh half of
+   * its trigger), which must see a `replace` that changed a tool's risk;
+   * everywhere else the cached name entry stands (a name once classified as
+   * money stays money). Same rule as `classify`: `classifyTool` plus the
+   * configured `riskOverrides`.
+   */
+  classifyFresh(tool: ToolDefinition): ToolRiskProfile {
     const profile = classifyTool(tool);
 
     // Apply risk overrides — only change risk level, preserve original approval semantics
@@ -536,8 +551,6 @@ export class PolicyGate {
       // Approval is the max of: what the original tool required, what the new risk implies
       profile.requiresApproval = originalApproval || profile.risk >= RiskLevel.R2_WRITE;
     }
-
-    this.profileCache.set(tool.name, profile);
     return profile;
   }
 
