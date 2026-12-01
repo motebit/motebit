@@ -37,7 +37,7 @@ import type {
   ToolResult,
 } from "@motebit/sdk";
 import { RiskLevel, SensitivityLevel } from "@motebit/sdk";
-import { InMemoryAuditSink, findUnresolvedActions } from "@motebit/policy";
+import { InMemoryAuditSink, InMemoryGrantSpendStore, findUnresolvedActions } from "@motebit/policy";
 import {
   bytesToHex,
   generateKeypair,
@@ -128,6 +128,8 @@ interface Env {
   audit: InMemoryAuditSink;
   receipts: InMemoryToolReceiptSink;
   owner: { publicKey: Uint8Array; privateKey: Uint8Array };
+  /** The runtime's grant-spend store — the ceiling and nonce, read from state, not spies. */
+  store: InMemoryGrantSpendStore;
 }
 
 async function setup(
@@ -142,12 +144,14 @@ async function setup(
   const audit = new InMemoryAuditSink();
   const receipts = new InMemoryToolReceiptSink();
   const provider = opts.provider === undefined ? scriptedProvider(OUT.name) : opts.provider;
+  const store = new InMemoryGrantSpendStore();
   const runtime = new MotebitRuntime(
     {
       motebitId: OWNER_ID,
       tickRateHz: 0,
       signingKeys: owner,
       toolReceiptSink: receipts,
+      grantSpendStore: store,
       policy: {
         operatorMode: true,
         maxRiskLevel: RiskLevel.R4_MONEY,
@@ -171,7 +175,7 @@ async function setup(
   }
   if (opts.mode !== undefined) runtime.setProviderMode(opts.mode);
   runtime.setSessionSensitivity(opts.tier ?? SensitivityLevel.Medical);
-  return { runtime, ran, audit, receipts, owner };
+  return { runtime, ran, audit, receipts, owner, store };
 }
 
 /** The ledger rows for `tool`, last first. */
@@ -467,7 +471,7 @@ describe("A0: undeclared and external tools are outbound", () => {
 
 describe("A0: a refused R4 outbound tool spends no meter", () => {
   it("executeToolGated: the meter is never consulted, nothing runs", async () => {
-    const { runtime, ran, owner } = await setup({ mode: "on-device" });
+    const { runtime, ran, owner, store } = await setup({ mode: "on-device" });
     const meter = spyMeter(runtime);
     const g = await selfGrant(owner);
     const r = await runtime.executeToolGated(TRANSFER.name, ARGS, {
@@ -477,23 +481,31 @@ describe("A0: a refused R4 outbound tool spends no meter", () => {
     expect(r.ok).toBe(false);
     expect(meter).not.toHaveBeenCalled();
     expect(ran[TRANSFER.name]).toBe(0);
+    // State, not a spy: ceiling and nonce untouched.
+    expect(store.peek(g.grant.grant_id)).toBeUndefined();
   });
 
   it("control: the same granted call at None is metered once and runs", async () => {
-    const { runtime, ran, owner } = await setup({ mode: "on-device", tier: SensitivityLevel.None });
-    const meter = spyMeter(runtime);
+    const { runtime, ran, owner, store } = await setup({
+      mode: "on-device",
+      tier: SensitivityLevel.None,
+    });
     const g = await selfGrant(owner);
     const r = await runtime.executeToolGated(TRANSFER.name, ARGS, {
       caller: { principal: "owner" },
       delegation: { token: g.token, grant: g.grant, revocations: [] },
     });
     expect(r.ok).toBe(true);
-    expect(meter).toHaveBeenCalledTimes(1);
+    // Upgraded from a "metered once" spy (a spy counts calls, not commits):
+    // the commit is read from the store — exactly the amount, nonce = the
+    // token's issued_at.
+    expect(store.peek(g.grant.grant_id)?.lifetime_spent_micro).toBe(ARGS.amount_micro);
+    expect(store.peek(g.grant.grant_id)?.high_water_nonce).toBe(g.token.issued_at);
     expect(ran[TRANSFER.name]).toBe(1);
   });
 
   it("the AI loop: a grant-cleared R4 outbound call is refused before the meter", async () => {
-    const { runtime, ran, owner, audit } = await setup({
+    const { runtime, ran, owner, audit, store } = await setup({
       mode: "on-device",
       provider: scriptedProvider(TRANSFER.name, ARGS),
     });
@@ -506,6 +518,7 @@ describe("A0: a refused R4 outbound tool spends no meter", () => {
     );
     expect(meter).not.toHaveBeenCalled();
     expect(ran[TRANSFER.name]).toBe(0);
+    expect(store.peek(g.grant.grant_id)).toBeUndefined();
     // The owner reads the plain refusal, never the meter's wording.
     const done = chunks.find(
       (c) => c.type === "tool_status" && c.status === "done" && c.name === TRANSFER.name,
@@ -517,7 +530,7 @@ describe("A0: a refused R4 outbound tool spends no meter", () => {
   });
 
   it("the AI loop, FOREIGN grant: the refusal is content-free, unmetered, and the ledger closes", async () => {
-    const { runtime, ran, owner, audit } = await setup({
+    const { runtime, ran, owner, audit, store } = await setup({
       mode: "on-device",
       provider: scriptedProvider(TRANSFER.name, ARGS),
     });
@@ -538,6 +551,7 @@ describe("A0: a refused R4 outbound tool spends no meter", () => {
     );
     expect(meter).not.toHaveBeenCalled();
     expect(ran[TRANSFER.name]).toBe(0);
+    expect(store.peek(g.grant.grant_id)).toBeUndefined();
     const done = chunks.find(
       (c) => c.type === "tool_status" && c.status === "done" && c.name === TRANSFER.name,
     ) as { outcome?: string; result?: unknown } | undefined;
@@ -570,19 +584,20 @@ describe("A0: a refused R4 outbound tool spends no meter", () => {
   });
 
   it("control: the same loop call at None is metered once and runs", async () => {
-    const { runtime, ran, owner } = await setup({
+    const { runtime, ran, owner, store } = await setup({
       mode: "on-device",
       tier: SensitivityLevel.None,
       provider: scriptedProvider(TRANSFER.name, ARGS),
     });
-    const meter = spyMeter(runtime);
     const g = await selfGrant(owner);
     await drain(
       runtime.sendMessageStreaming("pay acme", undefined, {
         delegation: { token: g.token, grant: g.grant, revocations: [] },
       }),
     );
-    expect(meter).toHaveBeenCalledTimes(1);
+    // Upgraded from a "metered once" spy to the committed state.
+    expect(store.peek(g.grant.grant_id)?.lifetime_spent_micro).toBe(ARGS.amount_micro);
+    expect(store.peek(g.grant.grant_id)?.high_water_nonce).toBe(g.token.issued_at);
     expect(ran[TRANSFER.name]).toBe(1);
   });
 });

@@ -503,7 +503,19 @@ export interface MotebitLoopDependencies {
     verifiedGrant: NonNullable<TurnContext["verifiedGrant"]>,
     toolName: string,
     args: Record<string, unknown>,
-  ) => Promise<{ allowed: boolean; denial?: string }>;
+  ) => Promise<{
+    allowed: boolean;
+    denial?: string;
+    /**
+     * A refusal's COMPLETE caller-facing text, composed by the runtime
+     * (principal-correct: content-free for a foreign turn). When present the
+     * loop uses it verbatim — result, status and history — and never builds
+     * text from `denial`.
+     */
+    refusal?: string;
+    /** The ledger reason for that refusal's completion row. */
+    ledgerReason?: string;
+  }>;
   memoryGovernor?: LoopMemoryGovernor;
   consolidationProvider?: ConsolidationProvider;
   /**
@@ -623,6 +635,12 @@ export interface MotebitLoopDependencies {
    * result is the tool's own failure.
    */
   isRuntimeRefusal?: (result: ToolResult) => boolean;
+  /**
+   * The ledger reason for a runtime refusal's completion row (e.g. the
+   * money guard's `money_admission_refused:<reason>`). Absent or undefined
+   * ⇒ the policy gate's default (the outbound-while-elevated reason).
+   */
+  runtimeRefusalLedgerReason?: (result: ToolResult) => string | undefined;
 }
 
 /**
@@ -1586,7 +1604,9 @@ export async function* runTurnStreaming(
             if (!verdict.allowed) {
               toolCallsBlocked++;
               toolCallsDenied++;
-              const reason = `Money action denied by grant blast-radius meter: ${verdict.denial ?? "denied"}`;
+              const reason =
+                verdict.refusal ??
+                `Money action denied by grant blast-radius meter: ${verdict.denial ?? "denied"}`;
               // The gate wrote an allowed intent row for this call; the meter
               // refused it before dispatch, so close that row as a denial —
               // an open allowed row reads "prepared; effect unknown".
@@ -1597,7 +1617,7 @@ export async function* runTurnStreaming(
                 toolCall.args,
                 "denied",
                 0,
-                `money_meter_denied:${verdict.denial ?? "denied"}`,
+                verdict.ledgerReason ?? `money_meter_denied:${verdict.denial ?? "denied"}`,
               );
               yield {
                 type: "tool_status",
@@ -1695,6 +1715,7 @@ export async function* runTurnStreaming(
             toolCall.args,
             "denied",
             Date.now() - dispatchedAt,
+            deps.runtimeRefusalLedgerReason?.(result),
           );
           const reason = result.error ?? "denied";
           yield {

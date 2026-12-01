@@ -255,6 +255,17 @@ import { connectMcpServers } from "@motebit/mcp-client";
 // rather than imported from `@motebit/mcp-client` so the runtime's public
 // type surface stays independent of mcp-client's class shape — consumers can
 // pass any object that satisfies this interface, including test doubles.
+/**
+ * The loop's money prepare (`meterForLoop`): the meter's verdict shape, plus
+ * a refusal's complete caller-facing text and ledger reason when the runtime
+ * composes them (the early A0 refusal — principal-correct).
+ */
+type LoopMoneyMeter = (
+  verifiedGrant: Parameters<MoneyMeter>[0],
+  toolName: string,
+  args: Record<string, unknown>,
+) => Promise<{ allowed: boolean; denial?: string; refusal?: string; ledgerReason?: string }>;
+
 type McpClientAdapter = {
   disconnect(): Promise<void>;
   isMotebit?: boolean;
@@ -278,7 +289,14 @@ import {
   classifyTool,
   InMemoryGrantSpendStore,
 } from "@motebit/policy";
-import { createMoneyMeter, wrapP2pPaymentWithMeter, type MoneyMeter } from "./money-meter.js";
+import type { GrantSpendStore } from "@motebit/policy";
+import {
+  createMoneyMeter,
+  createMoneyPrepare,
+  wrapP2pPaymentWithMeter,
+  type MoneyMeter,
+  type MoneyPrepare,
+} from "./money-meter.js";
 import {
   InMemoryPaidIntentStore,
   PaidIntentLedger,
@@ -298,8 +316,14 @@ import {
 } from "./relay-binding.js";
 import { verifyGrantForTurn, grantDelegateIs, isProducedGrant } from "./grant-verifier.js";
 import { PlanStepAdapterOwner, type PollingPlanStepOptions } from "./plan-step-adapter.js";
-import { createMoneyCapabilityAuthority, MoneyDecisionLedger } from "./money-capability.js";
-import type { MoneyCapability } from "./money-capability.js";
+import {
+  createMoneyCapabilityAuthority,
+  isMoneyAdmissionRefusal,
+  moneyAdmissionLedgerReason,
+  moneyAdmissionRefusal,
+  MoneyDecisionLedger,
+} from "./money-capability.js";
+import type { MoneyCapability, MoneyCapabilityAuthority } from "./money-capability.js";
 import type { GrantPresenterIdentity } from "./grant-verifier.js";
 import {
   SOVEREIGN_PAY_FORWARD_ENABLED,
@@ -682,6 +706,11 @@ export class MotebitRuntime {
       this._turnReceiptKey = null;
       this._turnReceiptScope = null;
       this.turnReceipts.close(key);
+      // Turn end: every decided money entry is discarded — an entry decided
+      // in this turn and never executed (an abort at the `calling` yield, an
+      // unregister, a refused dispatch) never becomes authority in a later
+      // turn. Not a refund: nothing was committed (the guard commits).
+      this.#moneyDecisions.discardDecided();
     }
     this._processing = value;
   }
@@ -710,7 +739,18 @@ export class MotebitRuntime {
    * it (not by bracket access, not by subclassing), and every caller below
    * mints only after a decision for THAT call. See `money-capability.ts`.
    */
-  readonly #mintMoney: (name: string, args: Record<string, unknown>) => MoneyCapability;
+  readonly #mintMoney: Pick<
+    MoneyCapabilityAuthority,
+    "mintMetered" | "mintLate" | "mintHumanApproved" | "isLive"
+  >;
+  /**
+   * The grant-spend store, shared by the committing meter (`moneyMeter`, the
+   * late seam) and the registry-path admission (`moneyPrepare` + the money
+   * guard's `tryConsumeSync`): one store, one ceiling.
+   */
+  readonly #grantSpendStore: GrantSpendStore;
+  /** Phase 1 of registry-path money admission (consumes nothing). */
+  private moneyPrepare: MoneyPrepare;
   /**
    * This runtime's identity public key (hex), captured from the configured
    * signing keys and dropped by `clearSigningKeys`. A grant verifies here only
@@ -1056,10 +1096,27 @@ export class MotebitRuntime {
     // The money guard: the registry refuses an R4_MONEY tool (as the policy
     // gate classifies it — the same classification step 8b/8c decides on)
     // unless the call carries a capability `#mintMoney` minted for it.
-    const money = createMoneyCapabilityAuthority(
-      (def) => this.policy.classify(def).risk >= RiskLevel.R4_MONEY,
-    );
-    this.#mintMoney = (name, args) => money.mint(name, args);
+    // It ADMITS a registry-path money call: kind, binding (tool, args, turn,
+    // grant), the definition match against the decided snapshot (risk read
+    // uncached), and for a metered call the commit (`tryConsumeSync`).
+    this.#grantSpendStore = config.grantSpendStore ?? new InMemoryGrantSpendStore();
+    const money = createMoneyCapabilityAuthority({
+      isMoney: (def) => this.policy.classify(def).risk >= RiskLevel.R4_MONEY,
+      freshRisk: (def) => this.policy.classifyFresh(def).risk,
+      moneyRisk: RiskLevel.R4_MONEY,
+      currentScope: () => ({
+        turn: this._turnReceiptKey,
+        grant:
+          this._activeTurnGrant != null
+            ? {
+                grant_id: this._activeTurnGrant.grant_id,
+                nonce: this._activeTurnGrant.token_issued_at,
+              }
+            : null,
+      }),
+      store: this.#grantSpendStore,
+    });
+    this.#mintMoney = money;
     this.toolRegistry.installMoneyGuard(money.guard);
     // #943: the one place a hire's carried receipt is recorded — for the
     // destination the caller named (a turn's key), default the owner.
@@ -1214,7 +1271,8 @@ export class MotebitRuntime {
     // is ALWAYS metered; the in-memory default resets on restart (see
     // RuntimeConfig.grantSpendStore — live-money deployments inject the
     // persistent SqliteGrantSpendStore).
-    this.moneyMeter = createMoneyMeter(config.grantSpendStore ?? new InMemoryGrantSpendStore(), {
+    this.moneyPrepare = createMoneyPrepare(this.#grantSpendStore, { logger: this._logger });
+    this.moneyMeter = createMoneyMeter(this.#grantSpendStore, {
       // #436 finding 6: an omitted grantSpendStore silently re-arms the
       // lifetime ceiling on restart. The meter warns at the first REAL
       // metered spend (not at construction — most runtimes never move money).
@@ -1588,8 +1646,15 @@ export class MotebitRuntime {
       turnReceiptDestination: () => this._turnReceiptKey ?? undefined,
       // The approved call's money capability: minted only for a call the
       // policy gate itself paused (recorded by `policyForLoop`), once.
-      approvedCallCapability: (name, args) =>
-        this.#moneyDecisions.takePaused(name, args) ? this.#mintMoney(name, args) : undefined,
+      approvedCallCapability: (name, args) => {
+        // HUMAN-APPROVED: only under the consumed owner approval for this
+        // exact operation; no ticket and no commit (a human, not a grant,
+        // authorizes it). Bound to the resume's turn.
+        const approval = this.#moneyDecisions.takePaused(name, args);
+        return approval != null
+          ? this.#mintMoney.mintHumanApproved(name, args, this._turnReceiptKey, approval)
+          : undefined;
+      },
       discardPausedMoneyCalls: () => this.#moneyDecisions.discardPaused(),
       loopDepsForTurn: (deps, principal) => this.loopDepsForTurn(deps, principal),
       sanitizeToolResult: (result, toolName) => {
@@ -1651,6 +1716,7 @@ export class MotebitRuntime {
           p.args,
           p.ok,
           p.durationMs,
+          p.deniedReason,
         );
         if (p.result != null) {
           this.recordEvidenceSafely(ctx, decision, p.toolName, p.result);
@@ -1883,19 +1949,22 @@ export class MotebitRuntime {
     }
   }
 
-  private loopDepsForTurn<D extends { policyGate?: unknown; tools?: unknown }>(
-    deps: D,
-    principal: TurnPrincipal,
-  ): D {
+  private loopDepsForTurn<
+    D extends { policyGate?: unknown; tools?: unknown; meterMoneyAction?: unknown },
+  >(deps: D, principal: TurnPrincipal): D {
     const foreignPrincipal = principal.foreign;
     // #943: this turn's tool calls carry this turn's key and principal, so a
     // hire's receipt is attributed to THIS turn at capture and every handler
     // knows whose call it is — never by draining, never ambiently.
     const tools = this.toolsForTurn(deps.tools, principal);
     const turnTools = tools !== undefined ? { tools } : {};
-    if (!foreignPrincipal) return { ...deps, foreignPrincipal, ...turnTools };
+    // The money prepare, rebound to THIS turn's principal: its early A0
+    // refusal carries the principal-correct text (content-free for foreign).
+    const turnMeter =
+      deps.meterMoneyAction != null ? { meterMoneyAction: this.meterForLoop(principal) } : {};
+    if (!foreignPrincipal) return { ...deps, foreignPrincipal, ...turnTools, ...turnMeter };
     const policyGate = this.policyForLoop(this.policy.withoutApprovalChannel());
-    return { ...deps, foreignPrincipal, policyGate, ...turnTools };
+    return { ...deps, foreignPrincipal, policyGate, ...turnTools, ...turnMeter };
   }
 
   /**
@@ -2214,8 +2283,17 @@ export class MotebitRuntime {
     // The registry's outbound-sensitivity hook refused the call (A0): it
     // did not run, so it is recorded DENIED — the ledger row and the signed
     // receipt — never `failed`. The mark is the runtime's own, unforgeable.
-    if (isOutboundSensitivityRefusal(result)) {
-      this.policy.recordResult(turnCtx, decision, name, args, "denied", completedAt - startedAt);
+    // So is the money guard's marked refusal (a money call not admitted).
+    if (isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result)) {
+      this.policy.recordResult(
+        turnCtx,
+        decision,
+        name,
+        args,
+        "denied",
+        completedAt - startedAt,
+        moneyAdmissionLedgerReason(result),
+      );
       await refuseLocalCall(result.error ?? OUTBOUND_REFUSED_REASON);
       return result;
     }
@@ -5515,7 +5593,9 @@ export class MotebitRuntime {
         // absent — wiring it here is what makes metered auto-money
         // possible at all. The loop's view records the meter's allow so
         // the registry wrapper may mint for exactly that call.
-        meterMoneyAction: this.meterForLoop(),
+        // Rebound per turn in `loopDepsForTurn` with the turn's principal;
+        // this default is the content-free (foreign) one — fail closed.
+        meterMoneyAction: this.meterForLoop(TurnPrincipal.of(true)),
         memoryGovernor: this.memoryGovernor,
         consolidationProvider,
         // Memory-candidate sensitivity floor. The loop reads this at
@@ -5544,7 +5624,9 @@ export class MotebitRuntime {
         isRelayBoundTool: (name) => this.toolRegistry.isRelayBound(name),
         // A0: the loop records the registry hook's refusal as DENIED (ledger
         // + chunk outcome → receipt), decided by the runtime's own mark.
-        isRuntimeRefusal: (result) => isOutboundSensitivityRefusal(result),
+        isRuntimeRefusal: (result) =>
+          isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result),
+        runtimeRefusalLedgerReason: (result) => moneyAdmissionLedgerReason(result),
       };
     }
   }
@@ -5571,7 +5653,16 @@ export class MotebitRuntime {
         if (decision.requiresApproval) {
           ledger.recordPaused(tool.name, args);
         } else if (isProducedGrant(ctx.verifiedGrant)) {
-          ledger.recordDecided(tool.name, args, tool.moneyBinding === "late");
+          // Keyed by (turn, grant id + nonce, tool, args), with the DECIDED
+          // definition's snapshot: the guard matches the current definition
+          // against it, never current against current.
+          ledger.recordDecided(
+            this._turnReceiptKey,
+            { grant_id: ctx.verifiedGrant.grant_id, nonce: ctx.verifiedGrant.token_issued_at },
+            tool.name,
+            args,
+            this.decidedDefinition(tool),
+          );
         }
       }
       return decision;
@@ -5580,36 +5671,80 @@ export class MotebitRuntime {
   }
 
   /**
-   * The loop's blast-radius meter: refuses a grant `verifyGrantForTurn` did
-   * not produce, and records the meter's allow for the exact call.
+   * The loop's money PREPARE (phase 1), bound to THIS turn's principal
+   * (rebound per turn in `loopDepsForTurn`). Consumes nothing: it refuses a
+   * grant `verifyGrantForTurn` did not produce, refuses (with the A0 reason)
+   * a call the registry's outbound hook would refuse now, dry-runs the
+   * ceiling, and attaches the ticket to this turn's decided entry. The
+   * commit happens in the registry's money guard, after the loop's `calling`
+   * yield. Every refusal leaves nothing takeable (the decided entry is
+   * dropped) — never an allow without a ticket.
    */
-  private meterForLoop(): MoneyMeter {
+  private meterForLoop(principal: TurnPrincipal): LoopMoneyMeter {
     return async (grant, toolName, args) => {
-      if (!isProducedGrant(grant)) return { allowed: false, denial: "grant_unverified" };
-      // A call the registry's outbound-sensitivity hook will refuse spends
-      // no ceiling and no nonce: the meter is NOT consulted. Nor does the
-      // meter answer for the refusal — its denial text would tell a foreign
-      // caller the owner is elevated. The call proceeds UNMETERED to the
-      // registry, whose hook refuses it with the principal-correct text
-      // (content-free for a foreign call) and which the loop records denied.
-      // Safe if the tier drops in between: `recordMetered` is never called,
-      // so no money capability is minted and the money guard refuses it.
-      const def = this.toolRegistry.get(toolName);
-      if (def != null && outboundRefusedAt(this.getEffectiveSessionSensitivity(), def)) {
-        return { allowed: true };
+      const turn = this._turnReceiptKey;
+      if (!isProducedGrant(grant)) {
+        this.#moneyDecisions.discardCall(turn, toolName, args);
+        return { allowed: false, denial: "grant_unverified" };
       }
-      // KNOWN OPEN DEFECT against design acceptance criterion 5 (a refused
-      // R4 outbound tool leaves the money ceiling and nonce untouched): if
-      // the effective tier rises WHILE this meter call is awaited, the check
-      // above has already passed, the meter charges, and the registry hook
-      // then refuses the call — one metered allowance and its nonce are
-      // spent for a call that never runs (nothing leaves the device).
-      // TODO(outbound-sensitivity-containment rev 13.4, F3 follow-up): close
-      // this in the money path, design-first; do not patch with a refund.
-      const verdict = await this.moneyMeter(grant, toolName, args);
-      if (verdict.allowed) this.#moneyDecisions.recordMetered(toolName, args);
-      return verdict;
+      // The early A0 refusal: a real, principal-correct refusal — the
+      // outbound hook's own text (content-free for a foreign principal),
+      // never the meter's denial wording, which would tell a foreign caller
+      // the owner is elevated. Recorded DENIED by the loop.
+      const def = this.toolRegistry.get(toolName);
+      if (def != null) {
+        const refused = this.outboundToolRefusal(def, {
+          destination: turn ?? OWNER_ACT,
+          principal,
+        });
+        if (refused != null) {
+          this.#moneyDecisions.discardCall(turn, toolName, args);
+          return {
+            allowed: false,
+            denial: OUTBOUND_REFUSED_REASON,
+            refusal: refused.error ?? FOREIGN_REFUSAL_MESSAGE,
+            ledgerReason: OUTBOUND_REFUSED_REASON,
+          };
+        }
+      }
+      const prepared = await this.moneyPrepare(grant, toolName, args);
+      if (!prepared.allowed) {
+        this.#moneyDecisions.discardCall(turn, toolName, args);
+        return { allowed: false, denial: prepared.denial };
+      }
+      this.#moneyDecisions.recordMetered(
+        turn,
+        { grant_id: grant.grant_id, nonce: grant.token_issued_at },
+        toolName,
+        args,
+        prepared.ticket,
+      );
+      return { allowed: true };
     };
+  }
+
+  /**
+   * Inspection: how many decided money entries the loop's ledger holds.
+   * Zero between turns — every decided entry is discarded at turn end, so an
+   * unexecuted decision never becomes authority in a later turn.
+   */
+  heldMoneyDecisions(): number {
+    return this.#moneyDecisions.decidedCount;
+  }
+
+  /**
+   * The decided definition's payment semantics, recorded at mint: its
+   * `moneyBinding` and its risk read UNCACHED (`classifyFresh`). A throw
+   * records no risk, which never matches (fail closed).
+   */
+  private decidedDefinition(def: ToolDefinition): { late: boolean; risk: number | null } {
+    let risk: number | null;
+    try {
+      risk = this.policy.classifyFresh(def).risk;
+    } catch {
+      risk = null;
+    }
+    return { late: def.moneyBinding === "late", risk };
   }
 
   /**
@@ -5622,27 +5757,35 @@ export class MotebitRuntime {
   private wrapToolRegistryForLoop(
     inner: import("@motebit/sdk").ToolRegistry,
   ): import("@motebit/sdk").ToolRegistry {
+    // A capability for THIS turn's decided entry: metered (eager, with the
+    // ticket phase 1 attached) or late (bound to late + risk). Minted from
+    // the decided snapshot, never from the current definition.
     const mintForDecided = (
-      tool: ToolDefinition,
       name: string,
       args: Record<string, unknown>,
-    ): MoneyCapability | undefined =>
-      this.policy.classify(tool).risk >= RiskLevel.R4_MONEY &&
-      this.#moneyDecisions.takeDecided(name, args)
-        ? this.#mintMoney(name, args)
-        : undefined;
+    ): MoneyCapability | undefined => {
+      const turn = this._turnReceiptKey;
+      const entry = this.#moneyDecisions.takeDecided(turn, name, args);
+      if (entry == null) return undefined;
+      const scope = { turn, grant: entry.grant };
+      return entry.late
+        ? this.#mintMoney.mintLate(name, args, scope, entry.decided)
+        : entry.ticket != null
+          ? this.#mintMoney.mintMetered(name, args, scope, entry.decided, entry.ticket)
+          : undefined;
+    };
+    const money = this.#mintMoney;
     return {
       list: () => inner.list(),
       register: (tool, handler) => inner.register(tool, handler),
       replace: inner.replace?.bind(inner),
       unregister: inner.unregister?.bind(inner),
       async execute(name: string, args: Record<string, unknown>, call?: ToolCall) {
-        const tool = inner.list().find((t) => t.name === name);
         // #943: the call context is forwarded — with the money capability
         // for a money call the loop's gate allowed under a produced grant
-        // and the meter passed (never otherwise: no record, no capability).
-        const capability = tool != null ? mintForDecided(tool, name, args) : undefined;
-        return (
+        // and phase 1 prepared (never otherwise: no record, no capability).
+        const capability = mintForDecided(name, args);
+        const result = await (
           inner as {
             execute(n: string, a: Record<string, unknown>, c?: ToolCall): Promise<ToolResult>;
           }
@@ -5651,6 +5794,18 @@ export class MotebitRuntime {
           args,
           capability != null ? { ...(call ?? OWNER_CALL), moneyCapability: capability } : call,
         );
+        // A capability the guard never saw: the call was refused BEFORE the
+        // admission boundary (the model/presence scope, …) — nothing was
+        // committed, and the refusal is recorded DENIED, with its own text.
+        if (
+          capability != null &&
+          money.isLive(capability) &&
+          !isOutboundSensitivityRefusal(result) &&
+          !isMoneyAdmissionRefusal(result)
+        ) {
+          return moneyAdmissionRefusal("not_dispatched", name, result.error);
+        }
+        return result;
       },
     };
   }
@@ -7146,27 +7301,54 @@ export class MotebitRuntime {
           // runs (a late-binding tool is metered at its rail seam instead,
           // under `_activeTurnGrant`). Only then is the capability minted —
           // bound to this name and these args, consumed by the registry.
-          if (toolDef.moneyBinding !== "late") {
-            // KNOWN OPEN DEFECT against design acceptance criterion 5 (a
-            // refused R4 outbound tool leaves the money ceiling and nonce
-            // untouched): the outbound refusal ran above, before this await.
-            // If the effective tier rises while the meter is awaited, the
-            // meter charges and the registry hook (`toolRegistry.execute`
-            // below) then refuses — one metered allowance and its nonce are
-            // spent for a call that never runs (nothing leaves the device).
-            // TODO(outbound-sensitivity-containment rev 13.4, F3 follow-up):
-            // close this in the money path, design-first; not with a refund.
-            const verdict = await this.moneyMeter(presentedGrant, name, args);
-            if (!verdict.allowed) {
-              const refused: ToolResult = {
-                ok: false,
-                error: `Money action denied by grant blast-radius meter: ${verdict.denial ?? "denied"}`,
-              };
-              this.policy.recordResult(turnCtx, decision, name, args, false, 0);
-              return refused;
+          //
+          // Nothing is COMMITTED here: phase 1 (`moneyPrepare`) checks and
+          // dry-runs, and the registry's money guard commits the ticket as
+          // the last step before the handler — so a refuser that fires in
+          // between (a tier rise during this await, an unregister, a
+          // definition swap) refuses a call whose authority is unspent
+          // (criterion 5). The capability is bound to the DECIDED snapshot
+          // (`toolDef`, taken before every await here), this turn and grant.
+          const scope = {
+            turn: this._turnReceiptKey,
+            grant: { grant_id: presentedGrant.grant_id, nonce: presentedGrant.token_issued_at },
+          };
+          const decided = this.decidedDefinition(toolDef);
+          if (!decided.late) {
+            const prepared = await this.moneyPrepare(presentedGrant, name, args);
+            if (!prepared.allowed) {
+              // A meter refusal: recorded DENIED (the call never ran).
+              this.policy.recordResult(
+                turnCtx,
+                decision,
+                name,
+                args,
+                "denied",
+                0,
+                `money_meter_denied:${prepared.denial}`,
+              );
+              return moneyAdmissionRefusal(
+                prepared.denial,
+                name,
+                `Money action denied by grant blast-radius meter: ${prepared.denial}`,
+              );
             }
+            call = {
+              ...call,
+              moneyCapability: this.#mintMoney.mintMetered(
+                name,
+                args,
+                scope,
+                decided,
+                prepared.ticket,
+              ),
+            };
+          } else {
+            call = {
+              ...call,
+              moneyCapability: this.#mintMoney.mintLate(name, args, scope, decided),
+            };
           }
-          call = { ...call, moneyCapability: this.#mintMoney(name, args) };
         }
         result = await this.toolRegistry.execute(name, args, call);
       } catch (err) {
@@ -7187,8 +7369,11 @@ export class MotebitRuntime {
       decision,
       name,
       args,
-      isOutboundSensitivityRefusal(result) ? "denied" : result.ok,
+      isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result)
+        ? "denied"
+        : result.ok,
       Date.now() - startedAt,
+      moneyAdmissionLedgerReason(result),
     );
     return result;
   }

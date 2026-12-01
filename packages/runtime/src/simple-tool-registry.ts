@@ -15,6 +15,7 @@ import type { ReceiptDestination } from "./turn-delegation-receipts.js";
 import { OWNER_CALL } from "./turn-principal.js";
 import type { ToolCall } from "./turn-principal.js";
 import type { MoneyCapabilityGuard } from "./money-capability.js";
+import { moneyAdmissionRefusal } from "./money-capability.js";
 
 /**
  * A handler registered in the runtime's registry receives the call's
@@ -153,27 +154,41 @@ export class SimpleToolRegistry implements ToolRegistry {
     args: Record<string, unknown>,
     call: ToolCall = OWNER_CALL,
   ): Promise<ToolResult> {
+    const guard = this.#moneyGuard;
+    const capability = (call as Partial<ToolCall> | undefined)?.moneyCapability;
     const entry = this.#tools.get(name);
-    if (!entry) return { ok: false, error: `Unknown tool: ${name}` };
+    if (!entry) {
+      // A money call whose tool is gone (an `unregister` after the decision)
+      // is a refused admission — marked, recorded denied — and its
+      // capability is spent here, never left to be presented again.
+      if (guard != null && capability != null) {
+        const verdict = guard.consume(capability, name, args, undefined);
+        if (!verdict.admitted) return moneyAdmissionRefusal(verdict.reason, name);
+      }
+      return { ok: false, error: `Unknown tool: ${name}` };
+    }
     // The outbound-sensitivity check, before anything else can act on the
     // call (the money guard's consume included): however this method was
     // reached, an outbound tool does not run while the session is elevated.
     const refused = this.#sensitivityGuard?.(entry.definition, call) ?? null;
     if (refused != null) return refused;
-    // The runtime capability check: however this method was reached (alias,
-    // wrapper, structural interface, bind/call/apply, callback, a registry
-    // that merged this one), a money tool's handler runs only under a
-    // capability minted for exactly this call — consumed here, single use.
-    const guard = this.#moneyGuard;
+    // The money admission: however this method was reached (alias, wrapper,
+    // structural interface, bind/call/apply, callback, a registry that merged
+    // this one), a money tool's handler runs only under a capability minted
+    // for exactly this call — checked and, for a metered call, COMMITTED here,
+    // single use, as the last step before the handler (nothing in between).
+    // Fail-closed union trigger: a capability presented, OR the cached
+    // classification says money (the sticky name cache), OR the CURRENT
+    // definition classifies money uncached (a non-money name replaced by an
+    // R4 definition). No capability ⇒ refused.
     if (
       guard != null &&
-      guard.isMoney(entry.definition) &&
-      !guard.consume((call as Partial<ToolCall> | undefined)?.moneyCapability, name, args)
+      (capability != null ||
+        guard.isMoney(entry.definition) ||
+        guard.isMoneyFresh(entry.definition))
     ) {
-      return {
-        ok: false,
-        error: `Governance: tool "${name}" moves money and runs only through the runtime's gated path (a verified standing grant or a human approval for this exact call).`,
-      };
+      const verdict = guard.consume(capability, name, args, entry.definition);
+      if (!verdict.admitted) return moneyAdmissionRefusal(verdict.reason, name);
     }
     let result: ToolResult;
     try {
