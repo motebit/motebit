@@ -143,6 +143,13 @@ export interface InteractiveDelegationConfig {
    */
   paidIntentLedger?: import("./paid-intent-ledger.js").PaidIntentLedger;
   /**
+   * The first-person selection for an unpinned paid hire (D1), built per
+   * call for its capability: the owner's selector and the payment-committed
+   * hook that mints the hire's transcript. Without it, more than one
+   * candidate, one priced, refuses (`worker_selection_required`).
+   */
+  workerSelectionFor?: (capability: string) => import("./relay-delegation.js").HireSelection;
+  /**
    * The runtime's retrieval — the ONE implementation of the free
    * `task:query` read, which answers a record owed by another relay
    * (`bound_elsewhere`) and resolves the paid-unretrieved entry on delivery.
@@ -473,6 +480,11 @@ export class InteractiveDelegationManager {
           ...(config.buildP2pPayment ? { buildP2pPayment: config.buildP2pPayment } : {}),
           ...(config.confirmP2pPayment ? { confirmP2pPayment: config.confirmP2pPayment } : {}),
           ...(binding.relayPublicKey != null ? { relayPublicKey: binding.relayPublicKey } : {}),
+          // The owner's first-person selector chooses who is paid — never
+          // the relay's discovery order.
+          ...(config.workerSelectionFor != null && requiredCapabilities?.[0] != null
+            ? { selection: config.workerSelectionFor(requiredCapabilities[0]) }
+            : {}),
           ...(ack === true ? { acknowledgeNoHistoryRisk: true } : {}),
           ...(binding.routingStrategy ? { routingStrategy: binding.routingStrategy } : {}),
           ...(grantId != null ? { grantId } : {}),

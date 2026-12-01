@@ -42,12 +42,13 @@ const WORKER = "bob-worker";
 const WORKER_ADDR = "BobWorkerAddr1111111111111111111111111111111";
 const TASK = "task-nokey-1";
 /**
- * The amounts the stub relay's pre-flight quotes. Deliberately NOT what the
- * listing ($0.05 → 50000 / 2632) would price to, so a payment built from
- * these can only have come from the pre-flight's amounts.
+ * The amounts the stub relay's pre-flight quotes: the worker's ranked price
+ * ($0.05 → 50000) and its fee at the relay's signed 0.05 rate (2632). The
+ * client pays them only because they ARE that price and that fee; the
+ * listing is never read on this path.
  */
-const PREFLIGHT_AMOUNT_MICRO = 60_000;
-const PREFLIGHT_FEE_MICRO = 3_158;
+const PREFLIGHT_AMOUNT_MICRO = 50_000;
+const PREFLIGHT_FEE_MICRO = 2_632;
 
 function provider(): StreamingProvider {
   const response: AIResponse = {
@@ -235,16 +236,17 @@ describe("no relay key: a priced cross-agent task signs and broadcasts nothing",
     expect(log.submits[0]!["settlement_mode"]).toBe("p2p");
     expect(log.submits[0]!["payment_proof"]).toBeDefined();
     // It took the AMOUNTS path, the one a current relay puts every paying
-    // client on: the payment carries exactly the pre-flight's amounts, and no
-    // signed relay metadata was read on the way to it. If the stub's amounts
-    // break, the client falls back to the older path (a metadata read) and
-    // this fails instead of passing by another route.
+    // client on: the payment carries exactly the pre-flight's amounts, bound
+    // to the ranked price and to the fee at the relay's signed rate (one
+    // metadata read), and the listing was never read. If the stub's amounts
+    // break, the client falls back to the older listing path and this fails
+    // instead of passing by another route.
     expect(log.submits[0]!["payment_proof"]).toMatchObject({
       to_address: WORKER_ADDR,
       amount_micro: PREFLIGHT_AMOUNT_MICRO,
       fee_amount_micro: PREFLIGHT_FEE_MICRO,
     });
-    expect(log.requests.filter((r) => r.includes("/.well-known/motebit.json"))).toEqual([]);
+    expect(log.requests.filter((r) => r.includes("/.well-known/motebit.json"))).toHaveLength(1);
     expect(log.requests.filter((r) => r.includes("/listing"))).toEqual([]);
   });
 

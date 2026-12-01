@@ -362,6 +362,7 @@ export {
   selectAndRunDelegation,
   resolveAndSubmitP2pDelegation,
   resolveP2pPaymentRequest,
+  exactPrice,
   submitP2pDelegation,
   retrieveDelegationResult,
   p2pPaymentConfirmerOf,
@@ -387,6 +388,9 @@ export type {
   DelegationError,
   DelegationErrorCode,
   RouteDegrade,
+  ExactPrice,
+  HireSelection,
+  IsWorkerBlocked,
 } from "./relay-delegation.js";
 // The session paid-intent interlock (#435/#436) — enforced inside the shared
 // submit chokepoint; exported for surfaces/tests that render or probe it.

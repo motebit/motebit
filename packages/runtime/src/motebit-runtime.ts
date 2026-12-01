@@ -306,8 +306,8 @@ import {
   SovereignPayForwardDisabledError,
 } from "./sovereign-pay-forward-gate.js";
 import {
-  checkResolvedPaymentAgainstCeiling,
   p2pPaymentConfirmerOf,
+  fetchSignedRelayFeeRate,
   railSpendRefusedOf,
   resolveAndSubmitP2pDelegation,
   resolveP2pPaymentRequest,
@@ -317,7 +317,7 @@ import {
   type WorkerSelector,
 } from "./relay-delegation.js";
 import type { PolicyConfig, MemoryGovernanceConfig, AuditLogSink } from "@motebit/policy";
-import { base58Encode } from "@motebit/protocol";
+import { base58Encode, toMicro, fromMicro } from "@motebit/protocol";
 import type {
   SovereignWalletRail,
   SovereignSendResult,
@@ -335,7 +335,8 @@ import { SecretRedactingProvider } from "./secret-redacting-provider.js";
 import { CredentialManager } from "./credential-manager.js";
 import { readLatestHardwareAttestationClaim } from "./hardware-attestation-projection.js";
 import { readLatencyStats } from "./latency-stats-projection.js";
-import { scoreAttestation, rankWorkersWithBasis } from "@motebit/semiring";
+import { scoreAttestation, rankWorkersWithBasis, topScoreTie } from "@motebit/semiring";
+import type { RoutingDecisionBasis } from "@motebit/semiring";
 import { PlanExecutionManager } from "./plan-execution.js";
 import { createGoalRun } from "./goal-run.js";
 import type { GoalRunScope, GoalRunGoal } from "./goal-run.js";
@@ -1369,6 +1370,11 @@ export class MotebitRuntime {
         // The user-tap path is a paid path too: without the ledger, a tap
         // could re-buy work whose result is still outstanding (#874 sibling).
         paidIntentLedger: this._paidIntentLedger,
+        // D1: an unpinned tap is chosen by the owner's own selector (no
+        // signed seed on a tap: pure first-person exploit); a pinned tap
+        // still honours the owner's block.
+        workerSelectionFor: (capability: string) => this.workerSelection({ capability }),
+        isWorkerBlocked: (workerId: string) => this.isWorkerBlockedInLedger(workerId),
       },
       () => this._relayBinding,
     );
@@ -2459,6 +2465,19 @@ export class MotebitRuntime {
         resolve: (taskId: string) => this._paidIntentLedger.resolve(taskId),
       },
       logger: this._logger,
+      // The relay fee leg, bound to the discovery relay's SIGNED (and
+      // capped) rate under its pinned key; the treasury derives from that
+      // key, never a fetched value. No pinned key ⇒ every paid hire refuses.
+      relayFee: async (): Promise<{ treasuryAddress: string; feeRate: number }> => {
+        const pinned = binding.relayPublicKey;
+        if (pinned == null) throw new Error("no pinned relay key for the fee leg");
+        const rate = await fetchSignedRelayFeeRate({
+          relayUrl: discoveryUrl,
+          expectedKeyHex: pinned,
+        });
+        if (!rate.ok) throw new Error(rate.error.message);
+        return { treasuryAddress: base58Encode(hexToBytes(pinned)), feeRate: rate.feeRate };
+      },
       authToken: (audience?: TokenAudience) => bindingToken(audience ?? "market:query"),
       routingStrategy: opts?.routingStrategy,
       maxRetries: opts?.maxRetries,
@@ -2504,27 +2523,36 @@ export class MotebitRuntime {
    * The first-person worker selector (docs/doctrine/first-person-worker-routing.md):
    * ranks capability-admissible candidates by THIS motebit's own `agent_trust`
    * ledger (pairwise trust + capability-scoped reliability) plus any
-   * relay-verified bond, and mints the signed routing-decision transcript for
-   * the choice. Shared by the relay-mediated P2P hire and the sovereign
-   * pay-forward adapter, so neither path ever takes a relay's ranking as the
-   * choice.
+   * relay-verified bond, and FREEZES the routing-decision basis for the
+   * choice (`onBasis`). It never signs: the transcript is minted only when the
+   * payment is committed (`workerSelection`). Shared by the relay-mediated P2P
+   * hire and the sovereign pay-forward adapter, so neither path ever takes a
+   * relay's ranking as the choice.
    *
    * Exploration (exploration-as-market-vitality.md) runs only with an
    * `exploreSeed` — the signed tick token's signature — because the draw must
    * be reproducible from a signed artifact, never a hidden `Math.random`.
    * Without a seed the ranking is pure first-person exploit.
+   *
+   * An exact paid tie hires nobody: when two or more candidates share EXACTLY
+   * the top score and one of them has a price above 0, the `motebit_id`
+   * tie-break would decide who is paid, so the selector returns null
+   * (`worker_selection_required`) — before any freeze or log. Prices are
+   * quantised to whole micro-units here, so the frozen `unit_cost` is the one
+   * the tie check and the transcript both read.
    */
   private firstPersonWorkerSelector(opts: {
     capability: string;
     exploreSeed?: string;
-    onTranscript?: (transcript: RoutingDecisionTranscript) => void;
+    onBasis?: (basis: RoutingDecisionBasis) => void;
   }): WorkerSelector {
     return async (candidates) => {
       const rankable = await Promise.all(
         candidates.map(async (c) => ({
           motebit_id: c.motebit_id,
           trustRecord: await this.getAgentTrust(c.motebit_id),
-          ...(c.unitCost != null ? { unitCost: c.unitCost } : {}),
+          // Quantised to the micro-unit the payment can actually carry.
+          ...(c.unitCost != null ? { unitCost: fromMicro(toMicro(c.unitCost)) } : {}),
           // Relay-verified commitment bond → exploration PRIORITY
           // (a faster shot, never a quality score — the sybil-swarm
           // bound of docs/doctrine/exploration-as-market-vitality.md
@@ -2546,10 +2574,19 @@ export class MotebitRuntime {
       // exactly what it consumed — winner, explored flag, and the
       // transcript basis in one pass
       // (docs/doctrine/routing-decision-transcript.md Inc 3).
-      const { winner, basis } = rankWorkersWithBasis(this.motebitId, rankable, {
+      const { winner, basis, ranking } = rankWorkersWithBasis(this.motebitId, rankable, {
         capability,
         ...(opts.exploreSeed != null ? { explore: { seed: opts.exploreSeed, strength } } : {}),
       });
+      // An exact tie at the top, with money on it, is not a decision: the
+      // id tie-break would choose who is paid. Hire nobody.
+      const tied = topScoreTie(ranking);
+      if (
+        tied.length >= 2 &&
+        tied.some((t) => (rankable.find((r) => r.motebit_id === t.motebit_id)?.unitCost ?? 0) > 0)
+      ) {
+        return null;
+      }
       if (winner != null && basis != null) {
         // Surface the "why" — the sub-hop routing decision, including
         // whether exploration overrode the exploit-favorite (the honest
@@ -2563,49 +2600,86 @@ export class MotebitRuntime {
           quality: Number(winner.route.trust.toFixed(3)),
           bonded: rankable.find((r) => r.motebit_id === winner.motebit_id)?.bonded === true,
         });
-        // Mint the signed routing-decision transcript from the frozen
-        // basis (produced-basis: minted by the code path that made the
-        // decision, never reconstructed). Reveals, never authorizes —
-        // minting failure never fails the hire; the transcript is
-        // evidence, not authority.
-        if (this._signingKeys != null) {
-          try {
-            const transcript = await signRoutingTranscript(
-              {
-                spec: "motebit/routing-transcript@1.0",
-                delegator_motebit_id: this.motebitId,
-                delegator_public_key: cryptoBytesToHex(this._signingKeys.publicKey),
-                issued_at: Date.now(),
-                ...basis,
-              },
-              this._signingKeys.privateKey,
-            );
-            this._recentRoutingTranscripts.push(transcript);
-            if (this._recentRoutingTranscripts.length > 50) {
-              this._recentRoutingTranscripts.shift();
-            }
-            opts.onTranscript?.(transcript);
-            this._logger.warn("routing.transcript_minted", {
-              winner: transcript.winner_motebit_id,
-              capability: transcript.capability,
-              candidates: transcript.candidates.length,
-              explored: transcript.explored,
-              // The signature is the transcript's collision-resistant
-              // handle (it covers the JCS-canonical bytes) — the
-              // binding key a consumer joins on. Wire-level digest
-              // binding into the delegation record lands with Inc 4's
-              // consumer (the conformance probe), consumer-forced.
-              transcript_sig: transcript.signature.slice(0, 16),
-            });
-          } catch (err) {
-            this._logger.warn("routing.transcript_mint_failed", {
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
+        // Freeze the basis at selection (produced-basis: the code path that
+        // made the decision, never reconstructed). It is signed later, and
+        // only if the payment is committed.
+        opts.onBasis?.(basis);
       }
       return winner?.motebit_id ?? null;
     };
+  }
+
+  /**
+   * One hire's selection: the first-person selector, and the
+   * payment-committed hook that mints the hire's routing-decision transcript
+   * from the basis frozen at selection. The payer calls the hook only when
+   * the builder returned, or threw and the chain could not rule out that the
+   * payment landed; at most one transcript is minted per hire.
+   */
+  private workerSelection(opts: { capability: string; exploreSeed?: string }): {
+    selectWorker: WorkerSelector;
+    onPaymentCommitted: () => Promise<RoutingDecisionTranscript | null>;
+  } {
+    const state: { frozen: RoutingDecisionBasis | null; minted: boolean } = {
+      frozen: null,
+      minted: false,
+    };
+    return {
+      selectWorker: this.firstPersonWorkerSelector({
+        ...opts,
+        onBasis: (basis) => {
+          state.frozen = basis;
+        },
+      }),
+      onPaymentCommitted: async () => {
+        if (state.frozen == null || state.minted) return null;
+        state.minted = true;
+        return this.mintRoutingTranscript(state.frozen);
+      },
+    };
+  }
+
+  /**
+   * Sign a frozen routing-decision basis. Reveals, never authorizes — a
+   * failure is logged (`routing.transcript_mint_failed`) and returns null;
+   * it never fails the hire.
+   */
+  private async mintRoutingTranscript(
+    basis: RoutingDecisionBasis,
+  ): Promise<RoutingDecisionTranscript | null> {
+    if (this._signingKeys == null) return null;
+    try {
+      const transcript = await signRoutingTranscript(
+        {
+          spec: "motebit/routing-transcript@1.0",
+          delegator_motebit_id: this.motebitId,
+          delegator_public_key: cryptoBytesToHex(this._signingKeys.publicKey),
+          issued_at: Date.now(),
+          ...basis,
+        },
+        this._signingKeys.privateKey,
+      );
+      this._recentRoutingTranscripts.push(transcript);
+      if (this._recentRoutingTranscripts.length > 50) {
+        this._recentRoutingTranscripts.shift();
+      }
+      this._logger.warn("routing.transcript_minted", {
+        winner: transcript.winner_motebit_id,
+        capability: transcript.capability,
+        candidates: transcript.candidates.length,
+        explored: transcript.explored,
+        // The signature is the transcript's collision-resistant handle (it
+        // covers the JCS-canonical bytes) — the binding key a consumer
+        // joins on.
+        transcript_sig: transcript.signature.slice(0, 16),
+      });
+      return transcript;
+    } catch (err) {
+      this._logger.warn("routing.transcript_mint_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
   }
 
   setCollaborativeAdapter(adapter: CollaborativeDelegationAdapter | undefined): void {
@@ -6459,6 +6533,16 @@ export class MotebitRuntime {
   }
 
   /**
+   * Is this worker blocked in THIS motebit's own trust ledger? Asked for a
+   * pinned paid hire: a pin overrides the ranking, never the owner's block.
+   * A read failure throws (the payer refuses: `worker_selection_required`).
+   */
+  private async isWorkerBlockedInLedger(remoteMotebitId: string): Promise<boolean> {
+    const record = await this.getAgentTrust(remoteMotebitId);
+    return record?.trust_level === AgentTrustLevel.Blocked;
+  }
+
+  /**
    * List all known agent trust records for this motebit, projecting the
    * most-recent verified hardware-attestation claim onto each record.
    *
@@ -6902,6 +6986,9 @@ export class MotebitRuntime {
       ...(confirmP2pPayment ? { confirmP2pPayment } : {}),
       getActiveGrantId: () => this._activeTurnGrant?.grant_id ?? null,
       paidIntentLedger: this._paidIntentLedger,
+      // D1: the AI loop's hire is chosen by the owner's own selector (no
+      // signed seed in a loop turn: pure first-person exploit).
+      workerSelectionFor: (capability: string) => this.workerSelection({ capability }),
       retrieveTaskResult: (taskId, binding) => this.retrieveFrom(binding, taskId),
     };
   }
@@ -7259,23 +7346,31 @@ export class MotebitRuntime {
       const exploreSeed = params.delegation.token.signature;
       // The transcript minted for THIS call's ranked selection — threaded onto
       // the result so a molecule can self-attest it into its own receipt
-      // (Inc 4 egress; the sub_settlements shape).
+      // (Inc 4 egress; the sub_settlements shape). The basis is frozen at
+      // selection; the transcript is minted only when the payment is
+      // committed (the builder returned, or the chain could not rule out that
+      // it landed) — or, for the dry run, when the quote succeeds (D6).
       let mintedTranscript: RoutingDecisionTranscript | null = null;
-      const selectWorker: WorkerSelector | undefined =
+      const selection =
         params.targetWorkerId != null
           ? undefined
-          : this.firstPersonWorkerSelector({
-              capability: params.capability,
-              exploreSeed,
-              // Thread the minted transcript onto THIS call's result (egress;
-              // the recent-transcripts buffer alone is not egress).
-              onTranscript: (transcript) => {
-                mintedTranscript = transcript;
-              },
-            });
+          : this.workerSelection({ capability: params.capability, exploreSeed });
+      const selectWorker: WorkerSelector | undefined = selection?.selectWorker;
+      const mintCommitted = async (): Promise<void> => {
+        const transcript = await selection?.onPaymentCommitted();
+        // Thread the minted transcript onto THIS call's result (egress; the
+        // recent-transcripts buffer alone is not egress).
+        if (transcript != null) mintedTranscript = transcript;
+      };
+      // A pin overrides the ranking, never the owner's block.
+      const isWorkerBlocked = (workerId: string): Promise<boolean> =>
+        this.isWorkerBlockedInLedger(workerId);
 
       // 4a. DRY-RUN: resolve + meter against a THROWAWAY store, then stop
       //     before any broadcast/submit. No wallet needed — nothing broadcasts.
+      //     The per-call ceiling is passed INTO the resolver: it is compared at
+      //     every priced exit, before the price binds, exactly as on the live
+      //     path (one placement, so the quote and the pay cannot drift).
       if (params.dryRun === true) {
         const resolved = await resolveP2pPaymentRequest({
           motebitId: this.motebitId,
@@ -7285,24 +7380,24 @@ export class MotebitRuntime {
           relayPublicKeyHex: coords.relayPublicKeyHex,
           ...(params.targetWorkerId != null ? { targetWorkerId: params.targetWorkerId } : {}),
           ...(selectWorker != null ? { selectWorker } : {}),
+          isWorkerBlocked,
           ...(ack === true ? { acknowledgeNoHistoryRisk: true } : {}),
+          ...(maxTotalMicro != null ? { maxTotalMicro } : {}),
+          logger: this._logger,
         });
         if (!resolved.ok) return { ok: false, code: resolved.error.code };
         const req = resolved.paymentRequest;
         const totalOutflowMicro =
           req.amountMicro + req.feeAmountMicro + (req.executorFeeAmountMicro ?? 0);
-        // The per-call ceiling refuses the quote exactly as the live path's
-        // pre-broadcast check (resolveAndSubmitP2pDelegation 3b) refuses the pay:
-        // the same helper, so the per-leg check and the compare cannot drift.
-        if (maxTotalMicro != null && !checkResolvedPaymentAgainstCeiling(req, maxTotalMicro).ok) {
-          return { ok: false, code: "budget_exceeded" };
-        }
         const dryMeter = createMoneyMeter(new InMemoryGrantSpendStore());
         const verdict = await dryMeter(presentedGrant, "p2p_payment", {
           amount_micro: totalOutflowMicro,
           counterparty: resolved.workerAddress,
         });
         if (!verdict.allowed) return { ok: false, code: verdict.denial ?? "money_meter_denied" };
+        // The quote keeps its transcript (D6): the caller that pays after
+        // quoting pins the live call, and this is that hire's decision.
+        await mintCommitted();
         // Re-read through a holder: TS narrows the closure-assigned `let` to null.
         const quoteTranscript = mintedTranscript as RoutingDecisionTranscript | null;
         return {
@@ -7352,8 +7447,13 @@ export class MotebitRuntime {
         invocationOrigin: "agent-to-agent",
         ...(params.targetWorkerId != null ? { targetWorkerId: params.targetWorkerId } : {}),
         ...(selectWorker != null ? { selectWorker } : {}),
+        isWorkerBlocked,
+        // The hire's transcript is minted after the send, only when the
+        // payment is committed; the result awaits it.
+        onPaymentCommitted: mintCommitted,
         ...(ack === true ? { acknowledgeNoHistoryRisk: true } : {}),
-        // Checked on the resolved total BEFORE the meter-wrapped builder signs.
+        // Checked inside the resolver on the resolved total, BEFORE the price
+        // binds and before the meter-wrapped builder signs.
         ...(maxTotalMicro != null ? { maxTotalMicro } : {}),
         paidIntentLedger: this._paidIntentLedger,
         logger: this._logger,

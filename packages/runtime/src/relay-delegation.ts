@@ -23,6 +23,7 @@ import {
   computeP2pFeeMicro,
   computeFederatedFeeSplit,
   PLATFORM_FEE_RATE,
+  MAX_ACCEPTED_FEE_RATE,
 } from "@motebit/protocol";
 import { verifyRelayFeeRate, verifySovereignBinding } from "@motebit/crypto";
 import {
@@ -214,6 +215,38 @@ export type DelegationErrorCode =
    * that is not a number in [0, 1). No funds move. spec/discovery-v1.md §3.2.
    */
   | "relay_fee_rate_unverified"
+  /**
+   * Pre-flight, BEFORE anything is priced. A relay's fee rate WAS verified
+   * under the key this client trusts for it, but it is above
+   * `MAX_ACCEPTED_FEE_RATE` (`@motebit/protocol`). The origin relay's rate
+   * and, on a federated hire, the executor relay's rate are each capped. No
+   * funds move.
+   */
+  | "relay_fee_rate_above_cap"
+  /**
+   * Pre-flight, BEFORE broadcast. The amount or fee the relay asked for is
+   * not the price the worker was ranked on: the bound amount is not
+   * `toMicro(rankedPrice)`, the fee is not `computeP2pFeeMicro` at the
+   * signed rate, the worker's listing has no entry for the exact capability,
+   * or the price changed between pricing and the pre-broadcast re-check.
+   * No funds move. Never a reason to degrade to relay mode.
+   */
+  | "price_mismatch"
+  /**
+   * Pre-flight, BEFORE any payment. No worker was chosen for this paid hire:
+   * the first-person selector returned no worker (an exact paid tie, an
+   * all-blocked set), named a worker outside the set, or threw; or there is
+   * no selector and more than one candidate, one of them priced; or the
+   * blocked check for a pin could not be answered. Pin a worker
+   * (`targetWorkerId`) to hire. Never a reason to degrade to relay mode.
+   */
+  | "worker_selection_required"
+  /**
+   * Pre-flight, BEFORE any network read. The pinned worker is blocked in the
+   * owner's own trust ledger. A pin overrides the ranking, never the owner's
+   * block: unblock the worker to hire it.
+   */
+  | "worker_blocked"
   /** Pre-flight. HTTP 400 — malformed submission. Code bug, surface loudly. */
   | "malformed_request"
   /** In-flight. Polling exceeded `timeoutMs` without a receipt. */
@@ -1448,19 +1481,90 @@ const fail = (
 });
 
 /**
- * Injected first-person worker selector. Given the capability-admissible
- * candidates — already past the HARD gates (advertises the capability
- * P2P-eligibly, declares a settlement address, is not self, satisfies any pin)
- * — returns the `motebit_id` to hire, ranked by the CALLER's own trust ledger,
- * or null to defer to the first admissible. It is an ORDERING, never a gate: a
- * pinned delegation bypasses it entirely, and the seam only consults it when
- * more than one candidate survives. Absent ⇒ today's first-eligible behavior.
- * Wired by the runtime over its `agent_trust` store; see
+ * Injected first-person worker selector. Given the capability-admissible,
+ * rankable candidates — already past the HARD gates (advertises the capability
+ * P2P-eligibly, declares a settlement address, is not self, carries an exact
+ * price for the capability) — returns the `motebit_id` to hire, ranked by the
+ * CALLER's own trust ledger. `unitCost` is the exact-capability price the
+ * worker will be paid (dollars). A pinned delegation bypasses it entirely. It
+ * runs on every unpinned, non-empty set. A null result (no worker it will
+ * hire: an all-blocked set, an exact paid tie), an id outside the set, or a
+ * throw is `worker_selection_required` — never the first candidate in
+ * discovery order. Wired by the runtime over its `agent_trust` store; see
  * docs/doctrine/first-person-worker-routing.md.
  */
 export type WorkerSelector = (
   candidates: ReadonlyArray<{ motebit_id: string; unitCost?: number; bonded?: boolean }>,
 ) => Promise<string | null> | string | null;
+
+/**
+ * One hire's selection, as a door passes it: the selector, plus the hook the
+ * payer calls once when the payment is committed (the transcript signing
+ * rule, docs/doctrine/routing-decision-transcript.md). The hook is awaited
+ * AFTER the send, never before or during it, and its failure never fails or
+ * alters the hire.
+ */
+export interface HireSelection {
+  selectWorker: WorkerSelector;
+  onPaymentCommitted?: () => Promise<unknown>;
+}
+
+/**
+ * The owner's block, asked for a PINNED worker before any network read. True
+ * ⇒ `worker_blocked`; a throw ⇒ `worker_selection_required`.
+ */
+export type IsWorkerBlocked = (workerMotebitId: string) => Promise<boolean>;
+
+/** A price as the payer classifies it for ONE capability (see {@link exactPrice}). */
+export type ExactPrice =
+  { kind: "free" } | { kind: "priced"; unitCost: number } | { kind: "unrankable" };
+
+/**
+ * The price rule: the price a worker is ranked on is the price it will be
+ * paid, and that is only ever its entry for the EXACT capability — never
+ * another capability's entry (`pricing[0]`), which the relay does not charge.
+ *
+ * - an exact entry of 0 (or one that rounds to 0 micro-units) ⇒ free;
+ * - an exact entry that is a finite number above that ⇒ priced;
+ * - empty or absent pricing ⇒ free (the relay charges 0);
+ * - non-empty pricing with no exact entry ⇒ unrankable;
+ * - an exact entry that is negative, non-finite or not a number ⇒ unrankable.
+ *
+ * Unrankable candidates are never ranked and never paid.
+ */
+export function exactPrice(pricing: unknown, capability: string): ExactPrice {
+  if (pricing == null) return { kind: "free" };
+  if (!Array.isArray(pricing)) return { kind: "unrankable" };
+  if (pricing.length === 0) return { kind: "free" };
+  const entry = (pricing as Array<{ capability?: unknown; unit_cost?: unknown } | null>).find(
+    (p) => p != null && p.capability === capability,
+  );
+  if (entry == null) return { kind: "unrankable" };
+  const value = entry.unit_cost;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return { kind: "unrankable" };
+  }
+  if (toMicro(value) === 0) return { kind: "free" };
+  return { kind: "priced", unitCost: value };
+}
+
+/**
+ * A spend ceiling that is present must be a non-negative safe integer of
+ * micro-units. A malformed one (NaN, Infinity, negative, fractional) refuses
+ * with `budget_exceeded`; it never means "no ceiling" (`x > NaN` is false).
+ * One predicate for every door that takes a ceiling.
+ */
+function malformedCeiling(
+  maxTotalMicro: number | undefined,
+): { ok: false; error: DelegationError } | null {
+  if (maxTotalMicro != null && !(Number.isSafeInteger(maxTotalMicro) && maxTotalMicro >= 0)) {
+    return fail(
+      "budget_exceeded",
+      `The budget ceiling ${String(maxTotalMicro)} micro is not a non-negative whole number of micro-units — refused before anything was requested; nothing was sent.`,
+    );
+  }
+  return null;
+}
 
 /**
  * A payment transaction the builder has SIGNED and is about to send (#885).
@@ -1575,9 +1679,19 @@ export interface ResolveAndSubmitP2pDelegationParams {
   /**
    * First-person ranker for the UNPINNED case — chooses among the admissible
    * candidates by the caller's own trust (see {@link WorkerSelector}). Absent
-   * ⇒ first-eligible in discovery order. Ignored when `targetWorkerId` is set.
+   * ⇒ a single candidate is hired; more than one, one of them priced, is
+   * `worker_selection_required`. Ignored when `targetWorkerId` is set.
    */
   selectWorker?: WorkerSelector;
+  /** The owner's block, asked for a pinned worker (see {@link IsWorkerBlocked}). */
+  isWorkerBlocked?: IsWorkerBlocked;
+  /**
+   * Called once when the payment is committed: the builder returned, or it
+   * threw and the chain could not rule out that the payment landed. Awaited
+   * after the send, before the result returns; a throw is logged
+   * (`routing.transcript_mint_failed`) and never fails or alters the hire.
+   */
+  onPaymentCommitted?: () => Promise<unknown>;
   /**
    * Cold-start acknowledgment for a new delegator↔worker pair — forwarded to
    * `submitP2pDelegation`. See its doc: without it the relay's single-op P2P
@@ -1621,13 +1735,13 @@ export interface ResolveAndSubmitP2pDelegationParams {
   invocationOrigin?: IntentOrigin;
   /**
    * Budget ceiling in micro-units over the ENTIRE resolved payment (worker
-   * leg + every fee leg). Checked after pricing and BEFORE the atomic
-   * broadcast — an over-budget resolution fails `budget_exceeded` with no
-   * money moved and nothing submitted. Absent ⇒ no ceiling (caller trusts
-   * the listing price). Present but not a non-negative safe integer (NaN,
-   * Infinity, negative, fractional) ⇒ `budget_exceeded` before any request,
-   * never "no ceiling". With a ceiling set, every resolved leg must also be a
-   * non-negative safe integer.
+   * leg + every fee leg). Checked inside the resolver at every priced exit,
+   * before the price binds and before the atomic broadcast — an over-budget
+   * resolution fails `budget_exceeded` with no money moved and nothing
+   * submitted. Absent ⇒ no ceiling. Present but not a non-negative safe
+   * integer (NaN, Infinity, negative, fractional) ⇒ `budget_exceeded` before
+   * any request, never "no ceiling". With a ceiling set, every resolved leg
+   * must also be a non-negative safe integer.
    */
   maxTotalMicro?: number;
   /** Upper bound on end-to-end wait. Default 120s. */
@@ -1650,6 +1764,7 @@ export interface ResolveAndSubmitP2pDelegationParams {
  * - `fee_rate` absent → the protocol reference default `PLATFORM_FEE_RATE`
  *   (the field is optional in §3.2).
  * - `fee_rate` present but not a finite number in [0, 1) → refuse.
+ * - a verified rate above `MAX_ACCEPTED_FEE_RATE` → `relay_fee_rate_above_cap`.
  * - Unreachable, unparseable, a different `public_key`, a different
  *   `relay_id` than expected, or a signature that does not verify under
  *   `expectedKeyHex` → refuse.
@@ -1688,11 +1803,16 @@ export async function fetchSignedRelayFeeRate(args: {
     args.expectedRelayId != null ? { expectedRelayId: args.expectedRelayId } : undefined,
   );
   if (!verified.ok) return refuse(verified.reason);
-  return {
-    ok: true,
-    feeRate: verified.declaredFeeRate ?? PLATFORM_FEE_RATE,
-    metadata: verified.metadata,
-  };
+  const feeRate = verified.declaredFeeRate ?? PLATFORM_FEE_RATE;
+  // The cap: a rate signed by the trusted key is still only the relay's
+  // declaration. Above MAX_ACCEPTED_FEE_RATE, nothing is priced.
+  if (feeRate > MAX_ACCEPTED_FEE_RATE) {
+    return fail(
+      "relay_fee_rate_above_cap",
+      `Relay fee rate at ${args.relayUrl} is ${feeRate}, above the accepted maximum ${MAX_ACCEPTED_FEE_RATE} — nothing was priced or sent.`,
+    );
+  }
+  return { ok: true, feeRate, metadata: verified.metadata };
 }
 
 /**
@@ -1747,10 +1867,22 @@ export interface ResolveP2pPaymentRequestParams {
   targetWorkerId?: string;
   /** First-person ranker for the UNPINNED case (see {@link WorkerSelector}). */
   selectWorker?: WorkerSelector;
+  /** The owner's block, asked for a pinned worker before any network read. */
+  isWorkerBlocked?: IsWorkerBlocked;
   /** Cold-start acknowledgment for a new delegator↔worker pair. */
   acknowledgeNoHistoryRisk?: boolean;
   /** The relay's PINNED Ed25519 public key (hex) — treasury derives from THIS. */
   relayPublicKeyHex: string;
+  /**
+   * Spend ceiling over the resolved total (worker + every fee leg), in
+   * micro-units. Validated here before any request (malformed ⇒
+   * `budget_exceeded`), then compared at EACH priced exit — the pre-flight
+   * fast path, the listing path and the federated split — before the price
+   * binds. The live path and the dry-run quote share this one placement.
+   */
+  maxTotalMicro?: number;
+  /** Structured logger for named refusals (optional). */
+  logger?: { warn(message: string, context?: Record<string, unknown>): void };
   /** Abort early. */
   signal?: AbortSignal;
 }
@@ -1790,6 +1922,32 @@ export async function resolveP2pPaymentRequest(
 ): Promise<ResolveP2pPaymentRequestResult> {
   const { syncUrl, capability, motebitId } = params;
 
+  // 0. The ceiling, validated before any request: malformed refuses, it
+  //    never means "no ceiling". The live path and the dry-run quote both
+  //    come through here.
+  const ceilingRefusal = malformedCeiling(params.maxTotalMicro);
+  if (ceilingRefusal != null) return ceilingRefusal;
+
+  // 0b. A pin overrides the ranking, never the owner's block. Asked before
+  //     any network read; an unanswerable block check hires nobody.
+  if (params.targetWorkerId != null && params.isWorkerBlocked != null) {
+    let blocked: boolean;
+    try {
+      blocked = await params.isWorkerBlocked(params.targetWorkerId);
+    } catch (err: unknown) {
+      return fail(
+        "worker_selection_required",
+        `Whether the pinned worker "${params.targetWorkerId}" is blocked could not be read (${err instanceof Error ? err.message : String(err)}) — nothing was requested or sent.`,
+      );
+    }
+    if (blocked) {
+      return fail(
+        "worker_blocked",
+        `The pinned worker "${params.targetWorkerId}" is blocked in your trust ledger — unblock it to hire it. Nothing was requested or sent.`,
+      );
+    }
+  }
+
   // 1. Treasury from the PINNED relay key — the trust root, never fetched.
   let treasuryAddress: string;
   try {
@@ -1814,6 +1972,9 @@ export async function resolveP2pPaymentRequest(
     sourceRelayId?: string;
     pricing: Array<{ capability?: string; unit_cost?: number }> | null;
   };
+  // The exact-capability price the worker was ranked on (dollars) — the one
+  // price every exit below must pay.
+  let rankedUnitCost: number | undefined;
   try {
     const resp = await fetch(
       `${syncUrl}/api/v1/agents/discover?capability=${encodeURIComponent(capability)}`,
@@ -1874,34 +2035,99 @@ export async function resolveP2pPaymentRequest(
       return true;
     });
 
-    // ORDER among the admissible. A pin already narrowed the set to that one
-    // worker (deterministic override — never re-ranked). Unpinned with an
-    // injected first-person selector: rank by the caller's OWN trust ledger and
-    // hire the best (docs/doctrine/first-person-worker-routing.md). The selector
-    // is never a gate — a null/unmatched result or an absent selector falls back
-    // to the first admissible (discovery order), today's behavior. Only worth
-    // ranking when more than one candidate survives the gates.
-    let candidate = admissible[0];
-    if (params.targetWorkerId == null && params.selectWorker != null && admissible.length > 1) {
-      const priceFor = (a: (typeof admissible)[number]): number | undefined =>
-        (a.pricing ?? []).find((p) => p.capability === capability)?.unit_cost ??
-        (a.pricing ?? [])[0]?.unit_cost ??
-        undefined;
-      const chosenId = await params.selectWorker(
-        admissible.map((a) => {
-          const unitCost = priceFor(a);
-          return {
-            motebit_id: a.motebit_id,
-            ...(unitCost != null ? { unitCost } : {}),
-            ...(a.bonded === true ? { bonded: true } : {}),
-          };
-        }),
+    // ONE entry per worker, or no hire. The ranking keys candidates by
+    // `motebit_id` and the payer takes an entry by `motebit_id`, so a set
+    // that lists one worker twice (at two prices) lets the price ranked and
+    // the price paid be different entries. An honest relay dedupes; a set
+    // that does not is refused whole, before the selector runs.
+    const seenIds = new Set<string>();
+    const duplicateId = admissible.find((a) => {
+      if (seenIds.has(a.motebit_id)) return true;
+      seenIds.add(a.motebit_id);
+      return false;
+    })?.motebit_id;
+    if (duplicateId != null) {
+      params.logger?.warn("delegation.worker_selection_refused", {
+        reason: "duplicate_worker_in_discovery",
+        capability,
+        worker: duplicateId,
+      });
+      return fail(
+        "worker_selection_required",
+        `Discovery listed worker "${duplicateId}" more than once for "${capability}" — refusing to choose who is paid from an ambiguous set. Pin a worker to hire. Nothing was sent.`,
       );
-      if (chosenId != null) {
-        const chosen = admissible.find((a) => a.motebit_id === chosenId);
-        if (chosen != null) candidate = chosen;
-      }
     }
+
+    // RANKABLE among the admissible: the price rule (exactPrice). A candidate
+    // is ranked on the price it will be paid — its entry for the EXACT
+    // capability — or not at all. Unrankable candidates (a mispriced or
+    // other-capability-only listing) drop here, after the unbindable count.
+    const rankable = admissible
+      .map((a) => ({ a, price: exactPrice(a.pricing, capability) }))
+      .filter(
+        (
+          r,
+        ): r is {
+          a: (typeof admissible)[number];
+          price: Exclude<ExactPrice, { kind: "unrankable" }>;
+        } => r.price.kind !== "unrankable",
+      );
+
+    // ORDER among the rankable. A pin already narrowed the set to that one
+    // worker (deterministic override — never re-ranked). Unpinned: the
+    // caller's first-person selector runs on every non-empty set
+    // (docs/doctrine/first-person-worker-routing.md). The selector orders;
+    // named refusals sit beside it: no worker it will hire, an id outside the
+    // set, or a throw is `worker_selection_required` — never the first
+    // candidate in discovery order. With no selector, a single candidate is
+    // hired (the stated trust in the relay's set), and more than one with a
+    // priced one among them refuses.
+    let chosen: (typeof rankable)[number] | undefined;
+    if (params.targetWorkerId != null || rankable.length === 0) {
+      chosen = rankable[0];
+    } else if (params.selectWorker != null) {
+      let chosenId: string | null;
+      try {
+        chosenId = await params.selectWorker(
+          rankable.map((r) => ({
+            motebit_id: r.a.motebit_id,
+            ...(r.price.kind === "priced" ? { unitCost: r.price.unitCost } : {}),
+            ...(r.a.bonded === true ? { bonded: true } : {}),
+          })),
+        );
+      } catch (err: unknown) {
+        return fail(
+          "worker_selection_required",
+          `The worker selector failed for "${capability}" (${err instanceof Error ? err.message : String(err)}) — pin a worker to hire. Nothing was sent.`,
+        );
+      }
+      chosen = chosenId != null ? rankable.find((r) => r.a.motebit_id === chosenId) : undefined;
+      if (chosen == null) {
+        return fail(
+          "worker_selection_required",
+          `No worker was selected for "${capability}" among ${rankable.length} candidate(s) — pin a worker to hire. Nothing was sent.`,
+        );
+      }
+    } else if (rankable.length === 1) {
+      chosen = rankable[0];
+    } else if (rankable.some((r) => r.price.kind === "priced")) {
+      return fail(
+        "worker_selection_required",
+        `${rankable.length} workers advertise "${capability}" and no selector ranks them — pin a worker to hire. Nothing was sent.`,
+      );
+    } else {
+      chosen = rankable[0];
+    }
+    // A free winner moves no money on this path: `no_routing`, which the
+    // unpinned doors degrade to relay mode (nothing paid here).
+    if (chosen != null && chosen.price.kind === "free") {
+      return fail(
+        "no_routing",
+        `The worker chosen for "${capability}" charges nothing — no P2P payment to make.`,
+      );
+    }
+    const candidate = chosen?.a;
+    if (chosen != null && chosen.price.kind === "priced") rankedUnitCost = chosen.price.unitCost;
     if (candidate?.settlement_address == null) {
       if (droppedUnbindable > 0) {
         return fail(
@@ -1956,6 +2182,10 @@ export async function resolveP2pPaymentRequest(
     }
     return fail("network_unreachable", err instanceof Error ? err.message : String(err));
   }
+  if (rankedUnitCost == null) {
+    return fail("worker_not_payable", `The selected worker has no price for "${capability}".`);
+  }
+  const rankedMicro = toMicro(rankedUnitCost);
 
   // 3. Build the atomic payment's legs. Two fee models, selected by whether the
   //    worker lives on THIS relay (local) or a direct peer (federated):
@@ -1968,7 +2198,6 @@ export async function resolveP2pPaymentRequest(
   //        exactly the `deriveSolanaAddress` the origin recomputes when it
   //        validates the forward, so the two cannot disagree. Priced from
   //        discovery (the origin cannot serve a remote /listing).
-  let paymentRequest: SovereignP2pPaymentRequest;
   if (worker.sourceRelayPublicKey != null) {
     let executorTreasuryAddress: string;
     try {
@@ -1979,9 +2208,8 @@ export async function resolveP2pPaymentRequest(
         `Invalid peer relay public key in discovery: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    const priced =
-      (worker.pricing ?? []).find((p) => p.capability === capability) ?? (worker.pricing ?? [])[0];
-    if (priced?.unit_cost == null || priced.unit_cost <= 0) {
+    const priced = exactPrice(worker.pricing, capability);
+    if (priced.kind !== "priced") {
       return fail("worker_not_payable", `Remote worker has no positive price for "${capability}".`);
     }
     // Each hop's rate from THAT hop's signed metadata (relay-federation-v1
@@ -2011,16 +2239,33 @@ export async function resolveP2pPaymentRequest(
       ...(params.signal != null ? { signal: params.signal } : {}),
     });
     if (!executor.ok) return executor;
-    const budgetMicro = toMicro(priced.unit_cost);
+    // The fee legs are computed here from the two capped signed rates; the
+    // budget is the price the worker was ranked on.
+    const budgetMicro = toMicro(priced.unitCost);
     const split = computeFederatedFeeSplit(budgetMicro, origin.feeRate, executor.feeRate);
-    paymentRequest = {
-      workerAddress: worker.settlement_address,
-      amountMicro: split.workerNetMicro,
-      treasuryAddress,
-      feeAmountMicro: split.originFeeMicro,
-      executorTreasuryAddress,
-      executorFeeAmountMicro: split.executorFeeMicro,
-    };
+    // EXIT 3 of 3 (federated): ceiling, then bind.
+    return pricedExit(
+      params,
+      {
+        paymentRequest: {
+          workerAddress: worker.settlement_address,
+          amountMicro: split.workerNetMicro,
+          treasuryAddress,
+          feeAmountMicro: split.originFeeMicro,
+          executorTreasuryAddress,
+          executorFeeAmountMicro: split.executorFeeMicro,
+        },
+        workerMotebitId: worker.motebit_id,
+        workerAddress: worker.settlement_address,
+      },
+      () =>
+        budgetMicro === rankedMicro
+          ? null
+          : fail(
+              "price_mismatch",
+              `The federated budget ${budgetMicro} micro is not the ranked price ${rankedMicro} micro — nothing was sent.`,
+            ),
+    );
   } else {
     // 3a. PRE-FLIGHT eligibility BEFORE the irreversible broadcast (single-op
     //     only — a federated worker has no eligibility gate at its forward site).
@@ -2107,21 +2352,50 @@ export async function resolveP2pPaymentRequest(
       );
     }
 
-    // Prefer the relay's canonical amounts from the pre-flight — pay EXACTLY
-    // what the submission gate validates, with no client-side unit math. The
-    // separate listing read (3c) is the fallback for an older relay that didn't
-    // return them.
+    // The relay's canonical amounts from the pre-flight are the SAME figures
+    // the submission gate validates. They are paid only when they are the
+    // price the worker was ranked on and the fee the protocol formula gives
+    // at the relay's signed (capped) rate. The separate listing read (3c) is
+    // the fallback for an older relay that didn't return them.
     if (preflightAmountMicro != null && preflightAmountMicro > 0 && preflightFeeMicro != null) {
-      return withSubmitCredential(params, {
-        paymentRequest: {
+      const amountMicro = preflightAmountMicro;
+      const feeMicro = preflightFeeMicro;
+      // EXIT 1 of 3 (pre-flight fast path): ceiling, then bind.
+      return pricedExit(
+        params,
+        {
+          paymentRequest: {
+            workerAddress: worker.settlement_address,
+            amountMicro,
+            treasuryAddress,
+            feeAmountMicro: feeMicro,
+          },
+          workerMotebitId: worker.motebit_id,
           workerAddress: worker.settlement_address,
-          amountMicro: preflightAmountMicro,
-          treasuryAddress,
-          feeAmountMicro: preflightFeeMicro,
         },
-        workerMotebitId: worker.motebit_id,
-        workerAddress: worker.settlement_address,
-      });
+        async () => {
+          if (amountMicro !== rankedMicro) {
+            return fail(
+              "price_mismatch",
+              `The relay asked ${amountMicro} micro for "${capability}", not the ranked price ${rankedMicro} micro — nothing was sent.`,
+            );
+          }
+          const signedRate = await fetchSignedRelayFeeRate({
+            relayUrl: syncUrl,
+            expectedKeyHex: params.relayPublicKeyHex,
+            ...(params.signal != null ? { signal: params.signal } : {}),
+          });
+          if (!signedRate.ok) return signedRate;
+          const expectedFee = computeP2pFeeMicro(amountMicro, signedRate.feeRate);
+          if (feeMicro !== expectedFee) {
+            return fail(
+              "price_mismatch",
+              `The relay asked a fee of ${feeMicro} micro, not ${expectedFee} micro at its signed rate — nothing was sent.`,
+            );
+          }
+          return null;
+        },
+      );
     }
 
     // 3b. The relay's declared fee rate, from metadata signed by the PINNED
@@ -2152,15 +2426,17 @@ export async function resolveP2pPaymentRequest(
           error: classifyRelayError(resp.status, text, resp.headers.get("Retry-After")),
         };
       }
-      const data = (await resp.json()) as {
-        pricing?: Array<{ capability?: string; unit_cost?: number }>;
-      };
-      const entry =
-        (data.pricing ?? []).find((p) => p.capability === capability) ?? (data.pricing ?? [])[0];
-      if (entry?.unit_cost == null || entry.unit_cost <= 0) {
-        return fail("worker_not_payable", `Worker has no positive price for "${capability}".`);
+      const data = (await resp.json()) as { pricing?: unknown };
+      // The listing's entry for the EXACT capability, or nothing: another
+      // capability's entry is never this price.
+      const entry = exactPrice(data.pricing, capability);
+      if (entry.kind !== "priced") {
+        return fail(
+          "price_mismatch",
+          `The worker's listing has no positive price for exactly "${capability}" — nothing was sent.`,
+        );
       }
-      unitCost = entry.unit_cost;
+      unitCost = entry.unitCost;
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") {
         return fail("timeout", "Aborted during pricing");
@@ -2168,21 +2444,61 @@ export async function resolveP2pPaymentRequest(
       return fail("network_unreachable", err instanceof Error ? err.message : String(err));
     }
     // Worker net = unit_cost; fee = computeP2pFeeMicro (the SAME primitive the
-    // relay validator uses, at the relay's signed declared rate). Pinned treasury.
+    // relay validator uses, at the relay's signed capped rate). Pinned treasury.
     const amountMicro = toMicro(unitCost);
-    paymentRequest = {
-      workerAddress: worker.settlement_address,
-      amountMicro,
-      treasuryAddress,
-      feeAmountMicro: computeP2pFeeMicro(amountMicro, declared.feeRate),
-    };
+    // EXIT 2 of 3 (listing path): ceiling, then bind.
+    return pricedExit(
+      params,
+      {
+        paymentRequest: {
+          workerAddress: worker.settlement_address,
+          amountMicro,
+          treasuryAddress,
+          feeAmountMicro: computeP2pFeeMicro(amountMicro, declared.feeRate),
+        },
+        workerMotebitId: worker.motebit_id,
+        workerAddress: worker.settlement_address,
+      },
+      () =>
+        amountMicro === rankedMicro
+          ? null
+          : fail(
+              "price_mismatch",
+              `The worker's listing asks ${amountMicro} micro for "${capability}", not the ranked price ${rankedMicro} micro — nothing was sent.`,
+            ),
+    );
   }
+}
 
-  return withSubmitCredential(params, {
-    paymentRequest,
-    workerMotebitId: worker.motebit_id,
-    workerAddress: worker.settlement_address,
-  });
+/**
+ * Every priced exit of the resolver passes through here, in this order:
+ *
+ *   1. the spend ceiling (`checkResolvedPaymentAgainstCeiling`) — an
+ *      over-ceiling resolution is `budget_exceeded`, whatever else is wrong
+ *      with it;
+ *   2. the binds (`bind`) — the amount is the ranked price and the fee is the
+ *      protocol formula at the signed rate, else `price_mismatch`;
+ *   3. the `task:submit` credential.
+ */
+async function pricedExit(
+  params: ResolveP2pPaymentRequestParams,
+  priced: {
+    paymentRequest: SovereignP2pPaymentRequest;
+    workerMotebitId: string;
+    workerAddress: string;
+  },
+  bind: () =>
+    | Promise<{ ok: false; error: DelegationError } | null>
+    | { ok: false; error: DelegationError }
+    | null,
+): Promise<ResolveP2pPaymentRequestResult> {
+  if (params.maxTotalMicro != null) {
+    const ceiling = checkResolvedPaymentAgainstCeiling(priced.paymentRequest, params.maxTotalMicro);
+    if (!ceiling.ok) return fail("budget_exceeded", ceiling.message);
+  }
+  const bound = await bind();
+  if (bound != null) return bound;
+  return withSubmitCredential(params, priced);
 }
 
 /**
@@ -2225,7 +2541,8 @@ async function withSubmitCredential(
  *   list it through the same peer, at the same address, at a price that is
  *   exactly this payment's budget.
  *
- * A refusal is `p2p_ineligible`: nothing was broadcast. This mirrors only the
+ * A refusal is `p2p_ineligible` (a changed price or fee: `price_mismatch`):
+ * nothing was broadcast. This mirrors only the
  * gates readable from existing endpoints; the relay may still refuse after the
  * broadcast for a reason no pre-flight sees (docs/proposals/admission-before-broadcast-m3.md).
  */
@@ -2240,6 +2557,10 @@ async function recheckP2pPreflight(
   const request = resolved.paymentRequest;
   const refuse = (why: string) =>
     fail("p2p_ineligible", `Pre-broadcast re-check: ${why} — nothing was sent.`);
+  // A price or fee that moved since pricing is a mismatch, never an
+  // eligibility verdict — and never a reason to degrade to relay mode.
+  const priceChanged = (why: string) =>
+    fail("price_mismatch", `Pre-broadcast re-check: ${why} — nothing was sent.`);
   try {
     if (request.executorTreasuryAddress == null) {
       const eligToken = await params.authToken("market:listing");
@@ -2271,7 +2592,7 @@ async function recheckP2pPreflight(
         (data.expected_amount_micro !== request.amountMicro ||
           data.expected_fee_micro !== request.feeAmountMicro)
       ) {
-        return refuse("the relay's expected amounts changed");
+        return priceChanged("the relay's expected amounts changed");
       }
       return { ok: true };
     }
@@ -2298,13 +2619,11 @@ async function recheckP2pPreflight(
     if (listed.settlement_address !== resolved.workerAddress) {
       return refuse("the worker's settlement address changed");
     }
-    const priced =
-      (listed.pricing ?? []).find((p) => p.capability === params.capability) ??
-      (listed.pricing ?? [])[0];
+    const priced = exactPrice(listed.pricing, params.capability);
     const budgetMicro =
       request.amountMicro + request.feeAmountMicro + (request.executorFeeAmountMicro ?? 0);
-    if (priced?.unit_cost == null || toMicro(priced.unit_cost) !== budgetMicro) {
-      return refuse("the worker's price changed");
+    if (priced.kind !== "priced" || toMicro(priced.unitCost) !== budgetMicro) {
+      return priceChanged("the worker's price changed");
     }
     return { ok: true };
   } catch (err: unknown) {
@@ -2318,11 +2637,11 @@ async function recheckP2pPreflight(
 }
 
 /**
- * The resolved-payment side of a spend ceiling, shared by the live pre-broadcast
- * check (`resolveAndSubmitP2pDelegation` 3b) and the granted dry-run quote
- * (`MotebitRuntime.executeGrantedDelegation`), so the quote and the pay cannot
- * drift. Called only when a ceiling is set; the ceiling itself is validated by
- * the caller before anything is requested.
+ * The resolved-payment side of a spend ceiling, run by the resolver at each
+ * priced exit (`pricedExit`), which the live path and the granted dry-run
+ * quote share, so the quote and the pay cannot drift. Called only when a
+ * ceiling is set; the ceiling itself is validated before anything is
+ * requested.
  *
  * Every leg (worker, origin fee, executor fee when present) must be a
  * non-negative safe integer of micro-units, or the payment refuses: the legs
@@ -2371,17 +2690,10 @@ export async function resolveAndSubmitP2pDelegation(
   // 0. A ceiling that is present must be a non-negative safe integer, checked
   //    before discovery, the paid-intent interlock, pricing, signing or any
   //    request. A malformed one (NaN, Infinity, negative, fractional) refuses;
-  //    it never degrades to "no ceiling" (`x > NaN` is false). Same predicate
-  //    and code as `MotebitRuntime.executeGrantedDelegation`.
-  if (
-    params.maxTotalMicro != null &&
-    !(Number.isSafeInteger(params.maxTotalMicro) && params.maxTotalMicro >= 0)
-  ) {
-    return fail(
-      "budget_exceeded",
-      `The budget ceiling ${String(params.maxTotalMicro)} micro is not a non-negative whole number of micro-units — refused before anything was requested; nothing was sent.`,
-    );
-  }
+  //    it never degrades to "no ceiling" (`x > NaN` is false). The one
+  //    predicate the resolver applies too (`malformedCeiling`).
+  const badCeiling = malformedCeiling(params.maxTotalMicro);
+  if (badCeiling != null) return badCeiling;
   if (params.buildP2pPayment == null) {
     return fail(
       "no_sovereign_rail",
@@ -2398,7 +2710,13 @@ export async function resolveAndSubmitP2pDelegation(
     relayPublicKeyHex: params.relayPublicKeyHex,
     ...(params.targetWorkerId != null ? { targetWorkerId: params.targetWorkerId } : {}),
     ...(params.selectWorker != null ? { selectWorker: params.selectWorker } : {}),
+    ...(params.isWorkerBlocked != null ? { isWorkerBlocked: params.isWorkerBlocked } : {}),
     ...(params.acknowledgeNoHistoryRisk === true ? { acknowledgeNoHistoryRisk: true } : {}),
+    // 3b. The budget ceiling runs INSIDE the resolver, at each priced exit
+    //     and before the price binds — one placement shared with the dry-run
+    //     quote.
+    ...(params.maxTotalMicro != null ? { maxTotalMicro: params.maxTotalMicro } : {}),
+    logger: params.logger,
     ...(params.signal ? { signal: params.signal } : {}),
   });
   if (!resolved.ok) return { ok: false, error: resolved.error };
@@ -2441,18 +2759,6 @@ export async function resolveAndSubmitP2pDelegation(
         },
       };
     }
-  }
-
-  // 3b. Budget ceiling — enforced on the RESOLVED total (worker + all fee
-  //     legs), before any irreversible broadcast. The relay's price is the
-  //     truth being checked, so client-side listing math can't under-guard.
-  //     Each leg is checked too (one helper, shared with the dry-run quote).
-  if (params.maxTotalMicro != null) {
-    const ceiling = checkResolvedPaymentAgainstCeiling(
-      resolved.paymentRequest,
-      params.maxTotalMicro,
-    );
-    if (!ceiling.ok) return fail("budget_exceeded", ceiling.message);
   }
 
   // 3c. Admission, as far as the client can secure it (M3a), immediately
@@ -2654,6 +2960,9 @@ export async function resolveAndSubmitP2pDelegation(
           }
         }
       }
+      // The payment may have moved: it is committed, so the hire's
+      // transcript is minted (awaited; never fails the hire).
+      await commitPayment(params);
       params.logger.warn("delegation.p2p_payment_status_unknown", {
         workerMotebitId: resolved.workerMotebitId,
         capability: params.capability,
@@ -2696,6 +3005,12 @@ export async function resolveAndSubmitP2pDelegation(
       error: errMessage,
     });
   }
+
+  // 4-bis. The payment is committed (the builder returned, or the chain says
+  //        this hire's transaction landed). Only now — after the send, never
+  //        before or during it — is the hire's transcript minted; the result
+  //        awaits it, and a mint failure never fails or alters the hire.
+  await commitPayment(params);
 
   // 4a. The builder returned. Its proof must be one of the transactions it
   //     reported (and recorded) before sending. Any OTHER transaction it
@@ -2837,6 +3152,25 @@ export async function resolveAndSubmitP2pDelegation(
     );
   }
   return withExtraPayments(submitted, extraPayments, extrasDurable && owedDurable);
+}
+
+/**
+ * The transcript signing rule's one call site
+ * (docs/doctrine/routing-decision-transcript.md): called when the builder
+ * returned, or threw and the confirm verdict is not `absent`. Never on a stop
+ * before the builder ran, a meter denial, a rail refusal, or
+ * `payment_broadcast_failed`. Awaited; a throw is logged and swallowed — the
+ * transcript is evidence, never authority.
+ */
+async function commitPayment(params: ResolveAndSubmitP2pDelegationParams): Promise<void> {
+  if (params.onPaymentCommitted == null) return;
+  try {
+    await params.onPaymentCommitted();
+  } catch (err: unknown) {
+    params.logger.warn("routing.transcript_mint_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /**
@@ -3211,6 +3545,15 @@ export interface SelectDelegationParams {
    */
   targetWorkerId?: string;
   /**
+   * The first-person selection for an UNPINNED P2P hire (D1): the selector
+   * and the payment-committed hook that mints its transcript. Absent ⇒ a
+   * single candidate is hired and more than one, one priced, refuses
+   * (`worker_selection_required`).
+   */
+  selection?: HireSelection;
+  /** The owner's block, asked for a PINNED worker before any network read. */
+  isWorkerBlocked?: IsWorkerBlocked;
+  /**
    * The relay's pinned Ed25519 public key (hex). With `buildP2pPayment`, enables
    * the P2P path (treasury derived from this key). Absent → relay-mode.
    */
@@ -3292,6 +3635,15 @@ export async function selectAndRunDelegation(
       prompt: params.prompt,
       capability,
       ...(params.targetWorkerId != null ? { targetWorkerId: params.targetWorkerId } : {}),
+      ...(params.targetWorkerId == null && params.selection != null
+        ? {
+            selectWorker: params.selection.selectWorker,
+            ...(params.selection.onPaymentCommitted != null
+              ? { onPaymentCommitted: params.selection.onPaymentCommitted }
+              : {}),
+          }
+        : {}),
+      ...(params.isWorkerBlocked != null ? { isWorkerBlocked: params.isWorkerBlocked } : {}),
       relayPublicKeyHex: params.relayPublicKey,
       buildP2pPayment: params.buildP2pPayment,
       ...(params.confirmP2pPayment != null ? { confirmP2pPayment: params.confirmP2pPayment } : {}),
@@ -3315,7 +3667,10 @@ export async function selectAndRunDelegation(
     // said the pair is ineligible. Any other code may follow a broadcast →
     // surface verbatim so a relay-custody re-submit can't double-charge. This
     // allow-list is the ONE guard: every code that can follow a broadcast
-    // (#885's included) is outside it by construction.
+    // (#885's included) is outside it by construction. So are the named
+    // refusals of the selection (`worker_selection_required`,
+    // `worker_blocked`) and of the price (`price_mismatch`,
+    // `relay_fee_rate_above_cap`): a refused paid hire is not a free task.
     if (
       p2p.error.code !== "no_routing" &&
       p2p.error.code !== "worker_not_payable" &&

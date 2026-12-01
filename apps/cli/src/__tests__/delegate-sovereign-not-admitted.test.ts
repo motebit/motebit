@@ -72,6 +72,7 @@ async function runDelegate(): Promise<unknown> {
   const config = {
     positionals: ["delegate", "research", "X"],
     sovereign: true,
+    target: WORKER,
     capability: "web_search",
     payNewAgents: true,
   } as unknown as CliConfig;

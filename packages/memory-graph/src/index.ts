@@ -1183,16 +1183,18 @@ export class MemoryGraph {
   }
 
   /**
-   * Erase a memory — physically remove the node row and any edges that
-   * reference it. Decision 7 of `docs/doctrine/retention-policy.md`:
-   * `mutable_pruning` deletion certificates attest "bytes are
-   * unrecoverable," so the underlying storage operation is erase, not
-   * tombstone. Receivers of the cert can rely on the byte-level claim.
+   * Erase a memory — delete the node row and any edges that reference
+   * it. Decision 7 of `docs/doctrine/retention-policy.md`:
+   * `mutable_pruning` deletion certificates attest that the erase
+   * operation ran, so the underlying storage operation is erase, not
+   * tombstone. The cert makes no byte-level claim: deleted bytes can
+   * remain in SQLite free pages and the WAL, and in backups, replicas
+   * and synced copies (doctrine § "What a deletion certificate attests").
    *
    * The `MemoryDeleted` event is appended after erasure as the audit
    * trail. Events are append-only (`append_only_horizon` shape) and
    * survive node erasure by design — the event log records the act of
-   * deletion; the node's bytes are gone.
+   * deletion; the node is no longer in the store's tables.
    *
    * Storage-level `tombstoneNode` remains available on the adapter for
    * any future caller that wants soft-delete semantics, but every

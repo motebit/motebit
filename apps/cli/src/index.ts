@@ -169,6 +169,7 @@ import { replGrantRelayUrls, SessionRelays } from "./subcommands/grant.js";
 import { formatMs, formatTimeAgo } from "./utils.js";
 import { VoiceController } from "./voice.js";
 import { sanitizeRelayText } from "@motebit/sync-engine";
+import { databaseOpenFailureText } from "./database-open.js";
 
 // --- Re-exports for tests and external consumers ---
 export {
@@ -1255,6 +1256,13 @@ main().catch((err: unknown) => {
     err instanceof IdentityBootstrapRefusedError
   ) {
     console.error(`Error: ${sanitizeRelayText(err.message)}`);
+    process.exit(1);
+  }
+  // A database the CLI refused to open (fail closed, never a sql.js
+  // fallback on the shared file): the typed error carries cause + recovery.
+  const dbRefusal = databaseOpenFailureText(err);
+  if (dbRefusal !== null) {
+    console.error(dbRefusal);
     process.exit(1);
   }
   console.error("Fatal error:", err);

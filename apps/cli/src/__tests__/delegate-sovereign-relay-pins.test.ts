@@ -116,8 +116,9 @@ const FEE_MICRO = 13_158;
  * A fake relay offering a priced, P2P-payable worker.
  *
  * `current` (the default) answers the payment pre-flight the way the relay
- * service does today — WITH the amounts to pay — so the client pays without
- * reading any signed relay document. `older` answers without the amounts (a
+ * service does today — WITH the amounts to pay — so the client pays those
+ * amounts once they are the ranked price and the fee at the relay's signed
+ * rate (one signed-document read). `older` answers without the amounts (a
  * relay from before the pre-flight carried them): the client then reads the
  * signed fee rate and the listing. `p2p-eligibility-fixture-shape.test.ts`
  * pins the current shape to the real handler.
@@ -163,6 +164,7 @@ async function delegateSovereign(): Promise<unknown> {
   const config = {
     positionals: ["delegate", "research", "X"],
     sovereign: true,
+    target: WORKER,
     capability: "web_search",
     payNewAgents: true,
   } as unknown as CliConfig;
@@ -209,10 +211,10 @@ describe("delegate --sovereign and the per-relay key", () => {
       feeAmountMicro: FEE_MICRO,
       treasuryAddress: await treasuryOf(relay.identity.hex),
     });
-    // The current pre-flight carries the amounts, so no signed relay document
-    // is read on the way to the payment: the key is the only thing that
-    // decides whose treasury is paid.
-    expect(relay.count(METADATA_PATH)).toBe(0);
+    // The current pre-flight carries the amounts, and the client binds its fee
+    // to the relay's signed (capped) rate: exactly one signed-document read,
+    // verified under THIS relay's recorded key.
+    expect(relay.count(METADATA_PATH)).toBe(1);
   });
 
   it("control (older relay: the pre-flight carries no amounts): the payment is built from the signed fee rate and the listing", async () => {

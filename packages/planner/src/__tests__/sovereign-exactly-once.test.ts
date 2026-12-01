@@ -118,7 +118,7 @@ function stubNetwork(workers: Record<string, WorkerBehavior>, world: World): voi
               endpoint_url: w.url,
               pay_to_address: w.addr,
               pricing: [
-                { capability: "web_search", unit_cost: 250_000, currency: "USD", per: "task" },
+                { capability: "web_search", unit_cost: 0.25, currency: "USD", per: "task" },
               ],
               is_online: true,
             })),
@@ -256,6 +256,8 @@ function adapterWith(
     mintAudienceToken: vi.fn().mockResolvedValue({ token: "tok" }),
     verifyReceipt: vi.fn().mockResolvedValue(true),
     hexToBytes: vi.fn().mockReturnValue(new Uint8Array(32)),
+    // A 0 fee rate: no fee leg, so these tests count only the worker leg.
+    relayFee: async () => ({ treasuryAddress: "TreasuryAddr", feeRate: 0 }),
     hash: vi.fn().mockResolvedValue("h"),
     sleep: () => Promise.resolve(),
     ...extra,
