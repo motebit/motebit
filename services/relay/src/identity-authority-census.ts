@@ -238,8 +238,16 @@ export interface Q7 {
   backfill_registry_holders: number;
   /** The operator's first-party ids still holder-less — the pass condition. */
   first_party_holderless: string[];
-  /** Deploy proceeds only when no first-party id remains holder-less. */
+  /**
+   * Whether the operator's first-party list (`MOTEBIT_FIRST_PARTY_IDENTITIES`)
+   * names any id. An empty list cannot show that no first-party id is
+   * holder-less, so it FAILS the gate rather than passing vacuously.
+   */
+  first_party_list_configured: boolean;
+  /** Deploy proceeds only when the list is configured and no listed id remains holder-less. */
   pass: boolean;
+  /** Why `pass` is false, when it is. */
+  failure: "first-party list not configured" | "first-party ids holder-less" | null;
 }
 
 /**
@@ -851,7 +859,14 @@ export async function measureIdentityAuthority(
       first_row_not_genesis: listIds(firstRowNotGenesis),
       backfill_registry_holders: backfillHolders,
       first_party_holderless: firstPartyHolderless,
-      pass: firstPartyHolderless.length === 0,
+      first_party_list_configured: firstParty.size > 0,
+      pass: firstParty.size > 0 && firstPartyHolderless.length === 0,
+      failure:
+        firstParty.size === 0
+          ? "first-party list not configured"
+          : firstPartyHolderless.length > 0
+            ? "first-party ids holder-less"
+            : null,
     },
     q1_planted_device_rows: {
       count: q1.length,

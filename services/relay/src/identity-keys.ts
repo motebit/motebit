@@ -530,6 +530,13 @@ export function guardianEvidencePossible(db: DatabaseDriver, motebitId: string):
  * writing): no holder, no recorded chain, no device row. A legacy id that
  * passes gets a holder from that same request, so its guardian becomes
  * provable (`guardianEvidencePossible`) — the register door must not refuse it.
+ *
+ * It does NOT model the E-op ALLOWANCE (a listed legacy first-party id that
+ * already has device rows on the listed key): for such an id it answers
+ * false, so a guardian named in the same operator registration is refused
+ * (`GUARDIAN_REQUIRES_SOVEREIGN_IDENTITY`). That is fail-closed — the
+ * operator registers once (recording E-op), then sets the guardian in a
+ * second request, when the id has a holder.
  */
 export function operatorServiceKeyWouldRecord(db: DatabaseDriver, motebitId: string): boolean {
   if (holderKeyOf(db, motebitId) !== null) return false;

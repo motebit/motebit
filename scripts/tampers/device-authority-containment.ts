@@ -1,7 +1,8 @@
 /**
  * Tamper checks for device-authority containment, increment 1 (design
- * device-authority-containment-2026-11-30 rev 4.2, §6: 19 tampers, plus one
- * for a sibling reader found while building — federated discovery).
+ * device-authority-containment-2026-11-30 rev 4.2, §6: 19 tampers; #20 for federated discovery,
+ * a sibling reader found while building; #21–26 for the rules the first cold
+ * review's tampers left green).
  *
  * Sites:
  *   - the verifier's key class (services/relay/src/auth.ts) and the route
@@ -33,6 +34,10 @@ const AGENTS = "services/relay/src/agents.ts";
 const SWEEP = "services/relay/src/sweep.ts";
 const KEYS = "services/relay/src/identity-keys.ts";
 const DISCOVERY = "services/relay/src/discovery.ts";
+const FED_CALLBACKS = "services/relay/src/federation-callbacks.ts";
+const CENSUS = "services/relay/src/identity-authority-census.ts";
+const R2_TEST = "src/__tests__/device-authority-containment-r2.test.ts";
+const R2 = "device-authority containment r2:";
 
 const TEST = "src/__tests__/device-authority-containment.test.ts";
 const X402_TEST = "src/__tests__/device-authority-x402.test.ts";
@@ -58,6 +63,12 @@ const RED = {
   admission: `${DEST} local P2P admission refuses a proof paid to a device-written settlement_address`,
   binding: `${DEST} the payer binding serves {} for an unbound address and the address for a bound one`,
   discovery: `${DEST} federated discovery serves a peer no device-written settlement_address`,
+  executor: `${R2} the executor relay's admission a device-written settlement_address is not admitted as the worker's; the honest proof to derive(holder) is`,
+  unsetPriced: `${R2} an unset key class without the operator mark is refused a priced submission on a relay with no master token configured is refused before any task`,
+  unsetHandler: `${R2} an unset key class without the operator mark is refused the ID handlers' check refuses an unset class with no operator mark, and passes only the operator or the identity class`,
+  exactKey: `${R2} the E-op allowance and pairing provenance the E-op allowance records only the exact listed key — a registration naming another key M is refused`,
+  pairKey: `${R2} the E-op allowance and pairing provenance pairing provenance requires the row's key to be the key the pairing carried — a rewritten paired row blocks E-sov`,
+  q7Unset: `${R2} census Q7 an unset first-party list fails the gate — it never passes vacuously`,
   chain: `${ESTABLISH} E-sov does not record K when a chain exists`,
   unpaired: `${ESTABLISH} E-sov does not record K when any D≠K row is unpaired`,
   eopEquals: `${ESTABLISH} the E-op allowance records only for a listed, non-sovereign id whose device keys all equal the listed key`,
@@ -227,6 +238,74 @@ const TAMPERS: TamperEntry[] = [
       to: "      const servedAddress = localAgent.settlement_address;",
     },
   ]),
+
+  // The first cold review's GREEN tampers, each now pinned by a test.
+  relay(
+    "21. the executor relay admits the raw settlement_address",
+    RED.executor,
+    [
+      {
+        file: FED_CALLBACKS,
+        from: "    const honoured = honouredSettlementAddress(moteDb.db, workerId);",
+        to: '    const honoured = (moteDb.db.prepare("SELECT settlement_address FROM agent_registry WHERE motebit_id = ?").get(workerId) as { settlement_address: string | null } | undefined)?.settlement_address ?? null;',
+      },
+    ],
+    R2_TEST,
+  ),
+  relay(
+    "22. priced submission: an unset class passes without the operator mark",
+    RED.unsetPriced,
+    [
+      {
+        file: TASKS,
+        from: '      if (!(keyClass === "identity" || (keyClass == null && operator))) {',
+        to: '      if (!(keyClass === "identity" || keyClass == null || operator)) {',
+      },
+    ],
+    R2_TEST,
+  ),
+  relay(
+    "23. ID handlers: an unset class passes without the operator mark",
+    RED.unsetHandler,
+    [
+      {
+        file: KEY_CLASS,
+        from: "  if (c.get(CALLER_KEY_CLASS) == null && c.get(OPERATOR_PRESENTED) === true) return;",
+        to: "  if (c.get(CALLER_KEY_CLASS) == null) return;",
+      },
+    ],
+    R2_TEST,
+  ),
+  relay(
+    "24. the E-op allowance records a key other than the listed one",
+    RED.exactKey,
+    [{ file: KEYS, from: "      if (input.publicKey !== listed) return false;\n", to: "" }],
+    R2_TEST,
+  ),
+  relay(
+    "25. pairing provenance drops the key equality",
+    RED.pairKey,
+    [
+      {
+        file: KEYS,
+        from: "  const want = publicKey.toLowerCase();\n  for (const r of rows) {",
+        to: "  if (rows.length > 0) return true;\n  const want = publicKey.toLowerCase();\n  for (const r of rows) {",
+      },
+    ],
+    R2_TEST,
+  ),
+  relay(
+    "26. census Q7 passes on an unset first-party list",
+    RED.q7Unset,
+    [
+      {
+        file: CENSUS,
+        from: "      pass: firstParty.size > 0 && firstPartyHolderless.length === 0,",
+        to: "      pass: firstPartyHolderless.length === 0,",
+      },
+    ],
+    R2_TEST,
+  ),
 ];
 
 await runTampers(TAMPERS, { root: ROOT });
