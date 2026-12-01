@@ -15,6 +15,7 @@ import { CONFIG_DIR, listConfigBackups, listKeptKeyFiles, loadFullConfig } from 
 import { mkdirOwnerOnly } from "../durable-file.js";
 import { seedBackupPostureOf, seedBackupWording } from "./seed.js";
 import { getDbPath } from "../runtime-factory.js";
+import { checkDatabase } from "../database-open.js";
 import { sanitizeRelayText } from "@motebit/sync-engine";
 import { normalizeRelayUrl } from "../sync-opt-in.js";
 import {
@@ -85,7 +86,9 @@ export async function handleDoctor(): Promise<void> {
     checks.push({ name: "Config dir", ok: false, detail: `Cannot write to ${CONFIG_DIR}` });
   }
 
-  // SQLite driver (sql.js)
+  // SQLite driver: a throwaway file next to the config, never the real
+  // database. A file path never falls back to sql.js, so this fails (with
+  // the typed error's cause and recovery) when better-sqlite3 cannot load.
   try {
     const tmpDbPath = path.join(CONFIG_DIR, ".doctor-test.db");
     const db = await openMotebitDatabase(tmpDbPath);
@@ -518,6 +521,13 @@ export async function handleDoctor(): Promise<void> {
     detail: detectSecureEnclaveAvailability(),
   });
 
+  // The REAL database, opened the way every command opens it. A refused
+  // open (native driver unavailable, open or schema failure) fails doctor
+  // with the cause and the recovery; the reports below, which read it, are
+  // then skipped rather than run on a database that cannot be opened.
+  const dbCheck = await checkDatabase(getDbPath(undefined));
+  checks.push(dbCheck);
+
   // Print results
   printChecks(checks);
   const allOk = checks.every((c) => c.ok);
@@ -526,7 +536,7 @@ export async function handleDoctor(): Promise<void> {
   // and scheduler failures would otherwise only log to stderr. Turns silent
   // "it failed sometime" into "here's which stage failed and when." Opt-in
   // on existing identity — no motebit_id means no DB to read.
-  if (fullCfg.motebit_id != null && fullCfg.motebit_id !== "") {
+  if (dbCheck.ok && fullCfg.motebit_id != null && fullCfg.motebit_id !== "") {
     // Its OWN try/catch, and its own message.
     //
     // Folded into the recent-outcomes block below, a failure here

@@ -654,8 +654,9 @@ describe("MemoryGraph", () => {
   describe("deleteMemory (erase)", () => {
     it("erases the memory node — getNode returns null, never tombstoned", async () => {
       // Decision 7's negative proof: `mutable_pruning` deletion certs
-      // attest "bytes unrecoverable", so the storage operation must be
-      // erase, not tombstone. See docs/doctrine/retention-policy.md.
+      // attest that the erase operation ran, so the storage operation
+      // must be erase, not tombstone (the cert makes no claim that the
+      // bytes are physically unrecoverable). See docs/doctrine/retention-policy.md.
       const node = await graph.formMemory(
         {
           content: "to be deleted",

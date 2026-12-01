@@ -18,6 +18,17 @@ import type {
   OutgoingTransferLookup,
 } from "@motebit/wallet-solana";
 import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "../index.js";
+import { base58Encode, computeP2pFeeMicro, toMicro } from "@motebit/protocol";
+import { hexToBytes } from "@motebit/crypto";
+import {
+  SIGNING_PINNED_HEX,
+  isRelayMetadataUrl,
+  signedRelayMetadataWithFeeRate,
+} from "./helpers/signed-relay-metadata.js";
+
+// The bound relay declares a 0 fee rate in its signed metadata, so the fee
+// leg is 0 and the wallet sees only the worker leg this file counts.
+const ZERO_FEE_METADATA = await signedRelayMetadataWithFeeRate(0);
 
 // Pay-forward is disabled in production (#887 — see sovereign-pay-forward-gate.ts);
 // this file proves the wiring that re-enabling would switch on, so it flips the
@@ -29,8 +40,10 @@ vi.mock("../sovereign-pay-forward-gate.js", async (orig) => ({
 import type { PlanStep } from "@motebit/sdk";
 import { StepStatus, asPlanId } from "@motebit/sdk";
 
-const WORKER = { id: "worker-a", addr: "AddrA", url: "https://a.test/mcp" };
-const OTHER = { id: "worker-b", addr: "AddrB", url: "https://b.test/mcp" };
+// Different prices, so the first-person selector has a decision to make (an
+// exact paid tie hires nobody): worker-a is cheaper.
+const WORKER = { id: "worker-a", addr: "AddrA", url: "https://a.test/mcp", unitCost: 0.25 };
+const OTHER = { id: "worker-b", addr: "AddrB", url: "https://b.test/mcp", unitCost: 0.3 };
 
 function step(): PlanStep {
   return {
@@ -74,7 +87,11 @@ function pendingUntilAborted(signal: AbortSignal | null | undefined): Promise<Re
  * `sessionDelayMs` holds the session handshake back so a test can place the
  * abort BEFORE `motebit_task` goes out.
  */
-function stubNetwork(toolCalls: string[], sessionDelayMs = 0): void {
+function stubNetwork(
+  toolCalls: string[],
+  sessionDelayMs = 0,
+  metadata: Record<string, unknown> = ZERO_FEE_METADATA,
+): void {
   const json = (body: unknown, headers?: Record<string, string>): Response =>
     ({
       ok: true,
@@ -86,6 +103,7 @@ function stubNetwork(toolCalls: string[], sessionDelayMs = 0): void {
   vi.stubGlobal(
     "fetch",
     vi.fn((url: string, init?: RequestInit) => {
+      if (isRelayMetadataUrl(url)) return Promise.resolve(json(metadata));
       if (url.includes("/api/v1/market/candidates")) {
         return Promise.resolve(
           json({
@@ -95,7 +113,7 @@ function stubNetwork(toolCalls: string[], sessionDelayMs = 0): void {
               endpoint_url: w.url,
               pay_to_address: w.addr,
               pricing: [
-                { capability: "web_search", unit_cost: 250_000, currency: "USD", per: "task" },
+                { capability: "web_search", unit_cost: w.unitCost, currency: "USD", per: "task" },
               ],
               is_online: true,
             })),
@@ -183,6 +201,7 @@ describe("#887 runtime pay-forward — confirmation + durable ledger are wired",
       runtime.bindRelay({
         syncUrl: "https://relay.test",
         authToken: async () => "",
+        relayPublicKey: SIGNING_PINNED_HEX,
         tools: false,
         invokeCapability: false,
       });
@@ -212,6 +231,93 @@ describe("#887 runtime pay-forward — confirmation + durable ledger are wired",
       );
       expect(landed).toHaveLength(1);
       expect(adapter.sendUsdc).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+/**
+ * The runtime wires the pay-forward adapter's fee leg (`relayFee`) to the
+ * BOUND relay's signed metadata under its pinned key: the rate is the signed
+ * one (capped), and the treasury derives from the pinned key, never a
+ * fetched value.
+ */
+describe("runtime pay-forward — the fee leg is wired to the pinned relay's signed, capped rate", () => {
+  async function rig(metadata: Record<string, unknown>) {
+    const landed: Array<{ to: string; amount: bigint; sig: string }> = [];
+    const adapter: SolanaRpcAdapter = {
+      ownAddress: "PayerAddr",
+      getUsdcBalance: vi.fn().mockResolvedValue(10_000_000n),
+      getUsdcBalanceOf: vi.fn().mockResolvedValue(0n),
+      getSolBalance: vi.fn().mockResolvedValue(10_000_000n),
+      // Each transfer LANDS and its response is lost; the wallet finds it.
+      sendUsdc: vi.fn((args: SendUsdcArgs) => {
+        const sig = `sig-${landed.length + 1}`;
+        landed.push({ to: args.toAddress, amount: args.microAmount, sig });
+        return Promise.reject(new Error("confirmation timed out"));
+      }),
+      sendUsdcBatch: vi.fn().mockResolvedValue([]),
+      getTransaction: vi.fn().mockResolvedValue({ status: "not_found" }),
+      isReachable: vi.fn().mockResolvedValue(true),
+      findOutgoingTransfer: vi.fn((q: OutgoingTransferQuery): Promise<OutgoingTransferLookup> => {
+        const hits = landed.filter(
+          (l) =>
+            l.to === q.toAddress &&
+            l.amount === q.microAmount &&
+            !(q.excludeSignatures ?? []).includes(l.sig),
+        );
+        return Promise.resolve(
+          hits.length === 1
+            ? { status: "found", signature: hits[0]!.sig }
+            : { status: "not_found" },
+        );
+      }),
+    };
+    const { SolanaWalletRail } = await import("@motebit/wallet-solana");
+    const { generateKeypair } = await import("@motebit/encryption");
+    const runtime = new MotebitRuntime(
+      {
+        motebitId: "delegator",
+        tickRateHz: 0,
+        signingKeys: await generateKeypair(),
+        solanaWallet: new SolanaWalletRail(adapter),
+      },
+      { storage: createInMemoryStorage(), renderer: new NullRenderer() },
+    );
+    stubNetwork([], 0, metadata);
+    runtime.bindRelay({
+      syncUrl: "https://relay.test",
+      authToken: async () => "",
+      relayPublicKey: SIGNING_PINNED_HEX,
+      tools: false,
+      invokeCapability: false,
+    });
+    return { sovereign: runtime.createSovereignDelegationAdapter()!, landed, adapter };
+  }
+
+  it(
+    "a signed rate above the cap refuses before any money moves",
+    { timeout: 10_000 },
+    async () => {
+      const { sovereign, adapter } = await rig(await signedRelayMetadataWithFeeRate(0.06));
+      await expect(sovereign.delegateStep(step(), 30)).rejects.toThrow(/Refused before payment/);
+      expect(adapter.sendUsdc).not.toHaveBeenCalled();
+    },
+  );
+
+  it(
+    "at the signed rate, the fee leg pays the PINNED key's treasury the protocol fee",
+    { timeout: 10_000 },
+    async () => {
+      const { sovereign, landed } = await rig(await signedRelayMetadataWithFeeRate(0.05));
+      await expect(sovereign.delegateStep(step(), 30)).rejects.toThrow();
+      const workerMicro = toMicro(WORKER.unitCost);
+      expect(landed.map((l) => [l.to, l.amount])).toEqual([
+        [WORKER.addr, BigInt(workerMicro)],
+        [
+          base58Encode(hexToBytes(SIGNING_PINNED_HEX)),
+          BigInt(computeP2pFeeMicro(workerMicro, 0.05)),
+        ],
+      ]);
     },
   );
 });

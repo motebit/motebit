@@ -43,7 +43,7 @@ const candidate = (id: string, composite: number) => ({
   composite,
   endpoint_url: `https://${id}.test/mcp`,
   pay_to_address: `${id}-addr`,
-  pricing: [{ capability: "web_search", unit_cost: 500000, currency: "USD", per: "task" }],
+  pricing: [{ capability: "web_search", unit_cost: 0.5, currency: "USD", per: "task" }],
   is_online: true,
 });
 
@@ -112,6 +112,8 @@ function baseConfig(): Omit<SovereignDelegationConfig, "selectWorker"> {
     mintAudienceToken: vi.fn().mockResolvedValue({ token: "mock-token" }),
     verifyReceipt: vi.fn().mockResolvedValue(true),
     hexToBytes: vi.fn().mockReturnValue(new Uint8Array(32)),
+    // A 0 fee rate: no fee leg, so these tests count only the worker leg.
+    relayFee: async () => ({ treasuryAddress: "TreasuryAddr", feeRate: 0 }),
     hash: vi.fn().mockResolvedValue("hash-abc"),
     sleep: () => Promise.resolve(),
   };
@@ -154,7 +156,7 @@ describe("SovereignDelegationAdapter — first-person worker selection", () => {
     const adapter = new SovereignDelegationAdapter({ ...baseConfig(), selectWorker });
     await adapter.delegateStep(makeStep(), 30000);
     expect(selectWorker.mock.calls[0]![1]).toEqual({ capability: "web_search" });
-    expect(selectWorker.mock.calls[0]![0].every((c) => c.unitCost === 500000)).toBe(true);
+    expect(selectWorker.mock.calls[0]![0].every((c) => c.unitCost === 0.5)).toBe(true);
   });
 
   it("never falls back to the relay's order: a selector that chooses nobody pays nobody", async () => {

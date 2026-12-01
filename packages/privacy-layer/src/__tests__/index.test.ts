@@ -230,7 +230,7 @@ describe("PrivacyLayer", () => {
 
       await privacyLayer.deleteMemory(node.node_id, "user_request");
 
-      // Decision 7's negative proof: bytes unrecoverable, not soft-deleted.
+      // Decision 7's negative proof: the row is erased, not soft-deleted.
       const loaded = await storage.getNode(node.node_id);
       expect(loaded).toBeNull();
     });

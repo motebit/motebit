@@ -19,6 +19,7 @@
 
 import { openMotebitDatabase } from "@motebit/persistence";
 import type { TokenAudience } from "@motebit/sdk";
+import { AgentTrustLevel } from "@motebit/sdk";
 import type { MotebitRuntime as MotebitRuntimeInstance } from "@motebit/runtime";
 import type { CliConfig } from "../args.js";
 import { ALL_OPERATOR_TOKEN_SOURCES, operatorTokenFor } from "../relay-operator-token.js";
@@ -491,6 +492,30 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
     budgetMicro = parsed;
   }
 
+  // --sovereign pays a worker from your wallet, so the worker is named, never
+  // found: discovery order (or a mispriced listing) must not choose who is
+  // paid. And a pin overrides ranking, never your block. Both refusals run
+  // BEFORE any key use (`getRelayAuthHeaders`, `loadActiveSigningKey`). The
+  // trust store opened here is the one the paid-intent ledger uses below.
+  let sovereignDb: Awaited<ReturnType<typeof openMotebitDatabase>> | undefined;
+  if (config.sovereign) {
+    if (config.target == null || config.target === "") {
+      console.error(
+        "`delegate --sovereign` pays a worker from your wallet, so it needs `--target <motebit_id>` — find one with `motebit`, then `/discover <capability>`. Nothing was unlocked or sent.",
+      );
+      process.exit(1);
+    }
+    sovereignDb = await openMotebitDatabase(getDbPath(config.dbPath));
+    const trust = await sovereignDb.agentTrustStore.getAgentTrust(motebitId, config.target);
+    if (trust?.trust_level === AgentTrustLevel.Blocked) {
+      sovereignDb.close();
+      console.error(
+        `Worker ${config.target} is blocked in your trust ledger — unblock it first to hire it. Nothing was unlocked or sent.`,
+      );
+      process.exit(1);
+    }
+  }
+
   const relayUrl = getRelayUrl(config);
   const headers = await getRelayAuthHeaders(config, relayUrl, {
     aud: "task:submit",
@@ -548,7 +573,7 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
     // interlock at all: it could re-buy work whose result another session
     // was still owed, and a payment it made whose result never arrived
     // was forgotten the moment the process exited.
-    const ledgerDb = await openMotebitDatabase(getDbPath(config.dbPath));
+    const ledgerDb = sovereignDb ?? (await openMotebitDatabase(getDbPath(config.dbPath)));
     const paidIntentLedger = new PaidIntentLedger(ledgerDb.paidIntentStore, motebitId);
     const mintToken = async (aud?: TokenAudience): Promise<string> => {
       const h = await getRelayAuthHeaders(config, relayUrl, {
@@ -568,6 +593,11 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
       prompt,
       capability,
       ...(targetMotebitId != null ? { targetWorkerId: targetMotebitId } : {}),
+      // Asked again by the payer, before any network read: a block written
+      // between the check above and now still refuses.
+      isWorkerBlocked: async (workerId: string) =>
+        (await ledgerDb.agentTrustStore.getAgentTrust(motebitId, workerId))?.trust_level ===
+        AgentTrustLevel.Blocked,
       relayPublicKeyHex: relayKey.key,
       buildP2pPayment,
       // #885: a builder that throws is not proof nothing moved — the rail's

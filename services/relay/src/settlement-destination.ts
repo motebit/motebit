@@ -10,7 +10,7 @@
  *     derived rung of settlement-authority-binding), or
  *   - HOLDER-WRITTEN: `agent_registry.settlement_address_by_holder = 1`, set
  *     only by an identity-class write (sweep-config, or a register whose
- *     bearer is the holder — migration v62).
+ *     bearer is the holder — migration v63).
  *
  * The one test, at all three places that pay a settlement address:
  *

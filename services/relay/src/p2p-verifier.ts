@@ -201,7 +201,7 @@ interface PendingP2pRow {
   platform_fee: number;
   /** The payee's CURRENT registry `settlement_address` — read only for rows with no admitted address. */
   settlement_address: string | null;
-  /** Whether the identity key wrote `settlement_address` (migration v62). */
+  /** Whether the identity key wrote `settlement_address` (migration v63). */
   settlement_address_by_holder?: number | null;
   /** The payee's registry `public_key` (main's read; the holder key wins — `verificationKeyFor`). */
   public_key: string | null;
