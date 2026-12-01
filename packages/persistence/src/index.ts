@@ -604,8 +604,8 @@ export class SqliteEventStore implements EventStoreAdapter {
   async truncateBeforeHorizon(motebitId: string, horizonTs: number): Promise<number> {
     // `append_only_horizon` whole-prefix truncation per
     // docs/doctrine/retention-policy.md §"Decision 4". Strict less-than
-    // — entries at exactly `horizonTs` survive (the cert claims
-    // unrecoverability of entries BEFORE the horizon).
+    // — entries at exactly `horizonTs` survive (the cert records the
+    // truncation of entries BEFORE the horizon, not physical erasure).
     const info = this.db
       .prepare("DELETE FROM events WHERE motebit_id = ? AND timestamp < ?")
       .run(motebitId, horizonTs);
@@ -843,7 +843,7 @@ export class SqliteMemoryStorage implements MemoryStorageAdapter {
 
   async eraseNode(nodeId: string): Promise<void> {
     // Atomic: erase the node row and every edge referencing it.
-    // mutable_pruning cert (decision 7) attests bytes-unrecoverable.
+    // mutable_pruning cert (decision 7) attests this erase ran, not physical erasure.
     this.db.transaction(() => {
       this.db
         .prepare(`DELETE FROM memory_edges WHERE source_id = ? OR target_id = ?`)

@@ -237,7 +237,7 @@ export class DeleteManager {
       this.signer.privateKey,
     );
 
-    // Erase the memory — bytes unrecoverable per decision 7.
+    // Erase the memory (row removal, not tombstone) per decision 7.
     await this.memoryGraph.deleteMemory(nodeId);
 
     // Audit trail. Events live in append_only_horizon space and survive
