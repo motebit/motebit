@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { createMotebitDatabase, SqliteGrantSpendStore, type MotebitDatabase } from "../index.js";
 import type { GrantSpendCeiling, MoneyAction } from "@motebit/policy";
 
@@ -121,5 +124,62 @@ describe("SqliteGrantSpendStore — persistent blast-radius accumulator", () => 
     expect(denied.allowed).toBe(false);
     expect(denied.denial).toBe("ceiling_absent");
     expect(store.peek("g1")).toBeUndefined();
+  });
+});
+
+describe("SqliteGrantSpendStore.tryConsumeSync — the registry paths' commit (F3-core)", () => {
+  it("commits in-run against the CURRENT row, re-evaluated with the given now", () => {
+    const store = createMotebitDatabase(":memory:").grantSpendStore;
+    const first = store.tryConsumeSync({
+      grant_id: "gs",
+      ceiling: CEILING,
+      action: act(1),
+      nonce: 1,
+      now: T0,
+    });
+    expect(first.allowed).toBe(true);
+    // The same nonce again is a replay: the second call re-read the committed row.
+    const replay = store.tryConsumeSync({
+      grant_id: "gs",
+      ceiling: CEILING,
+      action: act(1),
+      nonce: 1,
+      now: T0 + 1,
+    });
+    expect(replay).toMatchObject({ allowed: false, denial: "replay" });
+    expect(store.peek("gs")?.lifetime_spent_micro).toBe(1 * M);
+    expect(store.peek("gs")?.high_water_nonce).toBe(1);
+  });
+
+  it("two connections on one WAL file: a commit inside the other's open transaction throws SQLITE_BUSY_SNAPSHOT and writes nothing of its own", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "motebit-gs-"));
+    try {
+      const file = path.join(dir, "motebit.db");
+      const a = createMotebitDatabase(file).grantSpendStore;
+      const b = createMotebitDatabase(file).grantSpendStore;
+      const stmt = (a as unknown as { stmtGet: { get(...x: unknown[]): unknown } }).stmtGet;
+      const realGet = stmt.get.bind(stmt);
+      let fired = false;
+      stmt.get = (...x: unknown[]) => {
+        const row = realGet(...x);
+        if (!fired) {
+          fired = true;
+          b.tryConsumeSync({ grant_id: "gw", ceiling: CEILING, action: act(2), nonce: 5, now: T0 });
+        }
+        return row;
+      };
+      let code: unknown;
+      try {
+        a.tryConsumeSync({ grant_id: "gw", ceiling: CEILING, action: act(1), nonce: 6, now: T0 });
+      } catch (err) {
+        code = (err as { code?: unknown }).code;
+      }
+      expect(code).toBe("SQLITE_BUSY_SNAPSHOT");
+      stmt.get = realGet;
+      expect(a.peek("gw")?.lifetime_spent_micro).toBe(2 * M);
+      expect(a.peek("gw")?.high_water_nonce).toBe(5);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
