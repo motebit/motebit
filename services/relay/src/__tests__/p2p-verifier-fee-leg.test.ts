@@ -45,8 +45,12 @@ async function registerWorker(relay: SyncRelay, workerId: string, settlementAddr
     .prepare(
       `INSERT OR REPLACE INTO agent_registry
        (motebit_id, public_key, endpoint_url, capabilities, registered_at,
-        last_heartbeat, expires_at, settlement_address, settlement_modes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        last_heartbeat, expires_at, settlement_address, settlement_modes,
+        settlement_address_by_holder)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      // The worker's identity key wrote this address (device-authority
+      // containment M3: the verifier's registry fallback honours only a
+      // holder-written or derived address).
     )
     .run(
       workerId,
