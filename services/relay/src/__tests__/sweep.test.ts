@@ -9,7 +9,7 @@ import type { SyncRelay } from "../index.js";
 import { generateKeypair, bytesToHex } from "@motebit/encryption";
 import { creditAccount } from "../accounts.js";
 import { startSweepLoop } from "../sweep.js";
-import { AUTH_HEADER, createTestRelay } from "./test-helpers.js";
+import { AUTH_HEADER, createTestRelay, holderWroteSettlementAddresses } from "./test-helpers.js";
 
 async function registerAgent(
   relay: SyncRelay,
@@ -30,6 +30,7 @@ async function registerAgent(
       ...(opts?.sweepThreshold !== undefined ? { sweep_threshold: opts.sweepThreshold } : {}),
     }),
   });
+  holderWroteSettlementAddresses(relay);
 }
 
 describe("Auto-sweep", () => {

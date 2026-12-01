@@ -195,6 +195,16 @@ This table mirrors the closed `TokenAudience` registry in `@motebit/protocol` (`
 
 Implementations MAY define additional audience values for custom endpoints. Custom values SHOULD use a namespaced format (e.g., `custom:my-endpoint`) to avoid collision with canonical values.
 
+### 5.1 — Key class (reference relay)
+
+An audience says WHICH endpoint a token is for; it does not say WHICH KEY may sign it. A token signed by a paired device's own key verifies against that device's row exactly as a token signed by the identity key does, so the reference relay also classifies every route by the class of key it demands (`services/relay/src/key-class.ts`):
+
+- **ID** — the token MUST have verified under the identity's key on file (its holder), compared case-insensitively. A token verified under any other key is refused `403 identity_key_required`; an identity with no key on file is refused `403 no_identity_key_on_file` (the operator path remains). Both refusals are recorded. The ID routes are the money and identity acts: `POST /api/v1/agents/{id}/withdraw`, `POST /api/v1/agents/{id}/checkout`, `POST /api/v1/subscriptions/{id}/cancel` and `/resubscribe`, `PATCH /api/v1/agents/{id}/sweep-config`, `POST /api/v1/agents/{id}/listing`, `POST /api/v1/agents/{id}/revoke`, `POST /api/v1/agents/{id}/revoke-credential`, `POST /api/v1/agents/{id}/migrate/depart`, `DELETE /api/v1/agents/deregister`, `POST /api/v1/agents/{id}/revoke-listing` and `/restore-listing` (operator-only at the handler), and `POST /pairing/{pairingId}/approve`. A PRICED `task:submit` also demands the identity key, checked before any payment is settled; a free one does not.
+- **SIG** — a signed body is the authority; the bearer is checked as DEV: `rotate-key`, `command`, `bond` (POST), `migrate` (POST), approval votes, roster POST.
+- **DEV** — any key the relay verifies (the device row, else the agent-registry fallback): every other route in the table above, `proxy:token` included.
+
+A request whose (method, path) the table does not resolve is classed ID — fail closed. On a `register` (`POST /api/v1/agents/register`, DEV) a token that is not the identity key writes nothing to the settlement and guardian fields (`settlement_address`, `settlement_modes`, `sweep_threshold`, `guardian_public_key`). Classes are a relay policy over this specification's audiences; they change no token's wire format.
+
 ---
 
 ## 6. Token Lifetime

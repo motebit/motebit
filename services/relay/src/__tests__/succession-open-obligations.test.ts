@@ -30,6 +30,7 @@ import {
   JSON_AUTH,
   AUTH_HEADER,
   jsonAuthWithIdempotency,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 
 const CUSTOM_ADDR = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgHkv";
@@ -59,6 +60,7 @@ async function worker(): Promise<{ mid: string; a: KeyPair; oldAddress: string }
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   await relay.app.request(`/api/v1/agents/${motebitId}/listing`, {
     method: "POST",
     headers: JSON_AUTH,

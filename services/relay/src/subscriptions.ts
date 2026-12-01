@@ -36,6 +36,7 @@ import {
 import type { SubscriptionEventAdapter } from "./webhooks/stripe-webhook-adapter.js";
 import type { AuthEvent } from "./auth-events.js";
 import { bindCaller, unwrapBound, type BoundIdentity } from "./identity-binding.js";
+import { requireIdentityClassFor } from "./key-class.js";
 
 const logger = createLogger({ service: "relay", module: "proxy-tokens" });
 
@@ -866,6 +867,7 @@ export function registerProxyTokenRoutes(
       reason: "subscription:cancel",
       audience: "account:checkout",
     });
+    requireIdentityClassFor(c, db, motebitId, recordAuthEvent);
 
     const row = db
       .prepare(
@@ -909,6 +911,7 @@ export function registerProxyTokenRoutes(
       reason: "subscription:resubscribe",
       audience: "account:checkout",
     });
+    requireIdentityClassFor(c, db, motebitId, recordAuthEvent);
 
     const row = db
       .prepare(

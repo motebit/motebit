@@ -69,6 +69,7 @@ export {
   reconcileOpensAt,
 } from "./payout-horizon.js";
 import { RECONCILE_MIN_AGE_MS, reconcileOpensAt } from "./payout-horizon.js";
+import { requireIdentityClassFor } from "./key-class.js";
 
 /** The destination shape the automated payout path serves: Path 0 (Solana base58). */
 const SOLANA_DEST_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -748,6 +749,9 @@ export function registerBudgetRoutes(deps: BudgetDeps): BudgetRoutes {
   app.post("/api/v1/agents/:motebitId/withdraw", async (c) => {
     const motebitId = c.req.param("motebitId");
     requireFirstPerson(c, motebitId, "withdraw");
+    // Money leaves the relay: only the identity key (or the operator) may
+    // ask (device-authority containment, key-class.ts).
+    requireIdentityClassFor(c, moteDb.db, motebitId);
     const correlationId = c.get("correlationId" as never) as string;
 
     // Idempotency key required for financial operations
@@ -1721,6 +1725,7 @@ export function registerBudgetRoutes(deps: BudgetDeps): BudgetRoutes {
 
     const motebitId = c.req.param("motebitId");
     requireFirstPerson(c, motebitId, "checkout");
+    requireIdentityClassFor(c, moteDb.db, motebitId);
     const correlationId = c.get("correlationId" as never) as string;
     const body = await c.req.json<{ amount: number; return_url?: string }>();
     if (parsePositiveMicro(body.amount) === null)

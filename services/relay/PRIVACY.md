@@ -26,6 +26,7 @@ Observable:
 - last heartbeat timestamp
 - expires_at TTL
 - optional device label (claiming_device_name) when set by user during pairing
+- whether the registered settlement address was written by the identity's own key (a flag, no content; the sweep and P2P admission pay only such an address or the key's derived one — migration v62)
 
 Retention window: discovery fields (endpoint_url, capabilities) are cleared when the motebit deregisters, is revoked, or 90 days pass without a heartbeat (the lease); the row itself — motebit_id, public key, guardian key, settlement configuration — is retained until revocation, and revocation keeps the row with its revoked mark so the identity's binding and its end stay verifiable (#703, since 2026-09-24).
 
@@ -50,6 +51,7 @@ Tables: `relay_tasks`, `relay_allocations`, `relay_settlements`, `relay_settleme
 
 Observable:
 - every delegation request and its routing decision
+- for each service listing, whether its pay_to_address was written by the agent's identity key (a flag, no content; served as pay_to_address_verified — migration v62)
 - every P2P payment proof bound to the one task it admitted (tx_hash, task_id, submitting motebit_id, whether that submitter was proven by a signed token, claimed_at — no content): one proof funds at most one task; a claim is written in the admission transaction and never deleted (migration v47, #918)
 - every x402 payment the relay settles for a task submission (the EIP-3009 authorization's payer address and nonce, network, token, treasury address, amount, validAfter and validBefore, the Idempotency-Key and path motebit_id it was presented under, the delegator credited, the task id reserved for it, status pending/credited/failed, tx hash, failure reason, the reconciler's block-scan range and cursors (start, fixed end, pass cursor, last visit), expiry-observation and re-check bookkeeping, the latest chain observation, whether an AuthorizationUsed log was seen (with the transaction hash, for the operator), and the chain-time visit cadence (wall-clock and the confirmed chain head's timestamp at each), the consumed Transfer log index, timestamps — no content): written before the facilitator is called, so a settle whose outcome is unknown is reconciled from the chain's EIP-3009 events (proof of execution; a cancelled authorization is never credited) and credited once; one authorization is settled at most once; never deleted (migration v49, #907)
 - every signed execution receipt the relay verified

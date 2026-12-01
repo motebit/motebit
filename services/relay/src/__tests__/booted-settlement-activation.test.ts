@@ -52,7 +52,14 @@
  * boot cost low.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { generateKeypair, bytesToHex, signExecutionReceipt, hash as sha256 } from "@motebit/crypto";
+import {
+  generateKeypair,
+  bytesToHex,
+  signExecutionReceipt,
+  hash as sha256,
+  deriveSovereignMotebitId,
+  signDeviceRegistration,
+} from "@motebit/crypto";
 import { computeP2pFeeMicro } from "@motebit/protocol";
 import { deriveSolanaAddress, SOLANA_MAINNET_CAIP2 } from "@motebit/wallet-solana";
 import {
@@ -94,27 +101,31 @@ interface Provisioned {
 
 async function provisionDevice(baseUrl: string): Promise<Provisioned> {
   const keypair = await generateKeypair();
-  const identityRes = await fetch(`${baseUrl}/identity`, {
+  // A sovereign id, introduced by the signed register-self every shipped
+  // client uses: the relay records its key as the identity key (E-sov) —
+  // device-authority containment demands the holder for priced submission,
+  // the P2P payer and the money routes (key-class.ts).
+  const motebitIdSov = await deriveSovereignMotebitId(bytesToHex(keypair.publicKey));
+  const deviceIdSov = `booted-${crypto.randomUUID()}`;
+  const selfRes = await fetch(`${baseUrl}/api/v1/devices/register-self`, {
     method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({ owner_id: `owner-${crypto.randomUUID()}` }),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(
+      await signDeviceRegistration(
+        {
+          motebit_id: motebitIdSov,
+          device_id: deviceIdSov,
+          public_key: bytesToHex(keypair.publicKey),
+          timestamp: Date.now(),
+        },
+        keypair.privateKey,
+      ),
+    ),
   });
-  if (!identityRes.ok) throw new Error(`provisioning /identity failed: ${identityRes.status}`);
-  const identity = (await identityRes.json()) as { motebit_id: string };
-  const deviceRes = await fetch(`${baseUrl}/device/register`, {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({
-      motebit_id: identity.motebit_id,
-      device_name: "booted-settlement-probe",
-      public_key: bytesToHex(keypair.publicKey),
-    }),
-  });
-  if (!deviceRes.ok) throw new Error(`provisioning /device/register failed: ${deviceRes.status}`);
-  const device = (await deviceRes.json()) as { device_id: string };
+  if (!selfRes.ok) throw new Error(`provisioning register-self failed: ${selfRes.status}`);
   return {
-    motebitId: identity.motebit_id,
-    deviceId: device.device_id,
+    motebitId: motebitIdSov,
+    deviceId: deviceIdSov,
     privateKey: keypair.privateKey,
     publicKey: keypair.publicKey,
   };
@@ -129,7 +140,7 @@ async function registerWorker(baseUrl: string, worker: Provisioned): Promise<voi
       motebit_id: worker.motebitId,
       endpoint_url: "http://localhost:3200/mcp",
       capabilities: [CAPABILITY],
-      settlement_address: WORKER_ADDR,
+      settlement_address: deriveSolanaAddress(worker.publicKey), // derived: an operator-written address is not paid (M3)
       settlement_modes: "relay,p2p",
     }),
   });
@@ -158,12 +169,12 @@ interface Proof {
   fee_amount_micro: number;
 }
 
-function buildProof(feeToAddress: string): Proof {
+function buildProof(feeToAddress: string, toAddress: string): Proof {
   return {
     tx_hash: fakeSolanaTxHash(),
     chain: "solana",
     network: SOLANA_MAINNET_CAIP2,
-    to_address: WORKER_ADDR,
+    to_address: toAddress,
     amount_micro: NET_MICRO,
     fee_to_address: feeToAddress,
     // The relay validates this against computeP2pFeeMicro(net, feeRate) with
@@ -289,7 +300,7 @@ describe("booted entry — receipt→settlement link (P2P settlement recorded wi
       booted!.baseUrl,
       worker,
       delegator.motebitId,
-      buildProof(treasuryAddress),
+      buildProof(treasuryAddress, deriveSolanaAddress(worker.publicKey)),
     );
     expect(submit.status).toBe(201);
     expect(await postReceipt(booted!.baseUrl, worker, submit.taskId!)).toBe(200);
@@ -312,7 +323,7 @@ describe("booted entry — receipt→settlement link (P2P settlement recorded wi
       booted!.baseUrl,
       worker,
       delegator.motebitId,
-      buildProof(WORKER_ADDR), // fee leg → worker, not the relay treasury
+      buildProof(WORKER_ADDR, deriveSolanaAddress(worker.publicKey)), // fee leg → worker, not the relay treasury
     );
     // Specifically the fee-destination binding — not a generic 400 (a bad tx
     // format would also 400, which would pass this half for the wrong reason).
@@ -330,7 +341,7 @@ describe("booted entry — receipt→settlement link (P2P settlement recorded wi
         booted!.baseUrl,
         worker,
         delegator.motebitId,
-        buildProof(treasuryAddress),
+        buildProof(treasuryAddress, deriveSolanaAddress(worker.publicKey)),
       );
       expect(submit.status).toBe(403);
       expect(submit.code).toBe("TASK_P2P_PROOF_NOT_PAYER");

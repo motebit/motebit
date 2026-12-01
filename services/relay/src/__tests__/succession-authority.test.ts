@@ -277,8 +277,10 @@ describe("a record must depart from a key this relay holds for the identity", ()
     // history. Deregister now DELISTS: the row leaves discovery and the
     // key stays on file — so the relay still holds the victim's key, and
     // the plant is refused for departing from a key it does not hold.
-    const victim = crypto.randomUUID();
     const vk = await generateKeypair();
+    // Sovereign, so register-self records its identity key: deregistering is
+    // an identity act (device-authority containment, key-class.ts).
+    const victim = await deriveSovereignMotebitId(hex(vk));
     expect(await registerSelf(victim, `${victim}-laptop`, vk)).toBe(201);
     expect(await registerAgent(victim, vk)).toBe(200);
     const res = await relay.app.request("/api/v1/agents/deregister", {
@@ -816,8 +818,10 @@ describe("pairing's key-transfer route writes only a key the identity already ho
     identityKey: KeyPair;
     claimKey: KeyPair;
   }> {
-    const mid = crypto.randomUUID();
     const identityKey = await generateKeypair();
+    // Sovereign, so register-self records the identity key: approving a
+    // pairing is an identity act (device-authority containment, key-class.ts).
+    const mid = await deriveSovereignMotebitId(hex(identityKey));
     const claimKey = await generateKeypair();
     expect(await registerSelf(mid, `${mid}-laptop`, identityKey)).toBe(201);
     // Pairing authenticates with its own audience, not `admin:query`.
@@ -852,8 +856,10 @@ describe("pairing's key-transfer route writes only a key the identity already ho
 
   /** The same, with a key transfer approved — what every client actually does. */
   async function approvedTransfer(): Promise<{ pairingId: string; identityKey: KeyPair }> {
-    const mid = crypto.randomUUID();
     const identityKey = await generateKeypair();
+    // Sovereign, so register-self records the identity key: approving a
+    // pairing is an identity act (device-authority containment, key-class.ts).
+    const mid = await deriveSovereignMotebitId(hex(identityKey));
     const claimKey = await generateKeypair();
     expect(await registerSelf(mid, `${mid}-laptop`, identityKey)).toBe(201);
     const { token: pairToken } = await mintAudienceToken(
@@ -957,8 +963,10 @@ describe("pairing's key-transfer route writes only a key the identity already ho
     // dropped in between would strand device B holding a seed whose key
     // the relay no longer recognises, while the client reports that the
     // device kept its own keypair.
-    const mid = crypto.randomUUID();
     const identityKey = await generateKeypair();
+    // Sovereign, so register-self records the identity key: approving a
+    // pairing is an identity act (device-authority containment, key-class.ts).
+    const mid = await deriveSovereignMotebitId(hex(identityKey));
     const claimKey = await generateKeypair();
     expect(await registerSelf(mid, `${mid}-laptop`, identityKey)).toBe(201);
     const { token: pairToken } = await mintAudienceToken(

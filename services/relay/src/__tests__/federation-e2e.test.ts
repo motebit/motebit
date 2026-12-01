@@ -27,6 +27,8 @@ import {
   API_TOKEN,
   jsonAuthWithIdempotency,
   createTestRelay,
+  holderWroteSettlementAddresses,
+  holdIdentityKey,
 } from "./test-helpers.js";
 import {
   heartbeatRequest,
@@ -210,6 +212,7 @@ async function registerAgent(
       public_key: publicKeyHex,
     }),
   });
+  holdIdentityKey(relay, motebitId, publicKeyHex);
 
   // Register in agent registry
   await relay.app.request("/api/v1/agents/register", {
@@ -282,6 +285,7 @@ async function registerSovereignWorker(
       settlement_modes: "p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   await relay.app.request(`/api/v1/agents/${motebitId}/listing`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...AUTH_HEADER },

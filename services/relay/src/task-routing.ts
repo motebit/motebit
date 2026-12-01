@@ -465,6 +465,10 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
           },
           description: row.description as string,
           pay_to_address: (row.pay_to_address as string | null) ?? undefined,
+          // Device-authority containment (M3): written by the identity key.
+          ...(row.pay_to_address != null
+            ? { pay_to_address_verified: row.pay_to_by_holder === 1 }
+            : {}),
           regulatory_risk: (row.regulatory_risk as number | null) ?? undefined,
           updated_at: row.updated_at as number,
         },

@@ -12,6 +12,7 @@ import type { DatabaseDriver } from "@motebit/persistence";
 import type { RelayIdentity, FederationConfig } from "./federation.js";
 import { createLogger } from "./logger.js";
 import { ON_SHELF } from "./registry-delist.js";
+import { honouredSettlementAddress } from "./settlement-destination.js";
 
 const logger = createLogger({ service: "relay", module: "discovery" });
 
@@ -193,6 +194,7 @@ async function resolveAgent(
     const federationVisible = agentMeta?.federation_visible !== 0;
 
     if (!isRemoteQuery || federationVisible) {
+      const servedAddress = honouredSettlementAddress(db, motebitId);
       const caps = localAgent.capabilities ? (JSON.parse(localAgent.capabilities) as string[]) : [];
       const modes = localAgent.settlement_modes
         ? localAgent.settlement_modes
@@ -207,9 +209,11 @@ async function resolveAgent(
         relay_url: federationConfig?.endpointUrl ?? "",
         capabilities: caps,
         public_key: localAgent.public_key,
-        ...(localAgent.settlement_address
-          ? { settlement_address: localAgent.settlement_address }
-          : {}),
+        // Device-authority containment (M3, settlement-destination.ts): a
+        // peer is served only an address this relay would itself pay — the
+        // holder's derived address or a holder-written one. A device-written
+        // address, or any address of a holder-less agent, is not served.
+        ...(servedAddress != null ? { settlement_address: servedAddress } : {}),
         ...(modes && modes.length > 0 ? { settlement_modes: modes } : {}),
         resolved_via: [ownRelayId],
         cached: false,

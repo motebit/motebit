@@ -225,7 +225,7 @@ import {
   BridgeSettlementRail,
 } from "@motebit/settlement-rails";
 import { delistExpired } from "./registry-delist.js";
-import { verificationKeyFor } from "./identity-keys.js";
+import { holderKeyOf, verificationKeyFor } from "./identity-keys.js";
 import { gatePaymentChainOnNetwork, paymentChainFromEnv } from "./p2p-payer.js";
 
 // === Re-exports for backward compatibility (tests and sibling modules import from index) ===
@@ -573,6 +573,14 @@ export interface SyncRelayConfig {
    * object or a bare boolean never does.
    */
   authPosture?: RelayAuthPosture;
+  /**
+   * The operator's first-party identity list (`MOTEBIT_FIRST_PARTY_IDENTITIES`):
+   * `motebit_id → public_key`, each read from that service's own
+   * `motebit.json`. Scopes the E-op allowance for legacy-id molecules and is
+   * the first-party match of the identity-authority census Q7
+   * (device-authority containment §4). Absent ⇒ empty.
+   */
+  firstPartyIdentities?: ReadonlyMap<string, string>;
   corsOrigin?: string;
   enableDeviceAuth?: boolean; // When true, validates per-device tokens (default: true)
   /**
@@ -1311,17 +1319,23 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
     mid,
     im,
     aud,
+    keyClass,
     blacklistCheck,
     agentRevokedCheck,
     agentKeyLookup,
     onReject,
     onVerified,
+    holderKeyLookup,
   ) =>
     verifySignedTokenForDevice(
       token,
       mid,
       im,
       aud,
+      // The class the call site demands, forwarded — never a literal here
+      // (device-authority containment: a wrapper that pinned "device" would
+      // quietly lift every identity-class route).
+      keyClass,
       blacklistCheck,
       agentRevokedCheck,
       agentKeyLookup ?? agentRegistryKeyLookup,
@@ -1333,6 +1347,9 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
       // dropped it would leave every caller unable to say which key a token
       // verified under (the machine roster's own bucket and `bound_under`).
       onVerified,
+      // The identity's holder (`identity_keys`) — what an identity-class
+      // route compares the verifying key against (key-class.ts).
+      holderKeyLookup ?? ((m: string) => holderKeyOf(moteDb.db, m)),
     );
 
   // --- Middleware (rate limiting, CORS, security headers, auth, error handling, health) ---
@@ -2070,7 +2087,12 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
     if (limit !== undefined && !Number.isFinite(limit)) {
       return c.json({ error: "limit must be a number" }, 400);
     }
-    return c.json(await measureIdentityAuthority(moteDb.db, { limit }));
+    return c.json(
+      await measureIdentityAuthority(moteDb.db, {
+        limit,
+        firstPartyIds: [...(config.firstPartyIdentities?.keys() ?? [])],
+      }),
+    );
   });
 
   // Admin: operator health summary — registered motebits + activity
@@ -2147,6 +2169,7 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
     isTokenBlacklisted,
     isAgentRevoked,
     reconcileKeyConnections,
+    recordAuthEvent: authEvents.record,
   });
 
   // --- State export routes (read-only agent state queries) ---
@@ -2320,6 +2343,9 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
     retireKeyConnections,
     closeIdentityConnections,
     recordAuthEvent: authEvents.record,
+    ...(config.firstPartyIdentities !== undefined
+      ? { firstPartyIdentities: config.firstPartyIdentities }
+      : {}),
   });
 
   // --- Service listings + market queries ---
@@ -2808,6 +2834,7 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
     verifySignedTokenForDevice: verifySignedTokenForDeviceWithFallback,
     isTokenBlacklisted,
     isAgentRevoked,
+    recordAuthEvent: authEvents.record,
     platformFeeRate,
     railRegistry,
     pushAdapter,

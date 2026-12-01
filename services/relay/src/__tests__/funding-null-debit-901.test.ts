@@ -729,8 +729,15 @@ describe("#901 round 3: the gate reads the VERIFIED caller, never a re-parse of 
     // submitted_by ⇒ the path agent itself): one reading, so x402 is never
     // asked for a task the handler admits on other terms. The forged bearer's
     // `mid` decides nothing.
-    expect(res.status, await res.clone().text()).toBe(201);
-    expect(tasks).toHaveLength(1);
+    //
+    // Device-authority containment (§3, key-class.ts): a PRICED submission
+    // demands the identity key, and with no verified caller and no operator
+    // mark there is none — so this no-auth relay now refuses it before any
+    // funding (it was admitted and debited the path agent before). The #901
+    // property is unchanged and still asserted: x402 never settles.
+    expect(res.status, await res.clone().text()).toBe(403);
+    expect(((await res.json()) as { code: string }).code).toBe("no_identity_key_on_file");
+    expect(tasks).toHaveLength(0);
     expect(x402.settled, "x402 must not settle: the forged mid is not the payer").toBe(0);
     expect(x402.quoted, "the gate never quoted the forged payer's task").toHaveLength(0);
   });
