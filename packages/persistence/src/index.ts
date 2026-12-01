@@ -393,6 +393,24 @@ export class SqliteEventStore implements EventStoreAdapter {
     this.stmtTombstone = db.prepare(
       `UPDATE events SET tombstoned = 1 WHERE event_id = ? AND motebit_id = ?`,
     );
+    // Prepared now, not on first use: preparing validates the events schema
+    // (e.g. a missing device_id column), so a broken file refuses at open.
+    this.prepared(this.appendSql("?"));
+    this.prepared(this.appendWithClockSql("?"));
+  }
+
+  /** The event INSERT, with `expr` as the payload value (storedPayloadSql). */
+  private appendSql(expr: string): string {
+    return `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
+       VALUES (?, ?, ?, ?, ${expr}, ?, ?, ?)`;
+  }
+
+  /** The clock-assigning event INSERT, with `expr` as the payload value. */
+  private appendWithClockSql(expr: string): string {
+    // Atomic clock assignment: COALESCE(MAX(version_clock), 0) + 1 in a single INSERT
+    // SQLite's single-writer model guarantees no concurrent INSERT can observe the same MAX.
+    return `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
+       VALUES (?, ?, ?, ?, ${expr}, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`;
   }
 
   private prepared(sql: string): PreparedStatement {
@@ -410,10 +428,7 @@ export class SqliteEventStore implements EventStoreAdapter {
     // tombstone set (indexed lookup) — deleted-memory.ts in @motebit/event-log.
     // An event naming no node has the plain `?` expression.
     const payload = storedPayloadSql(entry);
-    this.prepared(
-      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ${payload.expr}, ?, ?, ?)`,
-    ).run(
+    this.prepared(this.appendSql(payload.expr)).run(
       entry.event_id,
       entry.motebit_id,
       entry.device_id ?? null,
@@ -426,14 +441,9 @@ export class SqliteEventStore implements EventStoreAdapter {
   }
 
   async appendWithClock(entry: Omit<EventLogEntry, "version_clock">): Promise<number> {
-    // Atomic clock assignment: COALESCE(MAX(version_clock), 0) + 1 in a single INSERT
-    // SQLite's single-writer model guarantees no concurrent INSERT can observe the same MAX.
     // The payload is decided in the same statement (see append).
     const payload = storedPayloadSql(entry);
-    this.prepared(
-      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ${payload.expr}, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`,
-    ).run(
+    this.prepared(this.appendWithClockSql(payload.expr)).run(
       entry.event_id,
       entry.motebit_id,
       entry.device_id ?? null,
