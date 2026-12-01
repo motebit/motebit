@@ -226,8 +226,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: FRAME,
-        from: "      result = { summary: `Error: ${err instanceof Error ? err.message : String(err)}` };",
-        to: "      return { summary: `Error: ${err instanceof Error ? err.message : String(err)}` } as never;",
+        from: "    result = { summary: `Error: ${err instanceof Error ? err.message : String(err)}` };",
+        to: "    return { summary: `Error: ${err instanceof Error ? err.message : String(err)}` } as never;",
       },
     ],
     pkg: "@motebit/runtime",
@@ -259,8 +259,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ROUTE,
-        from: "    if (sealedArgs !== undefined && body.args !== undefined) {",
-        to: "    if (sealedArgs !== undefined && body.args !== undefined && (false as boolean)) {",
+        from: "    if (sealedArgs !== undefined && body.args !== undefined && body.args !== null) {",
+        to: "    if (sealedArgs !== undefined && body.args !== undefined && body.args !== null && (false as boolean)) {",
       },
     ],
     pkg: "@motebit/relay",
