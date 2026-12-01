@@ -18,6 +18,8 @@
  */
 import {
   agentCommandRefusal,
+  bytesToHex,
+  fromBase64Url,
   verifyAgentCommandEnvelope,
   type AgentCommandRefusalResult,
 } from "@motebit/crypto";
@@ -50,16 +52,32 @@ export interface AnswerAgentCommandDeps {
   commandKey: () => Promise<Uint8Array | undefined> | Uint8Array | undefined;
   /**
    * This responder's replay guard — required, so no surface can answer
-   * without one. Called only after the envelope verified, with the
-   * envelope's signature (a sealed envelope always carries a fresh nonce,
-   * so its signature is unique per request). Its message is never
-   * forwarded: a replay refusal is fixed text.
+   * without one. Called only after the envelope verified, with
+   * `agentCommandReplayKey(envelope)` — the canonical signature bytes and
+   * the signed nonce, so no re-spelling of one signature passes as new. Its
+   * message is never forwarded: a replay refusal is fixed text.
    *
    * How wide "single-use" is, is the guard's: the CLI's is shared by
    * `motebit run` and `motebit serve` and durable; desktop, mobile, web and
    * spatial hold an in-memory one per process (see each surface).
    */
   checkReplay: (signature: string) => { accepted: boolean };
+}
+
+/**
+ * The key an envelope is remembered by: the CANONICAL signature bytes, never
+ * the string that arrived. The base64url decoder the verifier uses accepts
+ * many spellings of one 64-byte signature (trailing `==`, a final character
+ * whose unused bits differ, embedded whitespace), and each verifies; keyed on
+ * the raw string, a relay replayed a captured sealed `resume` by appending
+ * `==`. Decoded and hex-encoded, every spelling is one key. The signed nonce
+ * (required on a sealed envelope) is added beside it.
+ */
+export function agentCommandReplayKey(envelope: { signature: string; nonce?: unknown }): string {
+  const canonical = bytesToHex(fromBase64Url(envelope.signature.replace(/\s+/g, "")));
+  return typeof envelope.nonce === "string"
+    ? `sig:${canonical}|nonce:${envelope.nonce}`
+    : `sig:${canonical}`;
 }
 
 /** The `result` a responder sends back for a frame. */
@@ -101,7 +119,7 @@ export async function answerAgentCommandFrame(
 
     // An envelope is single-use for this responder (its replay guard).
     // Without it a relay could replay a captured halt — or a resume.
-    if (!deps.checkReplay(envelope.signature).accepted) {
+    if (!deps.checkReplay(agentCommandReplayKey(envelope)).accepted) {
       return agentCommandRefusal("replay");
     }
 

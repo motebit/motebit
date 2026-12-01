@@ -56,6 +56,7 @@ export {
 // execute, seal the answer (spec/signed-request-envelope-v1.md §11).
 export {
   answerAgentCommandFrame,
+  agentCommandReplayKey,
   type AgentCommandFrame,
   type AgentCommandFrameResult,
   type AnswerAgentCommandDeps,

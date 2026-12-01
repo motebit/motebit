@@ -583,6 +583,46 @@ const TAMPERS: TamperEntry[] = [
     test: "src/__tests__/sealed-commands-responder.test.ts",
     red: "mobile answers sealed commands the same sealed frame delivered twice: the second is refused as a replay",
   },
+  // ── delta review: the replay key is the canonical signature ──
+  {
+    name: "runtime: replay keyed on the raw signature string (trailing == passes as new)",
+    edits: [
+      {
+        file: FRAME,
+        from: "    if (!deps.checkReplay(agentCommandReplayKey(envelope)).accepted) {",
+        to: "    if (!deps.checkReplay(envelope.signature).accepted) {",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_FRAME,
+    red: "answerAgentCommandFrame — a re-spelled signature is the same envelope trailing == => replay, and the verb runs once",
+  },
+  {
+    name: "runtime: replay keyed on the raw signature string (a changed last character passes as new)",
+    edits: [
+      {
+        file: FRAME,
+        from: "    if (!deps.checkReplay(agentCommandReplayKey(envelope)).accepted) {",
+        to: "    if (!deps.checkReplay(envelope.signature).accepted) {",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_FRAME,
+    red: "answerAgentCommandFrame — a re-spelled signature is the same envelope a changed last character => replay, and the verb runs once",
+  },
+  {
+    name: "runtime: replay keyed on the raw signature string (embedded whitespace passes as new)",
+    edits: [
+      {
+        file: FRAME,
+        from: "    if (!deps.checkReplay(agentCommandReplayKey(envelope)).accepted) {",
+        to: "    if (!deps.checkReplay(envelope.signature).accepted) {",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_FRAME,
+    red: "answerAgentCommandFrame — a re-spelled signature is the same envelope embedded whitespace => replay, and the verb runs once",
+  },
 ];
 
 void runTampers(TAMPERS, { root: ROOT });

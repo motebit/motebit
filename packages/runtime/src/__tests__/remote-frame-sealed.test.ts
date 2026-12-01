@@ -41,6 +41,7 @@ vi.mock("../commands/index.js", () => ({
 }));
 
 import { answerAgentCommandFrame } from "../commands/remote-frame.js";
+import { CommandReplayGuard } from "../command-replay-guard.js";
 
 const AGENT = "mote-frame-1";
 const runtime = {} as never;
@@ -233,4 +234,42 @@ describe("answerAgentCommandFrame — the command key is zeroed on every path", 
   it("when sealing the answer throws", async () => {
     expect(await run({ behaviour: "unsealable" })).toEqual(agentCommandRefusal("envelope_invalid"));
   });
+});
+
+/**
+ * The replay key is the CANONICAL signature, not the string that arrived:
+ * base64url decoding accepts many spellings of one 64-byte signature, and
+ * each verifies. A relay that re-spells a captured sealed resume must meet
+ * "replay", never a second execution.
+ */
+describe("answerAgentCommandFrame — a re-spelled signature is the same envelope", () => {
+  /** A different final character that decodes to the same 64 bytes. */
+  function sameBytesLastChar(sig: string): string {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const bytes = (x: string) => Buffer.from(x, "base64url").toString("hex");
+    for (const c of alphabet) {
+      const candidate = sig.slice(0, -1) + c;
+      if (c !== sig.at(-1) && bytes(candidate) === bytes(sig)) return candidate;
+    }
+    throw new Error("no alternative spelling");
+  }
+
+  const SPELLINGS: Array<[string, (sig: string) => string]> = [
+    ["trailing ==", (sig) => sig + "=="],
+    ["a changed last character", sameBytesLastChar],
+    ["embedded whitespace", (sig) => sig.slice(0, 20) + " " + sig.slice(20)],
+  ];
+
+  for (const [label, respell] of SPELLINGS) {
+    it(`${label} => replay, and the verb runs once`, async () => {
+      const guard = new CommandReplayGuard();
+      const d = deps({ checkReplay: (key: string) => guard.check(key) });
+      const { frame } = await sealedFrame("resume");
+      expect(Object.keys(await answerAgentCommandFrame(frame, d))).toEqual(["sealed"]);
+      const env = frame.envelope as { signature: string };
+      const respelled = { ...frame, envelope: { ...env, signature: respell(env.signature) } };
+      expect(await answerAgentCommandFrame(respelled, d)).toEqual(agentCommandRefusal("replay"));
+      expect(executed.calls).toHaveLength(1);
+    });
+  }
 });
