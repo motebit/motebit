@@ -158,8 +158,11 @@ export const RETENTION_MANIFEST_CONTENT: Pick<
       "consolidation cycle — covered by each motebit's own retention manifest, " +
       "not this operator-level one. They will never appear in this `stores` list.",
     "different_mechanism: presence data (agent_registry, relay_identity, " +
-      "pairing_sessions) is lease-based (declared in " +
-      "/.well-known/motebit-transparency.json) and is not retention-cert-shaped — " +
+      "pairing_sessions) is declared in " +
+      "/.well-known/motebit-transparency.json and is not retention-cert-shaped — " +
+      "a pairing session's encrypted key-transfer seed is cleared when its " +
+      "window ends or it is denied, keeping only the public identity key check " +
+      "(no certificate is issued for that clearing); " +
       "a lapsed lease DELISTS the agent_registry row (clears its discovery fields; " +
       "since 2026-09-24, #703) rather than deleting it, because the row also holds " +
       "identity key state that only revocation may end; neither the delisting nor " +

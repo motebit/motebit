@@ -158,6 +158,7 @@ describe("motebit delegate --sovereign: a lost send whose own tx landed (#885)",
     const config = {
       positionals: ["delegate", "research", "X"],
       sovereign: true,
+      target: WORKER,
       capability: "web_search",
       payNewAgents: true,
     } as unknown as CliConfig;

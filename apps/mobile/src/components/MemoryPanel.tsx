@@ -177,7 +177,7 @@ export function MemoryPanel({ visible, app, onClose }: MemoryPanelProps): React.
     : "";
 
   const handleDelete = (nodeId: string): void => {
-    Alert.alert("Delete Memory", "This memory will be permanently removed.", [
+    Alert.alert("Delete Memory", "This memory will be deleted from this device's memory.", [
       { text: "Cancel", style: "cancel" },
       {
         text: "Delete",

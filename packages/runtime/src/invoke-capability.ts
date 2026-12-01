@@ -61,6 +61,14 @@ export interface InvokeCapabilityDeps {
    * without a delivered result is recorded for `/result` to recover.
    */
   paidIntentLedger?: import("./paid-intent-ledger.js").PaidIntentLedger;
+  /**
+   * The first-person selection for an UNPINNED paid tap (D1): built per tap
+   * for its capability. Without it an unpinned tap over more than one
+   * candidate, one priced, refuses (`worker_selection_required`).
+   */
+  workerSelectionFor?: (capability: string) => import("./relay-delegation.js").HireSelection;
+  /** The owner's block, asked for a PINNED tap before any network read. */
+  isWorkerBlocked?: import("./relay-delegation.js").IsWorkerBlocked;
 }
 
 export interface InvokeCapabilityOptions {
@@ -254,6 +262,12 @@ async function resolveDelegation(
     prompt: call.prompt,
     requiredCapabilities: [call.capability],
     ...(call.targetWorkerId != null ? { targetWorkerId: call.targetWorkerId } : {}),
+    // Unpinned: the owner's first-person selector chooses (never discovery
+    // order). Pinned: the owner's block still holds.
+    ...(call.targetWorkerId == null && deps.workerSelectionFor != null
+      ? { selection: deps.workerSelectionFor(call.capability) }
+      : {}),
+    ...(deps.isWorkerBlocked != null ? { isWorkerBlocked: deps.isWorkerBlocked } : {}),
     ...(deps.buildP2pPayment ? { buildP2pPayment: deps.buildP2pPayment } : {}),
     ...(deps.confirmP2pPayment ? { confirmP2pPayment: deps.confirmP2pPayment } : {}),
     ...(binding.relayPublicKey != null ? { relayPublicKey: binding.relayPublicKey } : {}),

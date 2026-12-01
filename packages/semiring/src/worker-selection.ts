@@ -427,7 +427,12 @@ export function rankWorkersWithBasis(
   selfId: MotebitId,
   candidates: readonly RankableWorker[],
   opts?: { weights?: WorkerSelectionWeights; explore?: ExplorationConfig; capability?: string },
-): { winner: WorkerRanking | null; basis: RoutingDecisionBasis | null } {
+): {
+  winner: WorkerRanking | null;
+  basis: RoutingDecisionBasis | null;
+  /** The full ranking the winner heads (best first) — what a tie check reads. */
+  ranking: WorkerRanking[];
+} {
   const weights = opts?.weights ?? DEFAULT_WEIGHTS;
   const capability = opts?.capability;
   const explore =
@@ -437,7 +442,7 @@ export function rankWorkersWithBasis(
 
   const ranking = rankWorkers(selfId, candidates, opts);
   const winner = ranking[0] ?? null;
-  if (winner == null) return { winner: null, basis: null };
+  if (winner == null) return { winner: null, basis: null, ranking };
 
   // Freeze the admissible (non-blocked) candidates' consumed inputs, in
   // ranked order — the same order the composite produced.
@@ -482,6 +487,7 @@ export function rankWorkersWithBasis(
 
   return {
     winner,
+    ranking,
     basis: {
       capability: capability ?? "",
       candidates: frozen,
@@ -502,6 +508,18 @@ export function rankWorkersWithBasis(
         explore != null && exploitTop != null && winner.motebit_id !== exploitTop.motebit_id,
     },
   };
+}
+
+/**
+ * The workers that share EXACTLY the top score of a ranking (best first).
+ * One entry ⇒ a clear winner; two or more ⇒ the order among them was decided
+ * by the `motebit_id` tie-break alone, which a paid hire must never rest on
+ * (an id can be ground). Empty ranking ⇒ empty.
+ */
+export function topScoreTie(ranking: readonly WorkerRanking[]): WorkerRanking[] {
+  const top = ranking[0];
+  if (top == null) return [];
+  return ranking.filter((r) => r.score === top.score);
 }
 
 /** Outcome of the faithfulness rung, with a structured reason for audit logging. */

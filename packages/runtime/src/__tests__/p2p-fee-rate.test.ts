@@ -125,7 +125,14 @@ function stubFetch(handlers: {
 
 const localWorker = () =>
   json(200, {
-    agents: [{ motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" }],
+    agents: [
+      {
+        motebit_id: "bob",
+        settlement_address: "BobAddr",
+        settlement_modes: "p2p",
+        pricing: [{ capability: "web_search", unit_cost: 0.5 }],
+      },
+    ],
   });
 
 const params = () => ({

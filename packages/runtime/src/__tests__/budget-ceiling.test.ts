@@ -37,7 +37,9 @@ function json(status: number, body: unknown): Response {
 /**
  * A fake relay. `preflight` set ⇒ the eligibility pre-flight returns those
  * canonical amounts (the client pays them, no listing read); unset ⇒ the
- * client prices from the listing at `unitCost`.
+ * client prices from the listing at `unitCost`. Discovery lists the worker at
+ * `unitCost` too (default $1, the price the pre-flight `LEGS` carry), so the
+ * worker is ranked on the price it is paid.
  */
 function relayFetch(opts: { preflight?: { amount: number; fee: number }; unitCost?: unknown }) {
   return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -50,7 +52,7 @@ function relayFetch(opts: { preflight?: { amount: number; fee: number }; unitCos
             motebit_id: "bob",
             settlement_address: WORKER_ADDR,
             settlement_modes: "p2p,relay",
-            pricing: [{ capability: "web_search", unit_cost: opts.unitCost ?? 0.5 }],
+            pricing: [{ capability: "web_search", unit_cost: opts.unitCost ?? 1 }],
           },
         ],
       });
@@ -69,7 +71,7 @@ function relayFetch(opts: { preflight?: { amount: number; fee: number }; unitCos
     }
     if (url.includes("/listing")) {
       return json(200, {
-        pricing: [{ capability: "web_search", unit_cost: opts.unitCost ?? 0.5 }],
+        pricing: [{ capability: "web_search", unit_cost: opts.unitCost ?? 1 }],
       });
     }
     // The submit is refused so a test that reaches the build stops there.
@@ -152,12 +154,14 @@ describe("resolveAndSubmitP2pDelegation — a malformed ceiling refuses before a
 });
 
 describe("resolveAndSubmitP2pDelegation — every resolved leg is checked under a set ceiling", () => {
-  it("a listing unit_cost of 'abc' (a NaN leg) ⇒ budget_exceeded; nothing built or recorded", async () => {
+  it("a unit_cost of 'abc' is unrankable ⇒ no_routing; nothing priced, built or recorded", async () => {
+    // A non-numeric price never reaches a leg: the price rule drops the
+    // candidate before ranking, so the set is empty.
     vi.stubGlobal("fetch", relayFetch({ unitCost: "abc" }));
     const { p, spies } = params({ maxTotalMicro: 1_000_000 });
     const result = await resolveAndSubmitP2pDelegation(p);
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error.code).toBe("budget_exceeded");
+    if (!result.ok) expect(result.error.code).toBe("no_routing");
     expect(spies.buildP2pPayment).not.toHaveBeenCalled();
     expect(spies.recordBroadcast).not.toHaveBeenCalled();
   });

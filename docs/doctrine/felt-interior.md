@@ -201,7 +201,9 @@ structural:
   existence-without-content where even the shape is identifying. The felt memory record
   must never become a reason to surface sensitive memory content.
 - **Local stays local; sharing routes through the signed export.** The live record is
-  local-only and never synced (the memory graph never leaves the device); the moment the
+  local-only and never synced (the record itself; memory content does sync to the owner's
+  other devices as `memory_formed` events — end-to-end ciphertext from every surface that holds the sync key (a CLI without its identity key pushes plaintext), and plaintext
+  content above the sync-safe ceiling is redacted by the relay on ingest); the moment the
   owner _exports_ a view it becomes stranger-facing and goes through the existing
   counts-only `emitSignedExport` path with the §1 sensitivity floor — never an ad-hoc
   transmission of the local summary. This preserves the Gotchas-§"the owner is not the

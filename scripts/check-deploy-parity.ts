@@ -26,15 +26,18 @@
  *
  *   4. Fly-deployed service that depends on @motebit/persistence must
  *      declare better-sqlite3 as a direct dependency.
- *      `@motebit/persistence` lists better-sqlite3 in optionalDependencies
- *      so the CLI scaffold on exotic platforms (Nix, WSL, etc.) can fall
- *      back to sql.js (WASM). `pnpm --filter <svc> deploy --prod` follows
- *      the service's own package.json — transitive optionalDependencies of
- *      workspace packages get dropped. Without a direct declaration, the
- *      native binding never ships and `openMotebitDatabase` silently falls
- *      back to sql.js: WAL becomes a no-op, writes become 1-second-debounced
- *      full-file rewrites, Litestream goes dark. Durability + perf regress
- *      invisibly. Any fly-deployed relay-shaped service consumes this.
+ *      `@motebit/persistence` lists better-sqlite3 in optionalDependencies.
+ *      `pnpm --filter <svc> deploy --prod` follows the service's own
+ *      package.json — transitive optionalDependencies of workspace packages
+ *      get dropped. Without a direct declaration, the native binding never
+ *      ships and the service cannot open its database: since the
+ *      fail-closed open (shared-database integrity, increment 0) there is no
+ *      file-backed sql.js fallback, so `openMotebitDatabase` and
+ *      `createMotebitDatabase` both refuse with a `native_unavailable`
+ *      DatabaseOpenError and the service fails at boot. (Before that change
+ *      the drop silently degraded the service to sql.js: WAL no-op,
+ *      full-file rewrites — see drift-defenses #42.) Any fly-deployed
+ *      relay-shaped service consumes this.
  *
  *   5. Every env var read in service source must appear in .env.example
  *      (symmetric inverse of rule 3). Catches the structural seed-coupling
@@ -268,10 +271,11 @@ function main(): void {
     }
 
     // Invariant 4: persistence consumers must declare better-sqlite3 directly.
-    // `@motebit/persistence` keeps better-sqlite3 in optionalDependencies so
-    // the CLI scaffold can fall back to sql.js on exotic platforms. Fly-
-    // deployed services are not that audience — they need the native
-    // binding to ship. `pnpm deploy --prod` follows the service's direct
+    // `@motebit/persistence` keeps better-sqlite3 in optionalDependencies; a
+    // database FILE never falls back to sql.js (only `:memory:` may), so a
+    // service without the native binding refuses to open its database at
+    // boot. Fly-deployed services need the native binding to ship.
+    // `pnpm deploy --prod` follows the service's direct
     // deps; transitive optional-of-workspace-dep drops. Direct declaration
     // is the single mechanism that guarantees the binding reaches the
     // runtime image.
@@ -293,7 +297,7 @@ function main(): void {
       if (carrier != null && !("better-sqlite3" in deps)) {
         violations.push({
           service: svc,
-          detail: `${relative(ROOT, pkgJsonPath)} depends on ${carrier} (a @motebit/persistence carrier) but does not declare "better-sqlite3" directly — \`pnpm deploy --prod\` will drop the native binding (it's an optionalDependency of persistence for the CLI scaffold's sql.js fallback path) and the running service will silently degrade to sql.js (WAL disabled, full-file rewrites on a 1s debounce). Add \`"better-sqlite3": "^12.0.0"\` to this service's dependencies`,
+          detail: `${relative(ROOT, pkgJsonPath)} depends on ${carrier} (a @motebit/persistence carrier) but does not declare "better-sqlite3" directly — \`pnpm deploy --prod\` will drop the native binding (it's an optionalDependency of persistence) and the service will refuse to open its database at boot (DatabaseOpenError native_unavailable — a database file never falls back to sql.js). Add \`"better-sqlite3": "^12.0.0"\` to this service's dependencies`,
         });
       }
     }

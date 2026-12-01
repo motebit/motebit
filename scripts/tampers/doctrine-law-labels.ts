@@ -363,12 +363,12 @@ export const PROOFS: Proof[] = [
     doc: "first-person-worker-routing",
     claim: "the delegation path hires the ranked worker",
     named: "packages/runtime/src/__tests__/relay-delegation.test.ts",
-    name: "the delegation path ignores the selector (first-eligible again)",
+    name: "the delegation path ignores the selector",
     red: "resolveAndSubmitP2pDelegation unpinned + selector → hires the ranked worker, not the first candidate",
     edits: [
       off(
         "packages/runtime/src/relay-delegation.ts",
-        "    if (params.targetWorkerId == null && params.selectWorker != null && admissible.length > 1) {",
+        "    } else if (params.selectWorker != null) {",
       ),
     ],
   },

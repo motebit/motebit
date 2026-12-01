@@ -30,6 +30,20 @@ const signature = bytesToHex(
 /** The pinned relay's signed metadata document. */
 export const SIGNED_RELAY_METADATA = { ...body, signature };
 
+/**
+ * The pinned relay's signed metadata declaring `fee_rate` (any value — a test
+ * of the cap signs rates above it). Signed by the same pinned key.
+ */
+export async function signedRelayMetadataWithFeeRate(
+  feeRate: number,
+): Promise<Record<string, unknown>> {
+  const rated = { ...body, fee_rate: feeRate };
+  const sig = bytesToHex(
+    await signBySuite(SUITE, new TextEncoder().encode(canonicalJson(rated)), PRIVATE_KEY),
+  );
+  return { ...rated, signature: sig };
+}
+
 /** True for a relay metadata read. */
 export function isRelayMetadataUrl(url: string): boolean {
   return url.endsWith("/.well-known/motebit.json");

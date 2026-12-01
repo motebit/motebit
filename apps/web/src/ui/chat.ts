@@ -692,6 +692,20 @@ function failureCopy(code: string, retryAfterSeconds?: number): string {
       // Pre-broadcast: the relay's fee rate could not be read from metadata
       // signed by its trusted key, so the payment was never priced.
       return "Couldn't verify the relay's published fee — no funds moved. Try again shortly.";
+    case "relay_fee_rate_above_cap":
+      // Pre-pricing: the relay's signed fee rate is above the 5% this client
+      // accepts. Not retryable until the relay changes its rate.
+      return "The relay's fee is above the 5% this app accepts, so the payment was refused — no funds moved.";
+    case "price_mismatch":
+      // Pre-broadcast: the amount or fee asked was not the price the agent
+      // was chosen on. Never degraded to another route.
+      return "The price asked didn't match the agent's listed price, so nothing was paid. Try again shortly.";
+    case "worker_selection_required":
+      // Pre-payment: no agent was chosen for a paid hire (a tie, or no
+      // ranking). Hiring a specific agent is the way through.
+      return "Couldn't choose which agent to pay — nothing was paid. Hire a specific agent from the Agents panel.";
+    case "worker_blocked":
+      return "You've blocked that agent, so it wasn't hired — nothing was paid. Unblock it in the Agents panel to hire it.";
     case "payment_broadcast_failed":
       return "The onchain payment didn't go through — no funds moved. Check your balance and try again.";
     // #885: money may have moved in the next three. Never invite a retry —

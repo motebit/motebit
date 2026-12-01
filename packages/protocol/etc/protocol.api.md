@@ -2771,6 +2771,9 @@ export interface MarketConfig {
 export const MATH_TASK_SHAPE: TaskShape;
 
 // @public
+export const MAX_ACCEPTED_FEE_RATE = 0.05;
+
+// @public
 export const MAX_RETENTION_DAYS_BY_SENSITIVITY: Readonly<{
     none: RetentionCeilingDays;
     personal: RetentionCeilingDays;

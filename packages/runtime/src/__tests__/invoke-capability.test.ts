@@ -564,7 +564,14 @@ describe("invokeCapability — P2P path selection", () => {
     routed = async (url, init) => {
       if (url.includes("/api/v1/agents/discover")) {
         return jsonResp(200, {
-          agents: [{ motebit_id: "bob", settlement_address: "BobAddr", settlement_modes: "p2p" }],
+          agents: [
+            {
+              motebit_id: "bob",
+              settlement_address: "BobAddr",
+              settlement_modes: "p2p",
+              pricing: [{ capability: "review_pr", unit_cost: 0.5 }],
+            },
+          ],
         });
       }
       // Pre-flight must confirm eligibility before the irreversible broadcast
