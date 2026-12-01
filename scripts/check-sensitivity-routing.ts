@@ -351,20 +351,150 @@ const OUTBOUND_RULE = resolve(ROOT, "packages/runtime/src/outbound-sensitivity.t
  *      meter (`meterForLoop`) refuses a refused tool before metering;
  *   5. `registerOwnerConnectedTool` forces `outbound: true`.
  */
-function checkOutboundHook(src: string, slices: MethodSlice[]): string[] {
+/**
+ * What is installed, not only that something is (AST). Exactly one
+ * `installSensitivityGuard(...)` call in the file, made on
+ * `this.toolRegistry` inside `MotebitRuntime`'s constructor, BEFORE
+ * `installMoneyGuard(...)`, and its argument is the real guard: either
+ * `(def, call) => this.outboundToolRefusal(def, call)` (both parameters
+ * forwarded, in order, expression body) or
+ * `this.outboundToolRefusal.bind(this)`. A stub (`() => null`), a guard that
+ * drops the call context (and with it the principal), or any other function
+ * fails.
+ */
+function checkGuardInstall(src: string): string[] {
   const v: string[] = [];
-  const code = stripComments(src);
-  const hookAt = code.indexOf("installSensitivityGuard(");
-  const moneyAt = code.indexOf("installMoneyGuard(");
-  if (hookAt === -1) {
+  const sf = ts.createSourceFile("motebit-runtime.ts", src, ts.ScriptTarget.Latest, true);
+  const calls = (method: string): ts.CallExpression[] => {
+    const out: ts.CallExpression[] = [];
+    const visit = (n: ts.Node): void => {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === method
+      ) {
+        out.push(n);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    return out;
+  };
+  const hooks = calls("installSensitivityGuard");
+  const money = calls("installMoneyGuard");
+  if (hooks.length === 0) {
     v.push(
       "MotebitRuntime never calls `this.toolRegistry.installSensitivityGuard(...)` — the outbound-while-elevated refusal is not installed on the registry, so every non-loop path runs outbound tools at Medical+. Install it in the constructor, before `installMoneyGuard`.",
     );
-  } else if (moneyAt !== -1 && hookAt > moneyAt) {
+    return v;
+  }
+  if (hooks.length > 1) {
+    v.push(
+      `MotebitRuntime calls \`installSensitivityGuard\` ${hooks.length} times — install the outbound-sensitivity hook exactly once, in the constructor.`,
+    );
+    return v;
+  }
+  const hook = hooks[0]!;
+  const line = sf.getLineAndCharacterOfPosition(hook.getStart(sf)).line + 1;
+  let ctor: ts.Node | undefined = hook.parent;
+  while (ctor != null && !ts.isConstructorDeclaration(ctor)) ctor = ctor.parent;
+  const cls = ctor?.parent;
+  if (
+    ctor == null ||
+    cls == null ||
+    !ts.isClassDeclaration(cls) ||
+    cls.name?.text !== "MotebitRuntime" ||
+    (hook.expression as ts.PropertyAccessExpression).expression.getText(sf) !== "this.toolRegistry"
+  ) {
+    v.push(
+      `\`installSensitivityGuard\` (line ${line}) must be called on \`this.toolRegistry\` inside MotebitRuntime's constructor.`,
+    );
+  }
+  if (money.length > 0 && hook.getStart(sf) > money[0]!.getStart(sf)) {
     v.push(
       "`installSensitivityGuard` is installed AFTER `installMoneyGuard` in packages/runtime/src/motebit-runtime.ts — install the sensitivity hook first.",
     );
   }
+  const isRefusal = (e: ts.Expression): boolean =>
+    ts.isPropertyAccessExpression(e) &&
+    e.name.text === "outboundToolRefusal" &&
+    e.expression.kind === ts.SyntaxKind.ThisKeyword;
+  const arg = hook.arguments.length === 1 ? hook.arguments[0]! : null;
+  let real = false;
+  if (arg != null && ts.isArrowFunction(arg) && !ts.isBlock(arg.body)) {
+    const params = arg.parameters.map((p) => (ts.isIdentifier(p.name) ? p.name.text : null));
+    const body = arg.body;
+    real =
+      params.length === 2 &&
+      params.every((p) => p != null) &&
+      ts.isCallExpression(body) &&
+      isRefusal(body.expression) &&
+      body.arguments.length === 2 &&
+      body.arguments.every((a, i) => ts.isIdentifier(a) && a.text === params[i]);
+  } else if (
+    arg != null &&
+    ts.isCallExpression(arg) &&
+    ts.isPropertyAccessExpression(arg.expression) &&
+    arg.expression.name.text === "bind" &&
+    isRefusal(arg.expression.expression) &&
+    arg.arguments.length === 1 &&
+    arg.arguments[0]!.kind === ts.SyntaxKind.ThisKeyword
+  ) {
+    real = true;
+  }
+  if (!real) {
+    v.push(
+      `\`installSensitivityGuard\` (line ${line}) installs \`${arg?.getText(sf) ?? "(no argument)"}\`, not the outbound refusal — the argument must be \`(def, call) => this.outboundToolRefusal(def, call)\` (both parameters forwarded; the call carries the principal) or \`this.outboundToolRefusal.bind(this)\`.`,
+    );
+  }
+  return v;
+}
+
+/** Synthetic sources `checkGuardInstall` must pass or fail (run before the repo check). */
+const GUARD_INSTALL_SELF_TESTS: ReadonlyArray<{ name: string; install: string; pass: boolean }> = [
+  {
+    name: "the real guard (arrow forwarding def and call) passes",
+    install: "(def, call) => this.outboundToolRefusal(def, call)",
+    pass: true,
+  },
+  { name: "the bound method passes", install: "this.outboundToolRefusal.bind(this)", pass: true },
+  { name: "a stub () => null fails", install: "() => null", pass: false },
+  {
+    name: "a guard that drops the call context fails",
+    install: "(def) => this.outboundToolRefusal(def, undefined)",
+    pass: false,
+  },
+  {
+    name: "another method with the same shape fails",
+    install: "(def, call) => this.somethingElse(def, call)",
+    pass: false,
+  },
+  {
+    name: "a block-bodied guard that returns null fails",
+    install: "(def, call) => { void this.outboundToolRefusal(def, call); return null; }",
+    pass: false,
+  },
+];
+
+function runGuardInstallSelfTests(): string[] {
+  const failed: string[] = [];
+  for (const t of GUARD_INSTALL_SELF_TESTS) {
+    const src = `class MotebitRuntime {\n  constructor() {\n    this.toolRegistry.installSensitivityGuard(${t.install});\n    this.toolRegistry.installMoneyGuard(money.guard);\n  }\n}\n`;
+    const ok = checkGuardInstall(src).length === 0;
+    if (ok !== t.pass) failed.push(t.name);
+  }
+  return failed;
+}
+
+function checkOutboundHook(src: string, slices: MethodSlice[]): string[] {
+  const v: string[] = [];
+  const selfFailed = runGuardInstallSelfTests();
+  if (selfFailed.length > 0) {
+    v.push(
+      `check-sensitivity-routing: ${selfFailed.length} guard-install self-test(s) failed — the gate no longer tells the real guard from a stub: ${selfFailed.join("; ")}. Restore the detection in \`checkGuardInstall\`.`,
+    );
+  }
+  v.push(...checkGuardInstall(src));
 
   const reg = existsSync(REGISTRY) ? stripComments(readFileSync(REGISTRY, "utf-8")) : "";
   const execAt = reg.indexOf("async execute(");
@@ -580,7 +710,7 @@ function main(): void {
 
   if (violations.length === 0) {
     console.log(
-      `✓ check-sensitivity-routing: AI-call entries (runTurn / runTurnStreaming / direct provider.generate) gate on \`assertSensitivityPermitsAiCall\`, the tool registry carries the outbound-sensitivity hook (installed before the money guard, no provider term; executeToolGated and the loop meter refuse before metering; external tools forced outbound), every registered surface (${SURFACE_AFFORDANCES.map((s) => s.surface).join(", ")}) exposes \`/sensitivity\` routed through the canonical runtime setter, and every surface routes recall_memories / list_events through \`recallMemoriesForTool\` / \`queryEventsForTool\` (held to the tool send tier). ${outbound.summary}\n`,
+      `✓ check-sensitivity-routing: ${GUARD_INSTALL_SELF_TESTS.length} guard-install self-test(s) passed; AI-call entries (runTurn / runTurnStreaming / direct provider.generate) gate on \`assertSensitivityPermitsAiCall\`, the tool registry carries the outbound-sensitivity hook (exactly once, in the constructor, the real \`outboundToolRefusal\` guard, installed before the money guard, no provider term; executeToolGated and the loop meter refuse before metering; external tools forced outbound), every registered surface (${SURFACE_AFFORDANCES.map((s) => s.surface).join(", ")}) exposes \`/sensitivity\` routed through the canonical runtime setter, and every surface routes recall_memories / list_events through \`recallMemoriesForTool\` / \`queryEventsForTool\` (held to the tool send tier). ${outbound.summary}\n`,
     );
     return;
   }

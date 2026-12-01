@@ -508,6 +508,30 @@ const TAMPERS: TamperEntry[] = [
     redMarker: "never calls `this.toolRegistry.installSensitivityGuard",
   },
   {
+    name: "gate: a stub guard installed in place of the outbound refusal",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "    this.toolRegistry.installSensitivityGuard((def, call) => this.outboundToolRefusal(def, call));",
+        to: "    this.toolRegistry.installSensitivityGuard(() => null);",
+      },
+    ],
+    command: GATE,
+    redMarker: "installs `() => null`, not the outbound refusal",
+  },
+  {
+    name: "gate self-test: the install argument is no longer checked",
+    edits: [
+      {
+        file: "scripts/check-sensitivity-routing.ts",
+        from: "  if (!real) {",
+        to: "  if (!real && Date.now() < 0) {",
+      },
+    ],
+    command: GATE,
+    redMarker: "a stub () => null fails",
+  },
+  {
     name: "gate: registerOwnerConnectedTool no longer forces outbound",
     edits: [
       {
