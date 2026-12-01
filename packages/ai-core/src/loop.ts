@@ -448,6 +448,7 @@ export interface LoopPolicyGate {
     args: Record<string, unknown>,
     ok: boolean | "denied",
     durationMs: number,
+    deniedReason?: string,
   ): void;
   recordToolCall(ctx: TurnContext, cost?: number): TurnContext;
 }
@@ -1586,6 +1587,18 @@ export async function* runTurnStreaming(
               toolCallsBlocked++;
               toolCallsDenied++;
               const reason = `Money action denied by grant blast-radius meter: ${verdict.denial ?? "denied"}`;
+              // The gate wrote an allowed intent row for this call; the meter
+              // refused it before dispatch, so close that row as a denial —
+              // an open allowed row reads "prepared; effect unknown".
+              deps.policyGate.recordResult?.(
+                turnCtx,
+                decision,
+                toolCall.name,
+                toolCall.args,
+                "denied",
+                0,
+                `money_meter_denied:${verdict.denial ?? "denied"}`,
+              );
               yield {
                 type: "tool_status",
                 name: toolCall.name,

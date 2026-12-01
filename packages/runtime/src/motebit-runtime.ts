@@ -5513,12 +5513,16 @@ export class MotebitRuntime {
     return async (grant, toolName, args) => {
       if (!isProducedGrant(grant)) return { allowed: false, denial: "grant_unverified" };
       // A call the registry's outbound-sensitivity hook will refuse spends
-      // no ceiling and no nonce: refused here, before the meter consumes.
-      // Evaluated without the audit emission — the registry is never
-      // reached, so this is the only record, and it names no tier.
+      // no ceiling and no nonce: the meter is NOT consulted. Nor does the
+      // meter answer for the refusal — its denial text would tell a foreign
+      // caller the owner is elevated. The call proceeds UNMETERED to the
+      // registry, whose hook refuses it with the principal-correct text
+      // (content-free for a foreign call) and which the loop records denied.
+      // Safe if the tier drops in between: `recordMetered` is never called,
+      // so no money capability is minted and the money guard refuses it.
       const def = this.toolRegistry.get(toolName);
       if (def != null && outboundRefusedAt(this.getEffectiveSessionSensitivity(), def)) {
-        return { allowed: false, denial: OUTBOUND_REFUSED_REASON };
+        return { allowed: true };
       }
       const verdict = await this.moneyMeter(grant, toolName, args);
       if (verdict.allowed) this.#moneyDecisions.recordMetered(toolName, args);

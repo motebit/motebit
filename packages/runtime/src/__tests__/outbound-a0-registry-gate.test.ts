@@ -193,18 +193,28 @@ function expectDeniedLedger(audit: InMemoryAuditSink, tool: string): void {
   expect(findUnresolvedActions(audit.getAll()).filter((e) => e.tool === tool)).toEqual([]);
 }
 
-async function selfGrant(owner: {
-  publicKey: Uint8Array;
-  privateKey: Uint8Array;
-}): Promise<{ grant: StandingDelegation; token: DelegationToken }> {
+type Kp = { publicKey: Uint8Array; privateKey: Uint8Array };
+
+async function selfGrant(
+  owner: Kp,
+): Promise<{ grant: StandingDelegation; token: DelegationToken }> {
+  return grantFor(owner, OWNER_ID, owner);
+}
+
+/** The owner's grant to `delegateId` (the owner itself, or a stranger). */
+async function grantFor(
+  owner: Kp,
+  delegateId: string,
+  delegate: Kp,
+): Promise<{ grant: StandingDelegation; token: DelegationToken }> {
   const now = Date.now();
   const grant = await signStandingDelegation(
     {
       grant_id: `grant-a0-${crypto.randomUUID()}`,
       delegator_id: OWNER_ID,
       delegator_public_key: bytesToHex(owner.publicKey),
-      delegate_id: OWNER_ID,
-      delegate_public_key: bytesToHex(owner.publicKey),
+      delegate_id: delegateId,
+      delegate_public_key: bytesToHex(delegate.publicKey),
       scope: "transfer_funds",
       subject: "billing:vendor=acme",
       cadence_ms: 24 * HOUR,
@@ -483,19 +493,80 @@ describe("A0: a refused R4 outbound tool spends no meter", () => {
   });
 
   it("the AI loop: a grant-cleared R4 outbound call is refused before the meter", async () => {
-    const { runtime, ran, owner } = await setup({
+    const { runtime, ran, owner, audit } = await setup({
       mode: "on-device",
       provider: scriptedProvider(TRANSFER.name, ARGS),
     });
     const meter = spyMeter(runtime);
     const g = await selfGrant(owner);
-    await drain(
+    const chunks = await drain(
       runtime.sendMessageStreaming("pay acme", undefined, {
         delegation: { token: g.token, grant: g.grant, revocations: [] },
       }),
     );
     expect(meter).not.toHaveBeenCalled();
     expect(ran[TRANSFER.name]).toBe(0);
+    // The owner reads the plain refusal, never the meter's wording.
+    const done = chunks.find(
+      (c) => c.type === "tool_status" && c.status === "done" && c.name === TRANSFER.name,
+    ) as { outcome?: string; result?: unknown } | undefined;
+    expect(done?.outcome).toBe("denied");
+    expect(String(done?.result)).toMatch(/refused while this session is/);
+    expect(JSON.stringify(chunks)).not.toMatch(/blast-radius meter|outbound_refused/);
+    expectDeniedLedger(audit, TRANSFER.name);
+  });
+
+  it("the AI loop, FOREIGN grant: the refusal is content-free, unmetered, and the ledger closes", async () => {
+    const { runtime, ran, owner, audit } = await setup({
+      mode: "on-device",
+      provider: scriptedProvider(TRANSFER.name, ARGS),
+    });
+    const meter = spyMeter(runtime);
+    const stranger = await generateKeypair();
+    const STRANGER_ID = "stranger-a0-0000-0000-0000-0000000000b0";
+    const g = await grantFor(owner, STRANGER_ID, stranger);
+    const chunks = await drain(
+      runtime.sendMessageStreaming("pay acme", undefined, {
+        foreignPrincipal: true,
+        delegation: {
+          token: g.token,
+          grant: g.grant,
+          revocations: [],
+          presenter: { motebitId: STRANGER_ID, publicKeyHex: bytesToHex(stranger.publicKey) },
+        },
+      } as never),
+    );
+    expect(meter).not.toHaveBeenCalled();
+    expect(ran[TRANSFER.name]).toBe(0);
+    const done = chunks.find(
+      (c) => c.type === "tool_status" && c.status === "done" && c.name === TRANSFER.name,
+    ) as { outcome?: string; result?: unknown } | undefined;
+    expect(done?.outcome).toBe("denied");
+    expect(done?.result).toBe(FOREIGN_REFUSAL_MESSAGE);
+    expect(JSON.stringify(chunks)).not.toMatch(/blast-radius meter|outbound_refused/);
+    expect(JSON.stringify(chunks)).not.toMatch(TIER_WORDS);
+    expectDeniedLedger(audit, TRANSFER.name);
+  });
+
+  it("the loop's meter denial (ceiling exceeded, not elevated) closes the ledger as denied", async () => {
+    const { runtime, ran, owner, audit } = await setup({
+      mode: "on-device",
+      tier: SensitivityLevel.None,
+      provider: scriptedProvider(TRANSFER.name, { ...ARGS, amount_micro: 50_000_000 }),
+    });
+    const g = await selfGrant(owner);
+    await drain(
+      runtime.sendMessageStreaming("pay acme", undefined, {
+        delegation: { token: g.token, grant: g.grant, revocations: [] },
+      }),
+    );
+    expect(ran[TRANSFER.name]).toBe(0);
+    const last = ledger(audit, TRANSFER.name)[0]!;
+    expect(last.decision.allowed).toBe(false);
+    expect(last.decision.reason).toMatch(/^money_meter_denied:/);
+    expect(findUnresolvedActions(audit.getAll()).filter((e) => e.tool === TRANSFER.name)).toEqual(
+      [],
+    );
   });
 
   it("control: the same loop call at None is metered once and runs", async () => {

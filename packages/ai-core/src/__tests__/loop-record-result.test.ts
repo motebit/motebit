@@ -256,6 +256,15 @@ describe("runTurnStreaming — a runtime refusal is DENIED, not failed (A0)", ()
     expect(outcome).toBe("denied");
   });
 
+  it("with NO policy gate (the fallback path), a runtime refusal's chunk outcome is still denied", async () => {
+    const { refuse, isRuntimeRefusal } = refusalWorld();
+    const tools = registry(async () => refuse());
+    const outcome = await doneOutcome(
+      runTurnStreaming(withRefusalDeps(tools, undefined, isRuntimeRefusal), "go"),
+    );
+    expect(outcome).toBe("denied");
+  });
+
   it("control: a handler's look-alike ok:false (not the runtime's mark) stays failed", async () => {
     const { isRuntimeRefusal } = refusalWorld();
     const { gate, recordResult } = gateSpy({ allowed: true, requiresApproval: false, callId: "c" });

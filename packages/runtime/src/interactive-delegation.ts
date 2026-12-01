@@ -402,7 +402,7 @@ export class InteractiveDelegationManager {
         // web_search / read_url; the registry's outbound-sensitivity
         // hook refuses to dispatch this tool while the effective
         // sensitivity is medical/financial/secret, whatever the provider.
-        outbound: true,
+        // (`outbound: true` is the LAST property, below every spread.)
         // api-tier per the hybrid-engine structural preference. Inline
         // registration escapes check-tool-modes' literal scan (it only
         // sweeps exported Definition consts) — tagged here so the registry
@@ -431,6 +431,8 @@ export class InteractiveDelegationManager {
         // point before broadcast. Only meaningful with a payment rail;
         // harmless without one (the tool is R2 and never meters).
         ...(config.buildP2pPayment ? { moneyBinding: "late" as const } : {}),
+        // Last, so no spread can override it (check-tool-outbound).
+        outbound: true,
       },
       // #943 round 9: whose call this is arrives WITH the call (`call`,
       // from the runtime registry) — never from runtime-wide state.

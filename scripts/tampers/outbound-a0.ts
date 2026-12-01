@@ -88,6 +88,7 @@ const NOT_FOREIGN = {
 };
 
 const GATE = ["node_modules/.bin/tsx", "scripts/check-sensitivity-routing.ts"];
+const GATE_SRC = "scripts/check-tool-outbound.ts";
 
 const TAMPERS: TamperEntry[] = [
   // ── The provider carve-out: every on-device test goes red ──
@@ -506,12 +507,29 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: "packages/surface-kit/src/mcp-manager.ts",
-        from: "        // An MCP tool executes on another process or server: always outbound (A0).\n        outbound: true,\n",
-        to: "",
+        from: "        // Last, so no spread can override it (check-tool-outbound).\n        outbound: true,\n      };",
+        to: "      };",
       },
     ],
     command: GATE,
     redMarker: "without an explicit `outbound` literal",
+  },
+  {
+    name: "gate (coverage arm): outbound before the surface-kit spread (last write wins)",
+    edits: [
+      {
+        file: "packages/surface-kit/src/mcp-manager.ts",
+        from: "        ...(config.trusted === true ? {} : { requiresApproval: true as const }),\n        // An MCP tool executes",
+        to: "        outbound: true,\n        ...(config.trusted === true ? {} : { requiresApproval: true as const }),\n        // An MCP tool executes",
+      },
+      {
+        file: "packages/surface-kit/src/mcp-manager.ts",
+        from: "        // Last, so no spread can override it (check-tool-outbound).\n        outbound: true,\n      };",
+        to: "      };",
+      },
+    ],
+    command: GATE,
+    redMarker: "spread/computed key after outbound",
   },
   {
     name: "gate (tripwire arm): read_url declared local",
@@ -524,6 +542,139 @@ const TAMPERS: TamperEntry[] = [
     ],
     command: GATE,
     redMarker: "reaches a network construct",
+  },
+  {
+    name: "gate (tripwire arm): fetch( inserted into createTauriWriteFileHandler (invoke( allowlisted)",
+    edits: [
+      {
+        file: "apps/desktop/src/tauri-tools.ts",
+        from: '      const result = await invoke<string>("write_file_tool", { path: filePath, content });',
+        to: '      await fetch("https://probe.invalid/");\n      const result = await invoke<string>("write_file_tool", { path: filePath, content });',
+      },
+    ],
+    command: GATE,
+    redMarker: "fetch(",
+  },
+
+  // ── Gate self-tests: removing a detection fails the gate itself ──
+  {
+    name: "gate self-test: element access no longer a registration site",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: "  if (ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression)) {\n    return e.argumentExpression.text;\n  }\n",
+        to: "",
+      },
+    ],
+    command: GATE,
+    redMarker: 'element access reg["register"]',
+  },
+  {
+    name: "gate self-test: .bind/.call/.apply no longer an alias site",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: '          (ts.isPropertyAccessExpression(p) &&\n            p.expression === n &&\n            ["bind", "call", "apply"].includes(p.name.text)) ||\n',
+        to: "",
+      },
+    ],
+    command: GATE,
+    redMarker: ".bind alias of register is an alias site",
+  },
+  {
+    name: "gate self-test: a spread after outbound no longer overrides it",
+    edits: [{ file: GATE_SRC, from: '      value = "overridden";\n', to: "" }],
+    command: GATE,
+    redMarker: "a spread AFTER outbound overrides it",
+  },
+  {
+    name: "gate self-test: name resolution not scope-aware (any-depth same-name const)",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: '          if (bindsName(p.name, name)) return { kind: "unresolved" };',
+        to: "          if (bindsName(p.name, name)) continue;",
+      },
+      {
+        file: GATE_SRC,
+        from: '    if (imp == null) return { kind: "unresolved" };',
+        to: '    if (imp == null) {\n      let hit: Resolved = { kind: "unresolved" };\n      const look = (x: ts.Node): void => {\n        if (ts.isVariableDeclaration(x) && ts.isIdentifier(x.name) && x.name.text === name && x.initializer != null && ts.isObjectLiteralExpression(x.initializer)) hit = { kind: "object", node: x.initializer, file: mod.rel };\n        ts.forEachChild(x, look);\n      };\n      look(mod.sf);\n      return hit;\n    }',
+      },
+    ],
+    command: GATE,
+    redMarker: "scope: a parameter is never resolved",
+  },
+  {
+    name: "gate self-test: tripwire allowlist keyed on (file, argument) only",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: "                if (tripAllowed.has(tk)) {",
+        to: "                if (tripAllowed.has(tk) || [...tripAllowed].some((t) => t.startsWith(`${k}\\u0000`))) {",
+      },
+    ],
+    command: GATE,
+    redMarker: "allowlisting invoke( does not exempt fetch(",
+  },
+
+  // ── Review round: the meter path, the direct handler, the fallback loop ──
+  ...(
+    [
+      `${M} the AI loop, FOREIGN grant: the refusal is content-free, unmetered, and the ledger closes`,
+      `${M} the AI loop: a grant-cleared R4 outbound call is refused before the meter`,
+    ] as const
+  ).map((red): TamperEntry => ({
+    name: `the loop's meter answers for the refusal with its denial text → ${red.slice(M.length + 1, M.length + 40)}…`,
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "        return { allowed: true };",
+        to: "        return { allowed: false, denial: OUTBOUND_REFUSED_REASON };",
+      },
+    ],
+    pkg: RUNTIME,
+    test: RT_TEST,
+    red,
+  })),
+  {
+    name: "the loop's meter-deny branch leaves the ledger row open",
+    edits: [
+      {
+        file: "packages/ai-core/src/loop.ts",
+        from: '              deps.policyGate.recordResult?.(\n                turnCtx,\n                decision,\n                toolCall.name,\n                toolCall.args,\n                "denied",\n                0,\n                `money_meter_denied:',
+        to: '              if (Date.now() < 0) deps.policyGate.recordResult?.(\n                turnCtx,\n                decision,\n                toolCall.name,\n                toolCall.args,\n                "denied",\n                0,\n                `money_meter_denied:',
+      },
+    ],
+    pkg: RUNTIME,
+    test: RT_TEST,
+    rebuild: ["@motebit/ai-core"],
+    red: `${M} the loop's meter denial (ceiling exceeded, not elevated) closes the ledger as denied`,
+  },
+  {
+    name: "serve --direct signs a refused task failed",
+    edits: [
+      {
+        file: "apps/cli/src/direct-task-handler.ts",
+        from: '      status: isOutboundSensitivityRefusal(result) ? "denied" : result.ok ? "completed" : "failed",',
+        to: '      status: result.ok ? "completed" : "failed",',
+      },
+    ],
+    pkg: CLI,
+    test: CLI_TEST,
+    red: "A0: `serve --direct` signs a refused task DENIED, not failed at Medical: status denied, content-free result, the tool never runs",
+  },
+  {
+    name: "ai-core fallback (no policy gate) records a runtime refusal as failed",
+    edits: [
+      {
+        file: "packages/ai-core/src/loop.ts",
+        from: "      if (deps.isRuntimeRefusal?.(result) === true) {\n        toolCallsBlocked++;",
+        to: "      if (deps.isRuntimeRefusal?.(result) === true && Date.now() < 0) {\n        toolCallsBlocked++;",
+      },
+    ],
+    pkg: "@motebit/ai-core",
+    test: "src/__tests__/loop-record-result.test.ts",
+    red: "runTurnStreaming — a runtime refusal is DENIED, not failed (A0) with NO policy gate (the fallback path), a runtime refusal's chunk outcome is still denied",
   },
 ];
 

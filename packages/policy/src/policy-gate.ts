@@ -695,6 +695,8 @@ export class PolicyGate {
    * `allowed: false` with reason {@link OUTBOUND_REFUSED_LEDGER_REASON} and a
    * result of `ok: false` — never as a tool failure, and never left open
    * (an open allowed row would read as "prepared; effect unknown").
+   * `deniedReason` names a different runtime refusal (the AI loop's money
+   * meter denial); absent ⇒ the outbound-while-elevated reason.
    */
   recordResult(
     ctx: Pick<TurnContext, "turnId" | "runId">,
@@ -703,6 +705,7 @@ export class PolicyGate {
     args: Record<string, unknown>,
     ok: boolean | "denied",
     durationMs: number,
+    deniedReason?: string,
   ): void {
     if (decision.callId == null) return;
     if (ok === "denied") {
@@ -714,7 +717,7 @@ export class PolicyGate {
         ...decision,
         allowed: false,
         requiresApproval: false,
-        reason: OUTBOUND_REFUSED_LEDGER_REASON,
+        reason: deniedReason ?? OUTBOUND_REFUSED_LEDGER_REASON,
       };
       this.audit.logDecision(ctx.turnId, decision.callId, tool, args, deniedDecision, ctx.runId);
       this.audit.logResult(

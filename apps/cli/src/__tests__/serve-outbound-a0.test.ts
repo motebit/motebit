@@ -30,7 +30,9 @@ import {
 import type { StreamingProvider } from "@motebit/ai-core";
 import type { AIResponse, ContextPack, ToolDefinition } from "@motebit/sdk";
 import { RiskLevel, SensitivityLevel } from "@motebit/sdk";
+import { bytesToHex, generateKeypair } from "@motebit/crypto";
 import { servePrincipalDeps } from "../serve-deps.js";
+import { createDirectTaskHandler } from "../direct-task-handler.js";
 
 const OWNER = "owner-0000-0000-0000-0000000000a0";
 const PEER = "peer-0000-0000-0000-0000000000a0";
@@ -120,7 +122,7 @@ function makeRuntime(tier: SensitivityLevel): { runtime: MotebitRuntime; ran: { 
 type Wiring = "wireServerDeps" | "daemon servePrincipalDeps";
 
 function depsFor(wiring: Wiring, runtime: MotebitRuntime): MotebitServerDeps {
-  const base =
+  const base: MotebitServerDeps =
     wiring === "wireServerDeps"
       ? wireServerDeps(runtime as unknown as ServiceRuntime, { motebitId: OWNER })
       : ({
@@ -222,5 +224,39 @@ describe("A0: the daemon serve deps execute under the served principal", () => {
     expect(owner.ok).toBe(false);
     expect(owner.error).toMatch(/sends data off this device/);
     expect(ran.n).toBe(0);
+  });
+});
+
+describe("A0: `serve --direct` signs a refused task DENIED, not failed", () => {
+  async function directReceipt(tier: SensitivityLevel) {
+    const kp = await generateKeypair();
+    const { runtime, ran } = makeRuntime(tier);
+    const handler = createDirectTaskHandler({
+      runtime: runtime as never,
+      motebitId: OWNER,
+      deviceId: "dev-a0",
+      publicKeyHex: bytesToHex(kp.publicKey),
+      privateKey: kp.privateKey,
+      preferExternalTools: true,
+      log: () => {},
+    });
+    let receipt: Record<string, unknown> = {};
+    for await (const c of handler("send it")) {
+      receipt = (c as { receipt: Record<string, unknown> }).receipt;
+    }
+    return { receipt, ran };
+  }
+
+  it("at Medical: status denied, content-free result, the tool never runs", async () => {
+    const { receipt, ran } = await directReceipt(SensitivityLevel.Medical);
+    expect(receipt["status"]).toBe("denied");
+    expect(receipt["result"]).toBe(FOREIGN_REFUSAL_MESSAGE);
+    expect(ran.n).toBe(0);
+  });
+
+  it("control: at None the task completes", async () => {
+    const { receipt, ran } = await directReceipt(SensitivityLevel.None);
+    expect(receipt["status"]).toBe("completed");
+    expect(ran.n).toBe(1);
   });
 });
