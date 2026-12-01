@@ -141,12 +141,12 @@ describe("M1 controls: legitimate local P2P hires are unchanged", () => {
     }
   });
 
-  it("zero-cost listing: worker_not_payable", async () => {
+  it("zero-cost listing: no_routing (a free worker has no P2P payment to make)", async () => {
     const { kp, agent } = await newWorker();
     await listWorker(agent.motebitId, "free_cap", deriveSolanaAddress(kp.publicKey), 0);
     const r = await resolve("free_cap", agent.motebitId);
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error.code).toBe("worker_not_payable");
+    if (!r.ok) expect(r.error.code).toBe("no_routing");
   });
 
   it("self-delegation: the caller is never its own worker (no_routing)", async () => {

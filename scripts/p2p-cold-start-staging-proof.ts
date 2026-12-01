@@ -30,6 +30,8 @@
  *                         (funded with USDC + >= 0.005 SOL on the staging chain)
  *   SOLANA_RPC_URL        the chain RPC the staging relay's verifier uses
  *   CAPABILITY            capability to delegate, e.g. web_search
+ *   WORKER_MOTEBIT_ID     the worker to pay. The harness PINS it: a paid hire
+ *                         is never chosen by the relay's discovery order.
  * Optional:
  *   SOLANA_USDC_MINT      USDC SPL mint the delegator pays in. Defaults to the
  *                         mainnet mint. Set to USDC_MINT_DEVNET
@@ -64,6 +66,7 @@ const REQUIRED = [
   "DELEGATOR_SEED_HEX",
   "SOLANA_RPC_URL",
   "CAPABILITY",
+  "WORKER_MOTEBIT_ID",
 ] as const;
 
 function usage(missing: string): never {
@@ -87,6 +90,7 @@ async function main(): Promise<void> {
   const seedHex = process.env.DELEGATOR_SEED_HEX!.replace(/^0x/, "");
   const rpcUrl = process.env.SOLANA_RPC_URL!;
   const capability = process.env.CAPABILITY!;
+  const workerId = process.env.WORKER_MOTEBIT_ID!;
   const dryRun = process.env.DRY_RUN !== "0";
   const prompt = process.env.PROMPT ?? `staging cold-start P2P proof for "${capability}"`;
   const timeoutMs = Number(process.env.TIMEOUT_MS ?? "60000");
@@ -111,7 +115,7 @@ async function main(): Promise<void> {
   log(`pinned relay key ${relayPublicKeyHex.slice(0, 12)}…`);
 
   // ── PLAN (read-only; no funds move) ──────────────────────────────────────
-  // 1. discover a payable P2P worker
+  // 1. discover the PINNED worker (never the first one discovery returns)
   const disc = (await (
     await fetch(`${relayUrl}/api/v1/agents/discover?capability=${encodeURIComponent(capability)}`)
   ).json()) as {
@@ -123,12 +127,13 @@ async function main(): Promise<void> {
   };
   const worker = (disc.agents ?? []).find(
     (a) =>
+      a.motebit_id === workerId &&
       a.motebit_id !== motebitId &&
       a.settlement_address != null &&
       String(a.settlement_modes ?? "").includes("p2p"),
   );
   if (!worker) {
-    log(`✗ no P2P-capable worker advertises "${capability}" on ${relayUrl}.`);
+    log(`✗ worker ${workerId} does not advertise "${capability}" P2P-eligibly on ${relayUrl}.`);
     log(`  Enable one: fly secrets set MOTEBIT_SETTLEMENT_MODES=relay,p2p on a staging worker.`);
     process.exit(1);
   }
@@ -153,10 +158,10 @@ async function main(): Promise<void> {
   const listing = (await (
     await fetch(`${relayUrl}/api/v1/agents/${worker.motebit_id}/listing`, { headers: authHeaders })
   ).json()) as { pricing?: Array<{ capability?: string; unit_cost?: number }> };
-  const priced =
-    (listing.pricing ?? []).find((p) => p.capability === capability) ?? (listing.pricing ?? [])[0];
-  if (priced?.unit_cost == null || priced.unit_cost <= 0) {
-    log(`✗ worker has no positive price for "${capability}".`);
+  // The entry for the EXACT capability only — the price the client binds to.
+  const priced = (listing.pricing ?? []).find((p) => p.capability === capability);
+  if (priced?.unit_cost == null || !(priced.unit_cost > 0)) {
+    log(`✗ worker has no positive price for exactly "${capability}".`);
     process.exit(1);
   }
   const amountMicro = toMicro(priced.unit_cost);
@@ -205,6 +210,8 @@ async function main(): Promise<void> {
     authToken,
     prompt,
     capability,
+    // Pinned: the worker the plan above priced, never a discovery pick.
+    targetWorkerId: workerId,
     relayPublicKeyHex,
     buildP2pPayment: (req) => rail.buildP2pPayment!(req),
     acknowledgeNoHistoryRisk: true,
