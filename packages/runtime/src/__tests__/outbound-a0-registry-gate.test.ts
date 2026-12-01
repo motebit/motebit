@@ -586,3 +586,35 @@ describe("A0: a refused R4 outbound tool spends no meter", () => {
     expect(ran[TRANSFER.name]).toBe(1);
   });
 });
+
+describe("A0: the refusal reads the EFFECTIVE tier, not the session tier", () => {
+  // The session tier stays None throughout; only the goal run's content
+  // floor elevates. A predicate that read `_sessionSensitivity` would run
+  // the outbound tool here. External provider mode (byok): no provider is
+  // wired, so entering the run does not trip the AI-call gate.
+  it("a Secret goal run's content floor refuses an outbound tool on invokeLocalTool and registry execute; end() releases it", async () => {
+    const { runtime, ran } = await setup({
+      provider: null,
+      mode: "byok",
+      tier: SensitivityLevel.None,
+    });
+    const run = runtime.beginGoalRun({ prompt: "p", sensitivity: SensitivityLevel.Secret });
+    try {
+      const viaInvoke = await runtime.invokeLocalTool(OUT.name, {});
+      expect(isOutboundSensitivityRefusal(viaInvoke)).toBe(true);
+      expect(viaInvoke.error).toMatch(OWNER_REFUSAL);
+      const viaRegistry = await runtime.getToolRegistry().execute(OUT.name, {});
+      expect(isOutboundSensitivityRefusal(viaRegistry)).toBe(true);
+      expect(ran[OUT.name]).toBe(0);
+      // A local tool still runs inside the run.
+      expect((await runtime.invokeLocalTool(LOCAL.name, {})).ok).toBe(true);
+    } finally {
+      run.end();
+    }
+    const after = await runtime.invokeLocalTool(OUT.name, {});
+    expect(after.ok).toBe(true);
+    expect(isOutboundSensitivityRefusal(after)).toBe(false);
+    expect((await runtime.getToolRegistry().execute(OUT.name, {})).ok).toBe(true);
+    expect(ran[OUT.name]).toBe(2);
+  });
+});

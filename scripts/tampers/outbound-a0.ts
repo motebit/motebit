@@ -10,6 +10,8 @@
  *   - the provider-sovereign carve-out (`outboundToolRefusal`) — restoring
  *     `|| this.providerIsSovereign()` turns every ON-DEVICE test red;
  *   - fail-closed `outbound !== false` (outbound-sensitivity.ts);
+ *   - the predicate reads the EFFECTIVE tier (`context.effective`), never
+ *     the session tier alone — a goal run's content floor elevates it;
  *   - content-free for foreign calls (`outboundToolRefusal`), the attached
  *     surface's principal, the mcp-server / wireServerDeps / daemon threading
  *     of the served principal;
@@ -210,6 +212,21 @@ const TAMPERS: TamperEntry[] = [
     pkg: RUNTIME,
     test: RT_TEST,
     red: `${U} a tool with undefined \`outbound\` is refused at Medical`,
+  },
+
+  // ── The predicate reads the EFFECTIVE tier (session × slab × content floor) ──
+  {
+    name: "the refusal reads the session tier instead of the effective tier",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "    if (!outboundRefusedAt(context.effective, def)) return null;",
+        to: "    if (!outboundRefusedAt(this._sessionSensitivity, def)) return null;",
+      },
+    ],
+    pkg: RUNTIME,
+    test: RT_TEST,
+    red: "A0: the refusal reads the EFFECTIVE tier, not the session tier a Secret goal run's content floor refuses an outbound tool on invokeLocalTool and registry execute; end() releases it",
   },
 
   // ── Content-free for every non-owner call ──
