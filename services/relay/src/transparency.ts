@@ -80,9 +80,11 @@ export const DECLARATION_CONTENT = {
         "last heartbeat timestamp",
         "expires_at TTL",
         "optional device label (claiming_device_name) when set by user during pairing",
+        "for each pairing session: the motebit_id, the initiating and approved device ids, the pairing code, its status, the claiming device's Ed25519 and X25519 public keys, and its created and expiry times",
+        "for an approved pairing that transfers the identity key: the key-transfer payload (pairing_sessions.key_transfer_payload) — the identity's private-key seed ENCRYPTED to the claiming device's X25519 key (the relay never holds the decryption key), with the identity public key it carries (identity_pubkey_check — the only field kept once the payload is cleared)",
       ],
       retention_window:
-        "discovery fields (endpoint_url, capabilities) are cleared when the motebit deregisters, is revoked, or 90 days pass without a heartbeat (the lease); the row itself — motebit_id, public key, guardian key, settlement configuration — is retained until revocation, and revocation keeps the row with its revoked mark so the identity's binding and its end stay verifiable (#703, since 2026-09-24)",
+        "discovery fields (endpoint_url, capabilities) are cleared when the motebit deregisters, is revoked, or 90 days pass without a heartbeat (the lease); the row itself — motebit_id, public key, guardian key, settlement configuration — is retained until revocation, and revocation keeps the row with its revoked mark so the identity's binding and its end stay verifiable (#703, since 2026-09-24). Pairing sessions: the key-transfer payload is served only within the session's window (5 minutes from initiation, restarted at approval — at most about 10 minutes in all). Its encrypted seed, and every other field except the public identity key check (identity_pubkey_check, the identity's public key, which is kept with the session row), is cleared when the session is denied and by the task-cleanup loop within about a minute of the window's end; the whole payload is cleared when a key succession retires the key it carries. Payloads already stored when migration v62 ran were cleared the same way by it, but copies already in backups, database replicas or logs are not recalled. The rest of a pairing session row, device label included, has no TTL and is not removed",
     },
     // Its own category, not a line under presence: presence is TTL-governed
     // and this table is not, and one `retention_window` string per category
@@ -249,7 +251,8 @@ export const DECLARATION_CONTENT = {
       kind: "device_label",
       collected_when: "optional user input during multi-device pairing",
       stored_in: "pairing_sessions.claiming_device_name",
-      retention: "until pairing session expires (short-lived)",
+      retention:
+        "indefinite — pairing session rows have no TTL and are not removed; on approval the label is also the paired device's name in the device registry (indefinite, see device_registry)",
       shared_with: "none",
     },
     {

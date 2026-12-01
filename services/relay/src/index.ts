@@ -184,7 +184,7 @@ import {
 } from "./accounts.js";
 import { allocationEscrowHeld } from "./dispute-fund-ledger.js";
 import { allocationHoldPayer, forwardOf, moveAllocationMoney } from "./allocation-escrow.js";
-import { createPairingTables, registerPairingRoutes } from "./pairing.js";
+import { createPairingTables, registerPairingRoutes, sweepExpiredKeyTransfers } from "./pairing.js";
 import { registerStateExportRoutes } from "./state-export.js";
 import { registerTrustGraphRoutes } from "./trust-graph.js";
 import { registerListingsRoutes } from "./listings.js";
@@ -1494,6 +1494,17 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
   };
   const taskCleanupInterval = superviseInterval(loopSupervisor, "task-cleanup", 60_000, () => {
     const now = Date.now();
+    // Pairing key transfers: the encrypted identity seed of an expired or
+    // denied session is cleared (pairing.ts, "Key-transfer retention").
+    // First, and in its own guard: a throw from any later step of this tick
+    // must not stop it, and a failure here must not starve them.
+    try {
+      sweepExpiredKeyTransfers(moteDb.db, now);
+    } catch (err: unknown) {
+      logger.warn("pairing.key_transfer_sweep_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     // Mark, then expire, tasks past their TTL, and release stale
     // allocation holds (sweepTaskLifecycle above).
     sweepTaskLifecycle(now);
