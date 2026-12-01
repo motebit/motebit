@@ -13,6 +13,7 @@ import {
   createRelayCapabilitiesFetcher,
   servedToolNames,
   TaskClaimCoordinator,
+  AGENT_COMMAND_SEALED_CAPABILITY,
 } from "@motebit/runtime";
 import type { MintToken, RuntimeConfig } from "@motebit/runtime";
 import { attachedServePrincipalDeps, servePrincipalDeps } from "./serve-deps.js";
@@ -53,12 +54,16 @@ import { loadFullConfig, extractPersonality } from "./config.js";
 import { applyLaunchProvider } from "./provider-config.js";
 import { createRunLedgerReader } from "./run-ledger-reader.js";
 import { LIVENESS_SESSION_GAP_MS } from "./runtime-coverage.js";
-import { handleRelayCommandFrame } from "./relay-command-frame.js";
+import {
+  commandKeyFrom,
+  handleRelayCommandFrame,
+  type RelayCommandFrame,
+} from "./relay-command-frame.js";
 import { loadActiveSigningKey, IdentityKeyError } from "./identity.js";
 import { createDirectTaskHandler } from "./direct-task-handler.js";
 import { createGrantPresenter, daemonGrantRelayUrls } from "./subcommands/grant.js";
 import { registerWithRelay, type RelayRegistrationHandle } from "./relay-registration.js";
-import { createRelaySyncSocket } from "./relay-sync-socket.js";
+import { createRelaySyncSocket, SYNC_PAUSED_LINE } from "./relay-sync-socket.js";
 import { cliRuntimeConfig, daemonRelay } from "./sync-configured.js";
 import { createDaemonRelaySync } from "./daemon-relay-sync.js";
 import { startRunEventSync, startServeEventSync, type CliEventPush } from "./cli-event-push.js";
@@ -485,357 +490,361 @@ export async function handleRun(config: CliConfig): Promise<void> {
       deviceId: fullConfig.device_id ?? undefined,
       privateKey: () => privKeyBytes,
     });
-    const eventTransport = relaySync.transport;
-    if (!relaySync.e2e) {
-      console.log(
-        "Sync: the identity key is not available — events sync UNENCRYPTED from this process",
-      );
-    }
+    // No identity key ⇒ no sync key ⇒ nothing is built: no socket, no
+    // event push, no plan sync, no HTTP fallback. The daemon runs its goals
+    // locally and holds no relay socket, so a remote command is answered
+    // "nothing delivered" by the relay. It used to sync in plaintext.
+    if (relaySync == null) {
+      console.log(SYNC_PAUSED_LINE);
+    } else {
+      const eventTransport = relaySync.transport;
 
-    const cliCapabilities = [
-      DeviceCapability.StdioMcp,
-      DeviceCapability.HttpMcp,
-      DeviceCapability.FileSystem,
-      DeviceCapability.Keyring,
-      DeviceCapability.Background,
-      // The daemon wires the durable halt + approval stores, so it can
-      // honor a stop and decide a queued approval. The relay routes
-      // those verbs by it.
-      DeviceCapability.UnattendedRuntime,
-      // And this is the process that FIRES goals, so the run ledger is
-      // its own record. `motebit serve` announces the capability above
-      // and not this one — it can be stopped, and it has nothing to
-      // report. Announced here and nowhere else.
-      DeviceCapability.RunLedger,
-    ];
+      const cliCapabilities = [
+        DeviceCapability.StdioMcp,
+        DeviceCapability.HttpMcp,
+        DeviceCapability.FileSystem,
+        DeviceCapability.Keyring,
+        DeviceCapability.Background,
+        // The daemon wires the durable halt + approval stores, so it can
+        // honor a stop and decide a queued approval. The relay routes
+        // those verbs by it.
+        DeviceCapability.UnattendedRuntime,
+        // And this is the process that FIRES goals, so the run ledger is
+        // its own record. `motebit serve` announces the capability above
+        // and not this one — it can be stopped, and it has nothing to
+        // report. Announced here and nowhere else.
+        DeviceCapability.RunLedger,
+        // It opens and answers sealed commands (spec/signed-request-envelope-v1.md
+        // §11); the relay routes a sealed request only to a peer saying so.
+        AGENT_COMMAND_SEALED_CAPABILITY,
+      ];
 
-    wsAdapter = createRelaySyncSocket({
-      ...(operator !== undefined
-        ? { syncUrl: operator.relayUrl, fallbackToken: operator.token }
-        : { syncUrl }),
-      motebitId,
-      // Declared, not invented. The relay groups peers by machine to
-      // decide whether two unattended runtimes share a database; without
-      // this it assigns a random id per connection and reads this
-      // process and `motebit serve` as two separate machines.
-      deviceId: fullConfig.device_id ?? undefined,
-      // Read at each mint. Shutdown zero-fills the key AND drops this
-      // reference, so a reconnect after it falls back instead of minting
-      // from zeroed bytes (the source also refuses an all-zero key).
-      privateKey: () => privKeyBytes,
-      onMintError: (err: unknown) => {
-        console.warn(
-          `Warning: could not mint a relay sync token (${sanitizeRelayText(err instanceof Error ? err.message : String(err))}) — connecting with the configured token instead`,
-        );
-      },
-      capabilities: cliCapabilities,
-      httpFallback: eventTransport.remote,
-      localStore: moteDb.eventStore,
-      ...(eventTransport.e2e ? { payloads: "e2e" as const } : {}),
-    });
-
-    // Handle agent task requests and proposal events
-    if (privKeyBytes) {
-      const privateKey = privKeyBytes;
-      // One task, one body: every serving body of this identity receives the
-      // broadcast; only the one the relay grants runs it (task-claim.ts).
-      const taskClaims = new TaskClaimCoordinator({
-        send: (frame) => wsAdapter!.sendRaw(frame),
-        onEvent: (e) => {
-          if (e.kind === "rejected" && e.reason !== "already_claimed") {
-            console.log(
-              `Agent task ${e.taskId.slice(0, 8)}... not claimed: ${sanitizeRelayText(e.reason)}`,
-            );
-          } else if (e.kind === "grant_timeout") {
-            console.log(`Agent task ${e.taskId.slice(0, 8)}... claim unanswered — dropped`);
-          }
+      const socket = createRelaySyncSocket({
+        ...(operator !== undefined
+          ? { syncUrl: operator.relayUrl, fallbackToken: operator.token }
+          : { syncUrl }),
+        motebitId,
+        // Declared, not invented. The relay groups peers by machine to
+        // decide whether two unattended runtimes share a database; without
+        // this it assigns a random id per connection and reads this
+        // process and `motebit serve` as two separate machines.
+        deviceId: fullConfig.device_id ?? undefined,
+        // Read at each mint. Shutdown zero-fills the key AND drops this
+        // reference, so a reconnect after it falls back instead of minting
+        // from zeroed bytes (the source also refuses an all-zero key).
+        privateKey: () => privKeyBytes,
+        onMintError: (err: unknown) => {
+          console.warn(
+            `Warning: could not mint a relay sync token (${sanitizeRelayText(err instanceof Error ? err.message : String(err))}) — connecting with the configured token instead`,
+          );
         },
+        capabilities: cliCapabilities,
+        encKey: relaySync.encKey,
+        httpFallback: eventTransport.remote,
+        localStore: moteDb.eventStore,
       });
-      wsAdapter.onCustomMessage((msg) => {
-        if (taskClaims.handleFrame(msg)) return;
-        // Proposal fan-out events
-        if (msg.type === "proposal") {
-          const proposalId = (msg.proposal_id as string | undefined)?.slice(0, 12) ?? "?";
-          const initiator = (msg.initiator_motebit_id as string | undefined)?.slice(0, 12) ?? "?";
-          console.log(
-            `\nIncoming proposal ${proposalId}... from ${initiator}...: Use /proposal ${proposalId} to view or respond.`,
-          );
-          return;
-        }
-        if (msg.type === "proposal_response") {
-          const proposalId = (msg.proposal_id as string | undefined)?.slice(0, 12) ?? "?";
-          const responder = (msg.responder_motebit_id as string | undefined)?.slice(0, 12) ?? "?";
-          const response = (msg.response as string | undefined) ?? "?";
-          console.log(`\nProposal ${proposalId}... response from ${responder}...: ${response}`);
-          return;
-        }
-        if (msg.type === "proposal_finalized") {
-          const proposalId = (msg.proposal_id as string | undefined)?.slice(0, 12) ?? "?";
-          const status = (msg.status as string | undefined) ?? "?";
-          console.log(`\nProposal ${proposalId}... finalized: ${status}`);
-          return;
-        }
-        if (msg.type === "collaborative_step_result") {
-          const proposalId = (msg.proposal_id as string | undefined)?.slice(0, 12) ?? "?";
-          const stepId = (msg.step_id as string | undefined)?.slice(0, 8) ?? "?";
-          const stepStatus = (msg.status as string | undefined) ?? "?";
-          const contributor = (msg.motebit_id as string | undefined)?.slice(0, 12) ?? "?";
-          console.log(
-            `\nCollaborative step ${stepId}... (proposal ${proposalId}...) ${stepStatus} by ${contributor}...`,
-          );
-          return;
-        }
+      if (socket == null) throw new Error("the keyed relay socket was not built with its key");
+      wsAdapter = socket;
 
-        // Handle remote command requests (forwarded by relay).
-        // Fail-closed: the relay's word is transport, not authorization
-        // — only a signed-request-envelope@1.0 from this agent's own
-        // identity executes (daemon-desktop unification, increment 4).
-        if (msg.type === "command_request") {
-          const cmdMsg = msg as unknown as {
-            id: string;
-            command: string;
-            args?: string;
-            envelope?: unknown;
-          };
-          // One handler, shared with serve's below and drivable by the
-          // integration harness — see relay-command-frame.ts.
-          void handleRelayCommandFrame(cmdMsg, {
-            runtime,
-            motebitId,
-            identityPublicKey: identity.identity.public_key,
-            checkReplay: (sig) => replayGuard().check(sig),
-            reply: (payload) => wsAdapter!.sendRaw(payload),
-          });
-          return;
-        }
-
-        if (msg.type === "task_request" && msg.task != null) {
-          // Refuse BEFORE claiming. The chokepoint in `handleAgentTask`
-          // will refuse this work, but a claimed task is not
-          // re-dispatched — so claiming first would black-hole it, and
-          // the submitter (who cleared the settlement gates to get here)
-          // would learn nothing until it timed out. Leaving it unclaimed
-          // lets the relay offer it elsewhere.
-          // Both reads are guarded, and neither failure is swallowed.
-          // This handler runs inside the ws-adapter's
-          // `catch { /* ignore malformed messages */ }`, so a throw
-          // here would drop the task with no log at all — a refusal
-          // indistinguishable from never having arrived. Every sibling
-          // honoring call in this file logs its failure; this one used
-          // to discard it.
-          let runHalt: import("@motebit/sdk").HaltRequest | null = null;
-          try {
-            runHalt = runtime.haltInForce();
-          } catch (err: unknown) {
+      // Handle agent task requests and proposal events
+      if (privKeyBytes) {
+        const privateKey = privKeyBytes;
+        // One task, one body: every serving body of this identity receives the
+        // broadcast; only the one the relay grants runs it (task-claim.ts).
+        const taskClaims = new TaskClaimCoordinator({
+          send: (frame) => wsAdapter!.sendRaw(frame),
+          onEvent: (e) => {
+            if (e.kind === "rejected" && e.reason !== "already_claimed") {
+              console.log(
+                `Agent task ${e.taskId.slice(0, 8)}... not claimed: ${sanitizeRelayText(e.reason)}`,
+              );
+            } else if (e.kind === "grant_timeout") {
+              console.log(`Agent task ${e.taskId.slice(0, 8)}... claim unanswered — dropped`);
+            }
+          },
+        });
+        wsAdapter.onCustomMessage((msg) => {
+          if (taskClaims.handleFrame(msg)) return;
+          // Proposal fan-out events
+          if (msg.type === "proposal") {
+            const proposalId = (msg.proposal_id as string | undefined)?.slice(0, 12) ?? "?";
+            const initiator = (msg.initiator_motebit_id as string | undefined)?.slice(0, 12) ?? "?";
             console.log(
-              `[halt] could not read halt state, refusing the task to be safe: ${sanitizeRelayText(err instanceof Error ? err.message : String(err))}`,
+              `\nIncoming proposal ${proposalId}... from ${initiator}...: Use /proposal ${proposalId} to view or respond.`,
             );
             return;
           }
-          if (runHalt != null) {
-            void runtime.honorHalts().catch((err: unknown) => {
-              console.log(
-                `[halt] honoring failed (will retry): ${sanitizeRelayText(err instanceof Error ? err.message : String(err))}`,
-              );
-            });
-            console.log(`\nAgent task not claimed — halted (${runHalt.halt_id.slice(0, 8)})`);
+          if (msg.type === "proposal_response") {
+            const proposalId = (msg.proposal_id as string | undefined)?.slice(0, 12) ?? "?";
+            const responder = (msg.responder_motebit_id as string | undefined)?.slice(0, 12) ?? "?";
+            const response = (msg.response as string | undefined) ?? "?";
+            console.log(`\nProposal ${proposalId}... response from ${responder}...: ${response}`);
             return;
           }
-          const task = msg.task as AgentTask;
+          if (msg.type === "proposal_finalized") {
+            const proposalId = (msg.proposal_id as string | undefined)?.slice(0, 12) ?? "?";
+            const status = (msg.status as string | undefined) ?? "?";
+            console.log(`\nProposal ${proposalId}... finalized: ${status}`);
+            return;
+          }
+          if (msg.type === "collaborative_step_result") {
+            const proposalId = (msg.proposal_id as string | undefined)?.slice(0, 12) ?? "?";
+            const stepId = (msg.step_id as string | undefined)?.slice(0, 8) ?? "?";
+            const stepStatus = (msg.status as string | undefined) ?? "?";
+            const contributor = (msg.motebit_id as string | undefined)?.slice(0, 12) ?? "?";
+            console.log(
+              `\nCollaborative step ${stepId}... (proposal ${proposalId}...) ${stepStatus} by ${contributor}...`,
+            );
+            return;
+          }
 
-          // Check if we have the required capabilities
-          const requiredCaps = task.required_capabilities ?? [];
-          if (requiredCaps.length > 0) {
-            const missingCaps = requiredCaps.filter((c) => !cliCapabilities.includes(c));
-            if (missingCaps.length > 0) {
+          // Handle remote command requests (forwarded by relay).
+          // Fail-closed: the relay's word is transport, not authorization
+          // — only a signed-request-envelope@1.0 from this agent's own
+          // identity executes (daemon-desktop unification, increment 4).
+          if (msg.type === "command_request") {
+            const cmdMsg = msg as unknown as RelayCommandFrame;
+            // One handler, shared with serve's below and drivable by the
+            // integration harness — see relay-command-frame.ts.
+            void handleRelayCommandFrame(cmdMsg, {
+              runtime,
+              motebitId,
+              identityPublicKey: identity.identity.public_key,
+              commandKey: commandKeyFrom(() => privKeyBytes),
+              checkReplay: (sig) => replayGuard().check(sig),
+              reply: (payload) => wsAdapter!.sendRaw(payload),
+            });
+            return;
+          }
+
+          if (msg.type === "task_request" && msg.task != null) {
+            // Refuse BEFORE claiming. The chokepoint in `handleAgentTask`
+            // will refuse this work, but a claimed task is not
+            // re-dispatched — so claiming first would black-hole it, and
+            // the submitter (who cleared the settlement gates to get here)
+            // would learn nothing until it timed out. Leaving it unclaimed
+            // lets the relay offer it elsewhere.
+            // Both reads are guarded, and neither failure is swallowed.
+            // This handler runs inside the ws-adapter's
+            // `catch { /* ignore malformed messages */ }`, so a throw
+            // here would drop the task with no log at all — a refusal
+            // indistinguishable from never having arrived. Every sibling
+            // honoring call in this file logs its failure; this one used
+            // to discard it.
+            let runHalt: import("@motebit/sdk").HaltRequest | null = null;
+            try {
+              runHalt = runtime.haltInForce();
+            } catch (err: unknown) {
               console.log(
-                `\nAgent task ${task.task_id.slice(0, 8)}... skipped (missing: ${missingCaps.join(", ")})`,
+                `[halt] could not read halt state, refusing the task to be safe: ${sanitizeRelayText(err instanceof Error ? err.message : String(err))}`,
               );
               return;
             }
-          }
-
-          console.log(
-            `\nAgent task received: ${task.task_id.slice(0, 8)}... prompt: "${task.prompt.slice(0, 80)}"`,
-          );
-
-          // Claim the task; execute and post the receipt only on the
-          // relay's grant (another body of this identity may win it).
-          taskClaims.offer(task.task_id, async () => {
-            try {
-              let receipt: import("@motebit/sdk").ExecutionReceipt | undefined;
-              for await (const chunk of runtime.handleAgentTask(
-                task,
-                privateKey,
-                deviceId,
-                undefined,
-                {
-                  delegatedScope: task.delegated_scope,
-                },
-              )) {
-                if (chunk.type === "task_result") {
-                  receipt = chunk.receipt;
-                }
-              }
-
-              if (receipt) {
-                // POST receipt to relay: a configured master token first,
-                // else a minted `task:result` (#827; taskResultBearer).
-                const resultUrl = `${operator?.relayUrl ?? syncUrl}/agent/${motebitId}/task/${task.task_id}/result`;
-                const deviceId = fullConfig.device_id;
-                const resultToken = await taskResultBearer({
-                  masterToken: operator?.token,
-                  mintTaskResult:
-                    deviceId != null
-                      ? async () =>
-                          (
-                            await mintAudienceToken(
-                              { mid: motebitId, did: deviceId, aud: "task:result" },
-                              privateKey,
-                            )
-                          ).token
-                      : null,
-                });
-                await fetch(resultUrl, {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/json",
-                    Authorization: `Bearer ${resultToken}`,
-                  },
-                  body: JSON.stringify(receipt),
-                });
+            if (runHalt != null) {
+              void runtime.honorHalts().catch((err: unknown) => {
                 console.log(
-                  `Agent task ${task.task_id.slice(0, 8)}... ${receipt.status}. Tools: [${receipt.tools_used.join(", ")}]`,
+                  `[halt] honoring failed (will retry): ${sanitizeRelayText(err instanceof Error ? err.message : String(err))}`,
+                );
+              });
+              console.log(`\nAgent task not claimed — halted (${runHalt.halt_id.slice(0, 8)})`);
+              return;
+            }
+            const task = msg.task as AgentTask;
+
+            // Check if we have the required capabilities
+            const requiredCaps = task.required_capabilities ?? [];
+            if (requiredCaps.length > 0) {
+              const missingCaps = requiredCaps.filter((c) => !cliCapabilities.includes(c));
+              if (missingCaps.length > 0) {
+                console.log(
+                  `\nAgent task ${task.task_id.slice(0, 8)}... skipped (missing: ${missingCaps.join(", ")})`,
+                );
+                return;
+              }
+            }
+
+            console.log(
+              `\nAgent task received: ${task.task_id.slice(0, 8)}... prompt: "${task.prompt.slice(0, 80)}"`,
+            );
+
+            // Claim the task; execute and post the receipt only on the
+            // relay's grant (another body of this identity may win it).
+            taskClaims.offer(task.task_id, async () => {
+              try {
+                let receipt: import("@motebit/sdk").ExecutionReceipt | undefined;
+                for await (const chunk of runtime.handleAgentTask(
+                  task,
+                  privateKey,
+                  deviceId,
+                  undefined,
+                  {
+                    delegatedScope: task.delegated_scope,
+                  },
+                )) {
+                  if (chunk.type === "task_result") {
+                    receipt = chunk.receipt;
+                  }
+                }
+
+                if (receipt) {
+                  // POST receipt to relay: a configured master token first,
+                  // else a minted `task:result` (#827; taskResultBearer).
+                  const resultUrl = `${operator?.relayUrl ?? syncUrl}/agent/${motebitId}/task/${task.task_id}/result`;
+                  const deviceId = fullConfig.device_id;
+                  const resultToken = await taskResultBearer({
+                    masterToken: operator?.token,
+                    mintTaskResult:
+                      deviceId != null
+                        ? async () =>
+                            (
+                              await mintAudienceToken(
+                                { mid: motebitId, did: deviceId, aud: "task:result" },
+                                privateKey,
+                              )
+                            ).token
+                        : null,
+                  });
+                  await fetch(resultUrl, {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${resultToken}`,
+                    },
+                    body: JSON.stringify(receipt),
+                  });
+                  console.log(
+                    `Agent task ${task.task_id.slice(0, 8)}... ${receipt.status}. Tools: [${receipt.tools_used.join(", ")}]`,
+                  );
+                }
+              } catch (err: unknown) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                console.error(
+                  `Agent task ${task.task_id.slice(0, 8)}... error: ${sanitizeRelayText(errMsg)}`,
                 );
               }
-            } catch (err: unknown) {
-              const errMsg = err instanceof Error ? err.message : String(err);
-              console.error(
-                `Agent task ${task.task_id.slice(0, 8)}... error: ${sanitizeRelayText(errMsg)}`,
-              );
-            }
-          });
-        }
-      });
+            });
+          }
+        });
 
-      console.log(
-        `Agent surface: active (WS → ${syncUrl.replace(/^http/, "ws")}/ws/sync/${motebitId})`,
-      );
-    } else {
-      console.log("Agent surface: inactive — passphrase required to sign auth tokens");
-    }
-
-    wsAdapter.connect();
-
-    // Bind the configured relay for the hardware-attestation capabilities
-    // read only (design runtime-relay-binding 4b §3.5): no delegation tool,
-    // no tap, no plan-step adapter — goals stay adapterless (the scheduler
-    // drives its own PlanEngine). The plan-step adapter that used to be
-    // wired here was dead: nothing drove the runtime's plan engine.
-    bindRelayForCapabilitiesRead(runtime, {
-      syncUrl,
-      operator,
-      motebitId,
-      deviceId: fullConfig.device_id,
-      privateKey: () => privKeyBytes,
-    });
-
-    // Register with agent discovery registry so other motebits can find this
-    // daemon — signed as THIS motebit (bootstrap → register → listing →
-    // heartbeat), never with the operator's sync token and never
-    // unauthenticated. See relay-registration.ts.
-    if (privKeyBytes && fullConfig.device_id && fullConfig.device_public_key) {
-      // Advertise only what another principal may be served (#880) — the
-      // same `localOnly` rule web / desktop / mobile advertise by. A
-      // relay-dispatched task runs with no localOnly tool, so advertising
-      // one invites work this motebit will refuse.
-      const toolNames = servedToolNames(runtime.getToolRegistry().list());
-      const regBody: Record<string, unknown> = {
-        motebit_id: motebitId,
-        endpoint_url: syncUrl,
-        capabilities: toolNames,
-        metadata: { name: `daemon-${motebitId.slice(0, 8)}`, transport: "ws" },
-      };
-      if (identity.guardian?.public_key) {
-        regBody.guardian_public_key = identity.guardian.public_key;
-        if (identity.guardian.attestation) {
-          regBody.guardian_attestation = identity.guardian.attestation;
-        }
+        console.log(
+          `Agent surface: active (WS → ${syncUrl.replace(/^http/, "ws")}/ws/sync/${motebitId})`,
+        );
+      } else {
+        console.log("Agent surface: inactive — passphrase required to sign auth tokens");
       }
-      daemonRegistration = await registerWithRelay({
+
+      wsAdapter.connect();
+
+      // Bind the configured relay for the hardware-attestation capabilities
+      // read only (design runtime-relay-binding 4b §3.5): no delegation tool,
+      // no tap, no plan-step adapter — goals stay adapterless (the scheduler
+      // drives its own PlanEngine). The plan-step adapter that used to be
+      // wired here was dead: nothing drove the runtime's plan engine.
+      bindRelayForCapabilitiesRead(runtime, {
         syncUrl,
-        identity: {
-          motebitId,
-          deviceId: fullConfig.device_id,
-          publicKeyHex: fullConfig.device_public_key,
-          privateKey: privKeyBytes,
-        },
-        registration: regBody,
-        toolNames,
-        price: config.price,
-        description: `daemon-${motebitId.slice(0, 8)}`,
+        operator,
+        motebitId,
+        deviceId: fullConfig.device_id,
+        privateKey: () => privKeyBytes,
       });
-      // This process announces `unattended_runtime`, so it passes through
-      // the roster's mint step (machine-roster-clients C3, N8): enrol on
-      // the first start, re-present the held bytes after. Under its own
-      // device key, never the operator's token. Never blocks the daemon.
-      if (daemonRegistration.registered) {
-        const deviceId = fullConfig.device_id;
-        void enrollOnAnnounce(
-          {
+
+      // Register with agent discovery registry so other motebits can find this
+      // daemon — signed as THIS motebit (bootstrap → register → listing →
+      // heartbeat), never with the operator's sync token and never
+      // unauthenticated. See relay-registration.ts.
+      if (privKeyBytes && fullConfig.device_id && fullConfig.device_public_key) {
+        // Advertise only what another principal may be served (#880) — the
+        // same `localOnly` rule web / desktop / mobile advertise by. A
+        // relay-dispatched task runs with no localOnly tool, so advertising
+        // one invites work this motebit will refuse.
+        const toolNames = servedToolNames(runtime.getToolRegistry().list());
+        const regBody: Record<string, unknown> = {
+          motebit_id: motebitId,
+          endpoint_url: syncUrl,
+          capabilities: toolNames,
+          metadata: { name: `daemon-${motebitId.slice(0, 8)}`, transport: "ws" },
+        };
+        if (identity.guardian?.public_key) {
+          regBody.guardian_public_key = identity.guardian.public_key;
+          if (identity.guardian.attestation) {
+            regBody.guardian_attestation = identity.guardian.attestation;
+          }
+        }
+        daemonRegistration = await registerWithRelay({
+          syncUrl,
+          identity: {
             motebitId,
-            deviceId,
-            syncUrl,
-            privateKey: () => privKeyBytes ?? null,
-            identityPaths: [identityPath],
+            deviceId: fullConfig.device_id,
+            publicKeyHex: fullConfig.device_public_key,
+            privateKey: privKeyBytes,
           },
-          (line) => console.log(line),
+          registration: regBody,
+          toolNames,
+          price: config.price,
+          description: `daemon-${motebitId.slice(0, 8)}`,
+        });
+        // This process announces `unattended_runtime`, so it passes through
+        // the roster's mint step (machine-roster-clients C3, N8): enrol on
+        // the first start, re-present the held bytes after. Under its own
+        // device key, never the operator's token. Never blocks the daemon.
+        if (daemonRegistration.registered) {
+          const deviceId = fullConfig.device_id;
+          void enrollOnAnnounce(
+            {
+              motebitId,
+              deviceId,
+              syncUrl,
+              privateKey: () => privKeyBytes ?? null,
+              identityPaths: [identityPath],
+            },
+            (line) => console.log(line),
+          );
+        }
+      } else {
+        console.log(
+          "Discovery: registration skipped — no device signing key available (the daemon registers with its own key, never the operator's token)",
         );
       }
-    } else {
-      console.log(
-        "Discovery: registration skipped — no device signing key available (the daemon registers with its own key, never the operator's token)",
+
+      // The daemon's own events sync through the same transport (#962;
+      // `startRunEventSync` is the wiring under test).
+      runEventPush = startRunEventSync(runtime, relaySync, {
+        syncUrl,
+        log: (line) => console.log(line),
+        ...(privKeyBytes && fullConfig.device_id && fullConfig.device_public_key
+          ? {
+              device: {
+                motebitId,
+                deviceId: fullConfig.device_id,
+                publicKeyHex: fullConfig.device_public_key,
+                privateKey: privKeyBytes,
+              },
+            }
+          : {}),
+      });
+
+      // Hardware-attestation peer flow — production wiring. Without these
+      // two setters the runtime hook in `bumpTrustFromReceipt` is dormant.
+      // With them, every successful delegation pulls the worker's
+      // self-issued hardware-attestation credential from
+      // `/agent/:id/capabilities`, verifies the embedded claim against
+      // the bundled platform adapters, and issues a peer
+      // AgentTrustCredential carrying the verified claim — making the
+      // `HW_ATTESTATION_HARDWARE` (1.0) score visible to routing. See
+      // `packages/runtime/src/agent-trust.ts:258` for the hook body.
+      // The fetcher holds no relay: the runtime names one per fetch, and
+      // fetches nothing while no delegation relay is bound.
+      runtime.setHardwareAttestationFetcher(createRelayCapabilitiesFetcher());
+      runtime.setHardwareAttestationVerifiers(buildHardwareVerifiers());
+
+      // Plan sync: push/pull plans every 30s for cross-device visibility
+      // Plans are encrypted exactly when events are (#928).
+      const { SqlitePlanSyncStoreAdapter } = await import("./runtime-factory.js");
+      const planSyncEngine = relaySync.planSync(
+        new SqlitePlanSyncStoreAdapter(moteDb.planStore, motebitId),
       );
+      planSyncEngine.start();
     }
-
-    // The daemon's own events sync through the same transport (#962;
-    // `startRunEventSync` is the wiring under test).
-    runEventPush = startRunEventSync(runtime, relaySync, {
-      syncUrl,
-      log: (line) => console.log(line),
-      ...(privKeyBytes && fullConfig.device_id && fullConfig.device_public_key
-        ? {
-            device: {
-              motebitId,
-              deviceId: fullConfig.device_id,
-              publicKeyHex: fullConfig.device_public_key,
-              privateKey: privKeyBytes,
-            },
-          }
-        : {}),
-    });
-
-    // Hardware-attestation peer flow — production wiring. Without these
-    // two setters the runtime hook in `bumpTrustFromReceipt` is dormant.
-    // With them, every successful delegation pulls the worker's
-    // self-issued hardware-attestation credential from
-    // `/agent/:id/capabilities`, verifies the embedded claim against
-    // the bundled platform adapters, and issues a peer
-    // AgentTrustCredential carrying the verified claim — making the
-    // `HW_ATTESTATION_HARDWARE` (1.0) score visible to routing. See
-    // `packages/runtime/src/agent-trust.ts:258` for the hook body.
-    // The fetcher holds no relay: the runtime names one per fetch, and
-    // fetches nothing while no delegation relay is bound.
-    runtime.setHardwareAttestationFetcher(createRelayCapabilitiesFetcher());
-    runtime.setHardwareAttestationVerifiers(buildHardwareVerifiers());
-
-    // Plan sync: push/pull plans every 30s for cross-device visibility
-    // Plans are encrypted exactly when events are (#928).
-    const { SqlitePlanSyncStoreAdapter } = await import("./runtime-factory.js");
-    const planSyncEngine = relaySync.planSync(
-      new SqlitePlanSyncStoreAdapter(moteDb.planStore, motebitId),
-    );
-    planSyncEngine.start();
   } else {
     console.log("Agent surface: inactive — use --sync-url to connect to relay");
   }
@@ -1563,179 +1572,188 @@ export async function handleServe(config: CliConfig): Promise<void> {
       deviceId: fullConfigForServe.device_id ?? undefined,
       privateKey: () => servePrivateKey,
     });
-    serveEventPush = startServeEventSync(runtime, serveRelaySync, {
-      syncUrl,
-      log,
-      ...(servePrivateKey && fullConfigForServe.device_id && publicKeyHex
-        ? {
-            device: {
-              motebitId,
-              deviceId: fullConfigForServe.device_id,
-              publicKeyHex,
-              privateKey: servePrivateKey,
-            },
-          }
-        : {}),
-    });
-
-    if (servePrivateKey && deps.handleAgentTask) {
-      // Built below by `createRelaySyncSocket`: a fresh signed sync token
-      // on every (re)connect, the master token only when none can be
-      // minted (#820 — the same once-minted token as `motebit run`'s).
-      const serveEventTransport = serveRelaySync.transport;
-
-      serveWsAdapter = createRelaySyncSocket({
-        ...(operator !== undefined
-          ? { syncUrl: operator.relayUrl, fallbackToken: operator.token }
-          : { syncUrl }),
-        motebitId,
-        // Read at each mint; shutdown zero-fills the key and drops this
-        // reference, as `motebit run` does.
-        privateKey: () => servePrivateKey,
-        onMintError: (err: unknown) => {
-          log(
-            `Warning: could not mint a relay sync token (${sanitizeRelayText(err instanceof Error ? err.message : String(err))}) — connecting with the master token instead`,
-          );
-        },
-        // Serve mode wires the halt store and executes relay-dispatched
-        // work, so it is an unattended runtime and says so — without
-        // this the relay refuses to route a halt here at all, and a
-        // worker that cannot be reached is a worker that cannot be
-        // stopped.
-        capabilities: [DeviceCapability.HttpMcp, DeviceCapability.UnattendedRuntime],
-        // Same machine as `motebit run` when both are local — see the
-        // daemon's own socket above.
-        deviceId: fullConfigForServe.device_id ?? undefined,
-        httpFallback: serveEventTransport.remote,
-        localStore: moteDb.eventStore,
-        ...(serveEventTransport.e2e ? { payloads: "e2e" as const } : {}),
+    // No identity key ⇒ nothing is built: serve still serves its tools,
+    // and its events stay local. It used to push them in plaintext.
+    if (serveRelaySync == null) {
+      log(SYNC_PAUSED_LINE);
+    } else {
+      serveEventPush = startServeEventSync(runtime, serveRelaySync, {
+        syncUrl,
+        log,
+        ...(servePrivateKey && fullConfigForServe.device_id && publicKeyHex
+          ? {
+              device: {
+                motebitId,
+                deviceId: fullConfigForServe.device_id,
+                publicKeyHex,
+                privateKey: servePrivateKey,
+              },
+            }
+          : {}),
       });
 
-      // Handle task dispatch — same pattern as daemon mode
-      const handleTask = deps.handleAgentTask.bind(deps);
-      // One task, one body: only the body the relay grants runs a task.
-      const serveTaskClaims = new TaskClaimCoordinator({
-        send: (frame) => serveWsAdapter!.sendRaw(frame),
-        onEvent: (e) => {
-          if (e.kind === "rejected" && e.reason !== "already_claimed") {
-            log(
-              `Agent task ${e.taskId.slice(0, 8)}... not claimed: ${sanitizeRelayText(e.reason)}`,
-            );
-          } else if (e.kind === "grant_timeout") {
-            log(`Agent task ${e.taskId.slice(0, 8)}... claim unanswered — dropped`);
-          }
-        },
-      });
-      serveWsAdapter.onCustomMessage((msg) => {
-        if (serveTaskClaims.handleFrame(msg)) return;
-        // Handle remote command requests (forwarded by relay)
-        if (msg.type === "command_request" && runtimeRef.current) {
-          const cmdMsg = msg as unknown as {
-            id: string;
-            command: string;
-            args?: string;
-            envelope?: unknown;
-          };
-          // The same handler the daemon's socket uses, and the one an
-          // integration harness can drive — see relay-command-frame.ts.
-          void handleRelayCommandFrame(cmdMsg, {
-            runtime: runtimeRef.current,
-            motebitId,
-            identityPublicKey: publicKeyHex,
-            checkReplay: (sig) => replayGuard().check(sig),
-            reply: (payload) => serveWsAdapter!.sendRaw(payload),
-          });
-          return;
-        }
+      if (servePrivateKey && deps.handleAgentTask) {
+        // Built below by `createRelaySyncSocket`: a fresh signed sync token
+        // on every (re)connect, the master token only when none can be
+        // minted (#820 — the same once-minted token as `motebit run`'s).
+        const serveEventTransport = serveRelaySync.transport;
 
-        if (msg.type !== "task_request" || msg.task == null) return;
-        const task = msg.task as AgentTask;
-        // A halt covers relay-dispatched work too. Serve mode has no
-        // goal scheduler, so this is the only place it can be honored —
-        // without it, `motebit halt` would record a stop, print "in
-        // force from now", and the worker would keep accepting and
-        // executing tasks.
-        const serveHalt = runtimeRef.current?.haltInForce() ?? null;
-        if (serveHalt != null) {
-          // Guarded like every other call site: the CLI registers no
-          // unhandledRejection handler, and `honorHalts` writes to
-          // SQLite, which throws on a busy database. A halted worker
-          // must refuse the task, not take the process down.
-          void runtimeRef.current?.honorHalts().catch((err: unknown) => {
+        const serveSocket = createRelaySyncSocket({
+          ...(operator !== undefined
+            ? { syncUrl: operator.relayUrl, fallbackToken: operator.token }
+            : { syncUrl }),
+          motebitId,
+          // Read at each mint; shutdown zero-fills the key and drops this
+          // reference, as `motebit run` does.
+          privateKey: () => servePrivateKey,
+          onMintError: (err: unknown) => {
             log(
-              `[halt] honoring failed: ${sanitizeRelayText(err instanceof Error ? err.message : String(err))}`,
+              `Warning: could not mint a relay sync token (${sanitizeRelayText(err instanceof Error ? err.message : String(err))}) — connecting with the master token instead`,
             );
-          });
-          // Not claimed, and deliberately not answered with an invented
-          // frame: the relay's inbound vocabulary has `task_claim` and no
-          // decline verb, so a `task_reject` would be silently dropped —
-          // the appearance of a refusal without one, which is the exact
-          // shape of dishonesty this whole arc exists to remove.
-          //
-          // Known limitation, named rather than papered over: the relay
-          // re-dispatches an unclaimed task, so it will come back and be
-          // refused again until it times out, and the submitter learns
-          // only from that timeout. Giving them a real answer needs a
-          // decline verb in the relay's task protocol, which belongs to
-          // the task arc, not to halt.
-          log(
-            `Agent task ${task.task_id.slice(0, 8)}... not claimed — halted (${serveHalt.halt_id.slice(0, 8)}); it will be re-dispatched until it times out`,
-          );
-          return;
-        }
-        log(
-          `Agent task received: ${task.task_id.slice(0, 8)}... prompt: "${task.prompt.slice(0, 80)}"`,
-        );
-        serveTaskClaims.offer(task.task_id, async () => {
-          try {
-            let receipt: Record<string, unknown> | undefined;
-            for await (const chunk of handleTask(task.prompt, {
-              relayTaskId: task.task_id,
-            })) {
-              if (chunk.type === "task_result") {
-                receipt = (chunk as { receipt: Record<string, unknown> }).receipt;
-              }
-            }
-            if (receipt) {
-              const resultHeaders: Record<string, string> = {
-                "Content-Type": "application/json",
-              };
-              // A configured master token first (a relay with device auth
-              // off refuses device tokens here), else a minted `task:result`
-              // with the serve key — matching desktop (#827; taskResultBearer).
-              const serveKey = servePrivateKey;
-              const serveDeviceId = fullConfigForServe.device_id;
-              const resultToken = await taskResultBearer({
-                masterToken: operator?.token,
-                mintTaskResult:
-                  serveKey != null && serveDeviceId != null
-                    ? async () =>
-                        (
-                          await mintAudienceToken(
-                            { mid: motebitId, did: serveDeviceId, aud: "task:result" },
-                            serveKey,
-                          )
-                        ).token
-                    : null,
-              });
-              if (resultToken) resultHeaders["Authorization"] = `Bearer ${resultToken}`;
-              const resultUrl = `${operator?.relayUrl ?? syncUrl}/agent/${motebitId}/task/${task.task_id}/result`;
-              await fetch(resultUrl, {
-                method: "POST",
-                headers: resultHeaders,
-                body: JSON.stringify(receipt),
-              });
-              log(`Agent task ${task.task_id.slice(0, 8)}... completed`);
-            }
-          } catch (err: unknown) {
-            const errMsg = err instanceof Error ? err.message : String(err);
-            log(`Agent task ${task.task_id.slice(0, 8)}... error: ${sanitizeRelayText(errMsg)}`);
-          }
+          },
+          // Serve mode wires the halt store and executes relay-dispatched
+          // work, so it is an unattended runtime and says so — without
+          // this the relay refuses to route a halt here at all, and a
+          // worker that cannot be reached is a worker that cannot be
+          // stopped.
+          capabilities: [
+            DeviceCapability.HttpMcp,
+            DeviceCapability.UnattendedRuntime,
+            AGENT_COMMAND_SEALED_CAPABILITY,
+          ],
+          // Same machine as `motebit run` when both are local — see the
+          // daemon's own socket above.
+          deviceId: fullConfigForServe.device_id ?? undefined,
+          encKey: serveRelaySync.encKey,
+          httpFallback: serveEventTransport.remote,
+          localStore: moteDb.eventStore,
         });
-      });
+        if (serveSocket == null)
+          throw new Error("the keyed relay socket was not built with its key");
+        serveWsAdapter = serveSocket;
 
-      serveWsAdapter.connect();
-      log("Task dispatch: connected (WebSocket)");
+        // Handle task dispatch — same pattern as daemon mode
+        const handleTask = deps.handleAgentTask.bind(deps);
+        // One task, one body: only the body the relay grants runs a task.
+        const serveTaskClaims = new TaskClaimCoordinator({
+          send: (frame) => serveWsAdapter!.sendRaw(frame),
+          onEvent: (e) => {
+            if (e.kind === "rejected" && e.reason !== "already_claimed") {
+              log(
+                `Agent task ${e.taskId.slice(0, 8)}... not claimed: ${sanitizeRelayText(e.reason)}`,
+              );
+            } else if (e.kind === "grant_timeout") {
+              log(`Agent task ${e.taskId.slice(0, 8)}... claim unanswered — dropped`);
+            }
+          },
+        });
+        serveWsAdapter.onCustomMessage((msg) => {
+          if (serveTaskClaims.handleFrame(msg)) return;
+          // Handle remote command requests (forwarded by relay)
+          if (msg.type === "command_request" && runtimeRef.current) {
+            const cmdMsg = msg as unknown as RelayCommandFrame;
+            // The same handler the daemon's socket uses, and the one an
+            // integration harness can drive — see relay-command-frame.ts.
+            void handleRelayCommandFrame(cmdMsg, {
+              runtime: runtimeRef.current,
+              motebitId,
+              identityPublicKey: publicKeyHex,
+              commandKey: commandKeyFrom(() => servePrivateKey),
+              checkReplay: (sig) => replayGuard().check(sig),
+              reply: (payload) => serveWsAdapter!.sendRaw(payload),
+            });
+            return;
+          }
+
+          if (msg.type !== "task_request" || msg.task == null) return;
+          const task = msg.task as AgentTask;
+          // A halt covers relay-dispatched work too. Serve mode has no
+          // goal scheduler, so this is the only place it can be honored —
+          // without it, `motebit halt` would record a stop, print "in
+          // force from now", and the worker would keep accepting and
+          // executing tasks.
+          const serveHalt = runtimeRef.current?.haltInForce() ?? null;
+          if (serveHalt != null) {
+            // Guarded like every other call site: the CLI registers no
+            // unhandledRejection handler, and `honorHalts` writes to
+            // SQLite, which throws on a busy database. A halted worker
+            // must refuse the task, not take the process down.
+            void runtimeRef.current?.honorHalts().catch((err: unknown) => {
+              log(
+                `[halt] honoring failed: ${sanitizeRelayText(err instanceof Error ? err.message : String(err))}`,
+              );
+            });
+            // Not claimed, and deliberately not answered with an invented
+            // frame: the relay's inbound vocabulary has `task_claim` and no
+            // decline verb, so a `task_reject` would be silently dropped —
+            // the appearance of a refusal without one, which is the exact
+            // shape of dishonesty this whole arc exists to remove.
+            //
+            // Known limitation, named rather than papered over: the relay
+            // re-dispatches an unclaimed task, so it will come back and be
+            // refused again until it times out, and the submitter learns
+            // only from that timeout. Giving them a real answer needs a
+            // decline verb in the relay's task protocol, which belongs to
+            // the task arc, not to halt.
+            log(
+              `Agent task ${task.task_id.slice(0, 8)}... not claimed — halted (${serveHalt.halt_id.slice(0, 8)}); it will be re-dispatched until it times out`,
+            );
+            return;
+          }
+          log(
+            `Agent task received: ${task.task_id.slice(0, 8)}... prompt: "${task.prompt.slice(0, 80)}"`,
+          );
+          serveTaskClaims.offer(task.task_id, async () => {
+            try {
+              let receipt: Record<string, unknown> | undefined;
+              for await (const chunk of handleTask(task.prompt, {
+                relayTaskId: task.task_id,
+              })) {
+                if (chunk.type === "task_result") {
+                  receipt = (chunk as { receipt: Record<string, unknown> }).receipt;
+                }
+              }
+              if (receipt) {
+                const resultHeaders: Record<string, string> = {
+                  "Content-Type": "application/json",
+                };
+                // A configured master token first (a relay with device auth
+                // off refuses device tokens here), else a minted `task:result`
+                // with the serve key — matching desktop (#827; taskResultBearer).
+                const serveKey = servePrivateKey;
+                const serveDeviceId = fullConfigForServe.device_id;
+                const resultToken = await taskResultBearer({
+                  masterToken: operator?.token,
+                  mintTaskResult:
+                    serveKey != null && serveDeviceId != null
+                      ? async () =>
+                          (
+                            await mintAudienceToken(
+                              { mid: motebitId, did: serveDeviceId, aud: "task:result" },
+                              serveKey,
+                            )
+                          ).token
+                      : null,
+                });
+                if (resultToken) resultHeaders["Authorization"] = `Bearer ${resultToken}`;
+                const resultUrl = `${operator?.relayUrl ?? syncUrl}/agent/${motebitId}/task/${task.task_id}/result`;
+                await fetch(resultUrl, {
+                  method: "POST",
+                  headers: resultHeaders,
+                  body: JSON.stringify(receipt),
+                });
+                log(`Agent task ${task.task_id.slice(0, 8)}... completed`);
+              }
+            } catch (err: unknown) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              log(`Agent task ${task.task_id.slice(0, 8)}... error: ${sanitizeRelayText(errMsg)}`);
+            }
+          });
+        });
+
+        serveWsAdapter.connect();
+        log("Task dispatch: connected (WebSocket)");
+      }
     }
 
     try {

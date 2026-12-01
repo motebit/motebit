@@ -89,7 +89,7 @@ interface RelayState {
   sockets: FakeSocket[];
   down: boolean;
   pushed: string[];
-  responses: Array<{ socket: number; id: string }>;
+  responses: Array<{ socket: number; id: string; result?: unknown }>;
   /** How long the relay takes to answer `auth`. */
   authDelayMs: number;
 }
@@ -125,6 +125,7 @@ class FakeSocket {
     const msg = JSON.parse(data) as {
       type: string;
       id?: string;
+      result?: unknown;
       events?: Array<{ event_id: string }>;
     };
     if (msg.type === "auth") {
@@ -144,7 +145,7 @@ class FakeSocket {
         });
       });
     } else if (msg.type === "command_response") {
-      relay.responses.push({ socket: this.index, id: msg.id ?? "" });
+      relay.responses.push({ socket: this.index, id: msg.id ?? "", result: msg.result });
     }
   }
 
@@ -1143,5 +1144,63 @@ describe("design 4b: the runtime owns the web plan-step adapter", () => {
     expect(st.outcome).toBe("resolved");
     app.stopSync();
     app.stop();
+  });
+});
+
+/**
+ * Sealed commands on the web responder (spec/signed-request-envelope-v1.md
+ * §11): it announces `sealed_commands`, answers a sealed frame with
+ * `{sealed}` that opens only for the request, and refuses the plaintext
+ * shape with the fixed reply.
+ */
+describe("web answers sealed commands", () => {
+  async function answerFor(id: string): Promise<unknown> {
+    for (let i = 0; i < 300; i++) {
+      const hit = relay.responses.find((r) => r.id === id);
+      if (hit) return hit.result;
+      await vi.advanceTimersByTimeAsync(5);
+      await new Promise((r) => realSetTimeout(r, 1));
+    }
+    throw new Error(`no answer for ${id}`);
+  }
+
+  it("announces sealed_commands; a sealed answer carries no Medical text and opens for the request", async () => {
+    const { app } = await started();
+    const sock = relay.sockets[relay.sockets.length - 1]!;
+    expect(decodeURIComponent(sock.url)).toContain("sealed_commands");
+    const { prepareAgentCommandRequest, hexToBytes } = await import("@motebit/encryption");
+    const privHex = await (
+      app as unknown as { keyStore: { loadPrivateKey(): Promise<string> } }
+    ).keyStore.loadPrivateKey();
+    const req = await prepareAgentCommandRequest({
+      command: "forget",
+      args: "Medical: SENTINEL",
+      motebitId: app.getRuntime()!.motebitId,
+      identityPrivateKey: hexToBytes(privHex),
+    });
+    sock.deliver({ type: "command_request", id: "sealed-w", ...req.body });
+    const result = await answerFor("sealed-w");
+    expect(Object.keys(result as object)).toEqual(["sealed"]);
+    expect(JSON.stringify(result)).not.toContain("SENTINEL");
+    expect((await req.readReply(result)).kind).toBe("result");
+  });
+
+  it("an old requester's plaintext halt is refused with the fixed reply", async () => {
+    const { app } = await started();
+    const sock = relay.sockets[relay.sockets.length - 1]!;
+    const { signAgentCommandEnvelope, hexToBytes } = await import("@motebit/encryption");
+    const privHex = await (
+      app as unknown as { keyStore: { loadPrivateKey(): Promise<string> } }
+    ).keyStore.loadPrivateKey();
+    const envelope = await signAgentCommandEnvelope({
+      command: "halt",
+      motebitId: app.getRuntime()!.motebitId,
+      identityPrivateKey: hexToBytes(privHex),
+    });
+    sock.deliver({ type: "command_request", id: "plain-w", command: "halt", envelope });
+    expect(await answerFor("plain-w")).toEqual({
+      refused: "requires_sealed",
+      summary: "this device requires sealed commands; update the requesting client",
+    });
   });
 });

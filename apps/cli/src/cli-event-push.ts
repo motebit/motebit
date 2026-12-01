@@ -21,6 +21,7 @@ import { recordSyncIntent } from "@motebit/sync-engine";
 import type { SyncEngine, SyncResult } from "@motebit/sync-engine";
 import type { EventStoreAdapter } from "@motebit/event-log";
 import { createDaemonRelaySync, type DaemonRelaySync } from "./daemon-relay-sync.js";
+import { SYNC_PAUSED_LINE } from "./relay-sync-socket.js";
 import {
   bootstrapReplDevice,
   openMotebitDatabase,
@@ -304,6 +305,12 @@ export async function openDelegateEventSync(
     privateKey: opts.privateKey,
     ...(opts.configuredToken != null ? { configuredToken: opts.configuredToken } : {}),
   });
+  // No identity key ⇒ no sync key ⇒ nothing is built: the delegation still
+  // runs, and its events stay local (they used to push in plaintext).
+  if (relaySync == null) {
+    opts.log(SYNC_PAUSED_LINE);
+    return { close: () => Promise.resolve() };
+  }
   // The device's key is introduced before the first push, as the REPL and
   // the daemons (registration) do.
   if (opts.device) {

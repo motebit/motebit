@@ -32,12 +32,31 @@
  */
 import { mintAudienceToken } from "@motebit/encryption";
 import {
+  EncryptedConversationSyncAdapter,
   EncryptedEventStoreAdapter,
+  EncryptedPlanSyncAdapter,
+  HttpConversationSyncAdapter,
   HttpEventStoreAdapter,
+  HttpPlanSyncAdapter,
   WebSocketEventStoreAdapter,
 } from "@motebit/sync-engine";
-import type { CredentialSource, RelayPayloadMode } from "@motebit/sync-engine";
+import type { CredentialSource } from "@motebit/sync-engine";
 import type { EventStoreAdapter } from "@motebit/event-log";
+
+/**
+ * THE KEYED FACTORY. Every relay sync transport the CLI builds — the
+ * event socket, the event remote, the plan remote, the conversation
+ * remote — is constructed in this file and nowhere else, and each
+ * constructor here returns `null` when it is not handed the sync
+ * encryption key (`encKey`). With no key there is nothing to encrypt
+ * with, so nothing is built: the process runs offline and says so with
+ * `SYNC_PAUSED_LINE`. A keyless CLI used to sync events, plans and
+ * conversations to the relay in plaintext. `check-cli-keyed-sync` fails
+ * on a raw `Http*SyncAdapter` / `HttpEventStoreAdapter` /
+ * `WebSocketEventStoreAdapter` construction anywhere else in `apps/cli`,
+ * and on any construction here not behind the `encKey` predicate.
+ */
+export const SYNC_PAUSED_LINE = "sync paused: unlock the identity to enable encrypted sync";
 
 export interface DeviceSyncCredentialOptions {
   motebitId: string;
@@ -101,20 +120,29 @@ export interface RelaySyncSocketOptions extends DeviceSyncCredentialOptions {
   syncUrl: string;
   /** Capabilities announced on every connect. */
   capabilities: string[];
+  /**
+   * The sync encryption key. Absent ⇒ no socket is built (`null`): a
+   * keyless process holds no relay socket at all, so no command reaches it
+   * and nothing it writes leaves in plaintext.
+   */
+  encKey: Uint8Array | undefined;
+  /** The keyed event remote the socket catches up through. */
   httpFallback?: EventStoreAdapter;
   localStore?: EventStoreAdapter;
   /** Reconnect backoff base. Default: the adapter's own. A test seam. */
   reconnectBaseMs?: number;
-  /** `e2e` when this process holds the sync key: the socket then refuses a plaintext push (#928). */
-  payloads?: RelayPayloadMode;
 }
 
 /**
  * The daemon's relay socket: a `WebSocketEventStoreAdapter` whose token is
- * minted fresh on every connect. Not connected yet — the caller wires its
- * handlers first, then calls `connect()`.
+ * minted fresh on every connect, E2E-only (it refuses a plaintext push,
+ * #928). Not connected yet — the caller wires its handlers first, then
+ * calls `connect()`. `null` without the sync key.
  */
-export function createRelaySyncSocket(opts: RelaySyncSocketOptions): WebSocketEventStoreAdapter {
+export function createRelaySyncSocket(
+  opts: RelaySyncSocketOptions,
+): WebSocketEventStoreAdapter | null {
+  if (!opts.encKey) return null;
   return new WebSocketEventStoreAdapter({
     url: opts.syncUrl.replace(/^http/, "ws") + `/ws/sync/${opts.motebitId}`,
     motebitId: opts.motebitId,
@@ -125,7 +153,7 @@ export function createRelaySyncSocket(opts: RelaySyncSocketOptions): WebSocketEv
     ...(opts.httpFallback ? { httpFallback: opts.httpFallback } : {}),
     ...(opts.localStore ? { localStore: opts.localStore } : {}),
     ...(opts.reconnectBaseMs !== undefined ? { reconnectBaseMs: opts.reconnectBaseMs } : {}),
-    ...(opts.payloads ? { payloads: opts.payloads } : {}),
+    payloads: "e2e",
   });
 }
 
@@ -143,20 +171,20 @@ export interface RelayEventTransportOptions {
    * token is minted per request.
    */
   configuredToken?: string;
-  /** The sync encryption key, when this process holds the identity key. */
-  encKey?: Uint8Array;
+  /** The sync encryption key. Absent ⇒ no transport (`null`). */
+  encKey: Uint8Array | undefined;
   /** Told when a device-token mint fails. */
   onMintError?: (err: unknown) => void;
 }
 
 export interface RelayEventTransport {
-  /** The event remote: E2E (encrypting wrapper over an E2E-only transport) when `encKey` is held. */
+  /** The event remote: an encrypting wrapper over an E2E-only transport. */
   remote: EventStoreAdapter;
   /** The credential every relay sync adapter of this process resolves per request. */
   credentials: CredentialSource;
-  /** Whether `remote` encrypts. */
-  e2e: boolean;
-  /** The HTTP transport under `remote` — E2E-only (refuses plaintext) when `e2e`. */
+  /** Always true: there is no raw transport. */
+  e2e: true;
+  /** The HTTP transport under `remote` — E2E-only (refuses plaintext). */
   http: HttpEventStoreAdapter;
 }
 
@@ -168,14 +196,17 @@ export interface RelayEventTransport {
  * value at startup: with no configured token that value was nothing, and
  * every sync request went unauthenticated for good.
  *
- * With the sync key held the remote is E2E and its transport is E2E-only, so
- * nothing reaches the relay in plaintext. `motebit run` pushed through a bare
- * HTTP adapter while holding the identity key — every event it wrote reached
- * the relay unencrypted. Without the key (the identity key did not decrypt)
- * there is nothing to encrypt with, and the transport stays raw: the
- * raw-by-design case.
+ * The remote is E2E and its transport is E2E-only, so nothing reaches the
+ * relay in plaintext. `motebit run` once pushed through a bare HTTP adapter
+ * while holding the identity key. Without the sync key (the identity key
+ * did not decrypt) there is nothing to encrypt with, so nothing is built
+ * (`null`): it used to fall back to a raw transport, the path that synced a
+ * keyless CLI's events to the relay in plaintext.
  */
-export function createRelayEventTransport(opts: RelayEventTransportOptions): RelayEventTransport {
+export function createRelayEventTransport(
+  opts: RelayEventTransportOptions,
+): RelayEventTransport | null {
+  if (!opts.encKey) return null;
   const minted = deviceSyncCredentialSource({
     motebitId: opts.motebitId,
     deviceId: opts.deviceId,
@@ -192,13 +223,52 @@ export function createRelayEventTransport(opts: RelayEventTransportOptions): Rel
     baseUrl: opts.syncUrl,
     motebitId: opts.motebitId,
     credentialSource: credentials,
-    payloads: opts.encKey ? "e2e" : "raw",
+    payloads: "e2e",
   });
-  if (!opts.encKey) return { remote: http, credentials, e2e: false, http };
   return {
     remote: new EncryptedEventStoreAdapter({ inner: http, key: opts.encKey }),
     credentials,
     e2e: true,
     http,
   };
+}
+
+/** Options shared by the plan and conversation remotes. */
+export interface KeyedSyncRemoteOptions {
+  syncUrl: string;
+  motebitId: string;
+  /** The credential, resolved per request (preferred) … */
+  credentialSource?: CredentialSource;
+  /** … or a fixed token. */
+  authToken?: string;
+  /** The sync encryption key. Absent ⇒ no remote (`null`). */
+  encKey: Uint8Array | undefined;
+}
+
+/** The plan sync remote: encrypted, or nothing (`null`) without the sync key. */
+export function createPlanSyncRemote(
+  opts: KeyedSyncRemoteOptions,
+): EncryptedPlanSyncAdapter | null {
+  if (!opts.encKey) return null;
+  const http = new HttpPlanSyncAdapter({
+    baseUrl: opts.syncUrl,
+    motebitId: opts.motebitId,
+    ...(opts.credentialSource ? { credentialSource: opts.credentialSource } : {}),
+    ...(opts.authToken !== undefined ? { authToken: opts.authToken } : {}),
+  });
+  return new EncryptedPlanSyncAdapter({ inner: http, key: opts.encKey });
+}
+
+/** The conversation sync remote: encrypted, or nothing (`null`) without the sync key. */
+export function createConversationSyncRemote(
+  opts: KeyedSyncRemoteOptions,
+): EncryptedConversationSyncAdapter | null {
+  if (!opts.encKey) return null;
+  const http = new HttpConversationSyncAdapter({
+    baseUrl: opts.syncUrl,
+    motebitId: opts.motebitId,
+    ...(opts.credentialSource ? { credentialSource: opts.credentialSource } : {}),
+    ...(opts.authToken !== undefined ? { authToken: opts.authToken } : {}),
+  });
+  return new EncryptedConversationSyncAdapter({ inner: http, key: opts.encKey });
 }

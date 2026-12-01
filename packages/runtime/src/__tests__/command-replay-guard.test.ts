@@ -87,7 +87,20 @@ describe("CommandReplayGuard", () => {
     });
     const verdict = broken.check("sig-A");
     expect(verdict).toMatchObject({ accepted: false, reason: "store_unavailable" });
-    expect(verdict.accepted === false && verdict.message).toContain("database is locked");
+    expect(verdict.accepted === false && verdict.message).toContain("could not be read");
+  });
+
+  it("a store_unavailable refusal carries no text from the store's error", () => {
+    // The refusal crosses the relay in plaintext, so it is fixed text —
+    // never the error a store threw (spec/signed-request-envelope-v1.md
+    // §11.6, the closed set of plaintext refusals).
+    const broken = new CommandReplayGuard(600_000, {
+      isReplay: () => {
+        throw new Error("SENTINEL-store-error /home/someone/.motebit/motebit.db");
+      },
+    });
+    const verdict = broken.check("sig-A");
+    expect(JSON.stringify(verdict)).not.toContain("SENTINEL");
   });
 
   it("does not grow without bound", () => {

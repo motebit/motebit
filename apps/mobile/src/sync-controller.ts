@@ -18,11 +18,13 @@ import type { TokenAudience } from "@motebit/sdk";
 import { loadColdStartOptIn } from "./cold-start-optin";
 import type { MotebitRuntime } from "@motebit/runtime";
 import {
-  executeRemoteCommand,
   cmdSelfTest,
   servedToolNames,
   getOrPinRelayKey,
-  verifyAgentCommandEnvelope,
+  answerAgentCommandFrame,
+  deriveCommandFrameKey,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  type AgentCommandFrame,
   TaskClaimCoordinator,
 } from "@motebit/runtime";
 import {
@@ -52,7 +54,7 @@ import type {
   SyncStatus as SyncEngineStatus,
 } from "@motebit/sync-engine";
 import type { EventStoreAdapter } from "@motebit/event-log";
-import { deriveSyncEncryptionKey, secureErase } from "@motebit/encryption";
+import { deriveSyncEncryptionKey, hexToBytes, secureErase } from "@motebit/encryption";
 import { registerDeviceWithRelay } from "@motebit/core-identity";
 import type { ExpoStorageResult } from "./adapters/expo-sqlite";
 import type { SecureStoreAdapter } from "./adapters/secure-store";
@@ -810,6 +812,8 @@ export class MobileSyncController {
         DeviceCapability.HttpMcp,
         DeviceCapability.Keyring,
         DeviceCapability.PushWake,
+        // Answers sealed commands (spec/signed-request-envelope-v1.md §11).
+        AGENT_COMMAND_SEALED_CAPABILITY,
       ];
       const wsAdapter = new WebSocketEventStoreAdapter({
         url: wsUrl,
@@ -990,39 +994,39 @@ export class MobileSyncController {
       // Fail-closed remote ingress: only a signed-request-envelope@1.0
       // from this agent's own identity executes (daemon-desktop
       // unification, increment 4).
-      const cmdMsg = msg as unknown as {
-        id: string;
-        command: string;
-        args?: string;
-        envelope?: unknown;
-      };
+      const cmdMsg = msg as unknown as AgentCommandFrame;
       const reply = (result: unknown): void => {
         if (!session.live) return;
         attempt.ws?.sendRaw(JSON.stringify({ type: "command_response", id: cmdMsg.id, result }));
       };
       void (async () => {
         try {
-          const verdict = await session.run(() =>
-            verifyAgentCommandEnvelope({
-              envelope: cmdMsg.envelope,
-              command: cmdMsg.command,
-              args: cmdMsg.args,
+          // The one answer every responder gives (`answerAgentCommandFrame`):
+          // verify, refuse the plaintext shape, open `sealed_args`, execute
+          // through the remote door, seal the whole answer
+          // (spec/signed-request-envelope-v1.md §11).
+          const result = await session.run(() =>
+            answerAgentCommandFrame(cmdMsg, {
+              runtime: rt,
               motebitId: this.deps.getMotebitId(),
               identityPublicKey: this.deps.getPublicKey(),
+              commandKey: async () => {
+                const privHex = await this.deps.getKeyring().get("device_private_key");
+                if (privHex == null || privHex === "") return undefined;
+                const bytes = hexToBytes(privHex);
+                try {
+                  return deriveCommandFrameKey(bytes);
+                } finally {
+                  secureErase(bytes);
+                }
+              },
             }),
-          );
-          if (!verdict.ok) {
-            reply({ summary: verdict.reason });
-            return;
-          }
-          // The one door for a relay frame.
-          const result = await session.run(() =>
-            executeRemoteCommand(rt, cmdMsg.command, cmdMsg.args),
           );
           reply(result);
         } catch (err: unknown) {
+          // Only a disposed session reaches here; the answer itself never
+          // throws. Nothing is sent in plaintext.
           if (isRelaySessionDisposed(err)) return;
-          reply({ summary: `Error: ${err instanceof Error ? err.message : String(err)}` });
         }
       })();
       return;

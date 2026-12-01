@@ -10,6 +10,9 @@
       "path": "../crypto"
     },
     {
+      "path": "../encryption"
+    },
+    {
       "path": "../protocol"
     },
     {

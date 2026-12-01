@@ -111,6 +111,7 @@ describe("the daemons' relay event transport", () => {
       // No configured token: before, this path went unauthenticated for good.
       encKey: await deriveSyncEncryptionKey(kp.privateKey),
     });
+    if (t == null) throw new Error("a keyed transport must be built");
     expect(t.e2e).toBe(true);
     await t.remote.append(event(mid, "e1", 1));
 
@@ -137,12 +138,15 @@ describe("the daemons' relay event transport", () => {
       configuredToken: MASTER,
       encKey: await deriveSyncEncryptionKey(kp.privateKey),
     });
+    if (t == null) throw new Error("a keyed transport must be built");
     await t.remote.append(event(mid, "e2", 2));
     expect((await relayHolds(mid)).map((e) => e.event_id)).toEqual(["e2"]);
     expect(await t.credentials.getCredential({ serverUrl: syncUrl })).toBe(MASTER);
   });
 
-  it("without the key (raw by design) the transport is raw — and says so", async () => {
+  it("without the sync key there is NO transport — never a raw one", async () => {
+    // Design rev 3.1 §6 (d): it used to fall back to a raw transport, the
+    // path a keyless CLI synced its events through in plaintext.
     const syncUrl = await startRelay();
     const { mid, deviceId, kp } = await registeredDevice();
     const t = createRelayEventTransport({
@@ -150,7 +154,8 @@ describe("the daemons' relay event transport", () => {
       motebitId: mid,
       deviceId,
       privateKey: () => kp.privateKey,
+      encKey: undefined,
     });
-    expect(t.e2e).toBe(false);
+    expect(t).toBeNull();
   });
 });

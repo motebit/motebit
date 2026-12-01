@@ -1,6 +1,5 @@
 import {
   MotebitRuntime,
-  executeRemoteCommand,
   cmdSelfTest,
   PLANNING_TASK_ROUTER,
   resolveProactiveAnchor,
@@ -8,7 +7,10 @@ import {
   createRelayBackedSandboxTokenSource,
   getOrPinRelayKey,
   sameRelay,
-  verifyAgentCommandEnvelope,
+  answerAgentCommandFrame,
+  deriveCommandFrameKey,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  type AgentCommandFrame,
   servedToolNames,
   TurnPrincipal,
   TaskClaimCoordinator,
@@ -3891,7 +3893,7 @@ export class UnbootedWebApp {
       url: wsUrl,
       motebitId: this._motebitId,
       credentialSource: syncCredentialSource,
-      capabilities: [DeviceCapability.HttpMcp],
+      capabilities: [DeviceCapability.HttpMcp, AGENT_COMMAND_SEALED_CAPABILITY],
       httpFallback: encryptedHttp,
       localStore: localEventStore ?? undefined,
       onCatchUpError,
@@ -3974,47 +3976,31 @@ export class UnbootedWebApp {
         // Fail-closed remote ingress: only a signed-request-envelope@1.0
         // from this agent's own identity executes (daemon-desktop
         // unification, increment 4).
-        const cmdMsg = msg as unknown as {
-          id: string;
-          command: string;
-          args?: string;
-          envelope?: unknown;
-        };
+        const cmdMsg = msg as unknown as AgentCommandFrame;
+        const runtime = this.runtime;
         void (async () => {
-          try {
-            const verdict = await verifyAgentCommandEnvelope({
-              envelope: cmdMsg.envelope,
-              command: cmdMsg.command,
-              args: cmdMsg.args,
-              motebitId: this.runtime!.motebitId,
-              identityPublicKey: this._publicKeyHex,
-            });
-            if (!verdict.ok) {
-              this._wsAdapter?.sendRaw(
-                JSON.stringify({
-                  type: "command_response",
-                  id: cmdMsg.id,
-                  result: { summary: verdict.reason },
-                }),
-              );
-              return;
-            }
-            // The one door for a relay frame.
-            const result = await executeRemoteCommand(this.runtime!, cmdMsg.command, cmdMsg.args);
-            this._wsAdapter?.sendRaw(
-              JSON.stringify({ type: "command_response", id: cmdMsg.id, result }),
-            );
-          } catch (err: unknown) {
-            this._wsAdapter?.sendRaw(
-              JSON.stringify({
-                type: "command_response",
-                id: cmdMsg.id,
-                result: {
-                  summary: `Error: ${err instanceof Error ? err.message : String(err)}`,
-                },
-              }),
-            );
-          }
+          // The one answer every responder gives (`answerAgentCommandFrame`):
+          // verify, refuse the plaintext shape, open `sealed_args`, execute
+          // through the remote door, seal the whole answer
+          // (spec/signed-request-envelope-v1.md §11).
+          const result = await answerAgentCommandFrame(cmdMsg, {
+            runtime,
+            motebitId: runtime.motebitId,
+            identityPublicKey: this._publicKeyHex,
+            commandKey: async () => {
+              const privHex = await this.keyStore.loadPrivateKey();
+              if (!privHex) return undefined;
+              const bytes = hexToBytes(privHex);
+              try {
+                return deriveCommandFrameKey(bytes);
+              } finally {
+                secureErase(bytes);
+              }
+            },
+          });
+          this._wsAdapter?.sendRaw(
+            JSON.stringify({ type: "command_response", id: cmdMsg.id, result }),
+          );
         })();
         return;
       }
@@ -4201,7 +4187,7 @@ export class UnbootedWebApp {
             url: wsUrl,
             motebitId: this._motebitId,
             authToken: freshToken,
-            capabilities: [DeviceCapability.HttpMcp],
+            capabilities: [DeviceCapability.HttpMcp, AGENT_COMMAND_SEALED_CAPABILITY],
             httpFallback: encryptedHttp,
             localStore: localEventStore ?? undefined,
             onCatchUpError,

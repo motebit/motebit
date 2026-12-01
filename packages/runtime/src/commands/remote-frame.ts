@@ -1,0 +1,133 @@
+/**
+ * The one answer to a relay-forwarded `command_request`, for every
+ * responder: the CLI daemon and `serve`, desktop, mobile, web, spatial.
+ *
+ * Five surfaces each carried their own copy of "verify, execute, reply",
+ * and sealing adds three steps that must be identical everywhere: open
+ * `sealed_args`, refuse the plaintext shape, seal the answer. Five copies
+ * of a confidentiality sequence is five places for a surface to forward
+ * a memory summary or an error text through the relay in plaintext, so
+ * the sequence lives here and each surface hands it a frame.
+ *
+ * What it returns is the `result` of the `command_response` — either
+ * `{sealed}` (everything a runtime says, results and error text alike) or
+ * one refusal from the closed, content-free set
+ * (`AGENT_COMMAND_REFUSALS`). Never throws.
+ *
+ * `spec/signed-request-envelope-v1.md` §11.
+ */
+import {
+  agentCommandRefusal,
+  verifyAgentCommandEnvelope,
+  type AgentCommandRefusalResult,
+} from "@motebit/crypto";
+import { openAgentCommandArgs, sealAgentCommandResult } from "@motebit/encryption";
+import type { MotebitRuntime } from "../index.js";
+import { executeRemoteCommand } from "./index.js";
+
+/** A `command_request` as it arrives on the wire — untrusted. */
+export interface AgentCommandFrame {
+  id: string;
+  command: string;
+  args?: unknown;
+  sealed_args?: unknown;
+  envelope?: unknown;
+}
+
+export interface AnswerAgentCommandDeps {
+  runtime: MotebitRuntime;
+  motebitId: string;
+  /** This agent's registered identity public key (hex). Absent ⇒ refused `no_key`. */
+  identityPublicKey: string | undefined;
+  /**
+   * The command-frame key (`deriveCommandFrameKey` over the identity
+   * private key), read per frame so a surface need not hold it. Absent ⇒
+   * a sealed command is refused `no_key`: nothing can be opened.
+   */
+  commandKey: () => Promise<Uint8Array | undefined> | Uint8Array | undefined;
+  /**
+   * The machine's replay guard, when it has one. Called only after the
+   * envelope verified. Its message is never forwarded: a replay refusal
+   * is fixed text.
+   */
+  checkReplay?: (signature: string) => { accepted: boolean };
+}
+
+/** The `result` a responder sends back for a frame. */
+export type AgentCommandFrameResult = { sealed: string } | AgentCommandRefusalResult;
+
+export async function answerAgentCommandFrame(
+  frame: AgentCommandFrame,
+  deps: AnswerAgentCommandDeps,
+): Promise<AgentCommandFrameResult> {
+  try {
+    const key = deps.identityPublicKey;
+    if (key == null || key === "") return agentCommandRefusal("no_key");
+
+    const args = frame.args;
+    const sealedArgs = frame.sealed_args;
+    if (
+      (args !== undefined && args !== null && typeof args !== "string") ||
+      (sealedArgs !== undefined && sealedArgs !== null && typeof sealedArgs !== "string")
+    ) {
+      return agentCommandRefusal("envelope_invalid");
+    }
+    const verdict = await verifyAgentCommandEnvelope({
+      envelope: frame.envelope,
+      command: frame.command,
+      ...(typeof args === "string" ? { args } : {}),
+      ...(typeof sealedArgs === "string" ? { sealedArgs } : {}),
+      motebitId: deps.motebitId,
+      identityPublicKey: key,
+    });
+    if (!verdict.ok) return agentCommandRefusal("envelope_invalid");
+
+    // The plaintext shape is refused for every runtime verb, and the verb
+    // is not executed: its arguments, and the answer, would cross the
+    // relay readable. Refused BEFORE the replay guard, so it consumes
+    // nothing.
+    if (verdict.sealed !== true) return agentCommandRefusal("requires_sealed");
+
+    const envelope = frame.envelope as { signature: string; nonce: string };
+
+    // An envelope is single-use per machine (the replay guard). Without
+    // it a relay could replay a captured halt — or a resume.
+    if (deps.checkReplay && !deps.checkReplay(envelope.signature).accepted) {
+      return agentCommandRefusal("replay");
+    }
+
+    const commandKey = await deps.commandKey();
+    if (commandKey == null || commandKey.length === 0) return agentCommandRefusal("no_key");
+    const binding = {
+      key: commandKey,
+      motebitId: deps.motebitId,
+      command: frame.command,
+      nonce: envelope.nonce,
+    };
+    let opened: string | undefined;
+    try {
+      opened = await openAgentCommandArgs({ ...binding, sealedArgs: sealedArgs as string });
+    } catch {
+      return agentCommandRefusal("envelope_invalid");
+    }
+
+    // From here every word is sealed — an error included.
+    let result: unknown;
+    try {
+      // `origin: "remote"` is recorded, never trusted: the envelope above
+      // is the authorization.
+      result = await executeRemoteCommand(deps.runtime, frame.command, opened);
+    } catch (err: unknown) {
+      result = { summary: `Error: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    return await sealAgentCommandResult({
+      ...binding,
+      requestSignature: envelope.signature,
+      result,
+    });
+  } catch {
+    // A fault in verification or sealing itself. Fixed text: whatever it
+    // was must not cross the relay readable.
+    return agentCommandRefusal("envelope_invalid");
+  }
+}

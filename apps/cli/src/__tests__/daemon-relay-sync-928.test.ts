@@ -133,6 +133,7 @@ describe("createDaemonRelaySync — what `motebit run` / `serve` wire", () => {
       deviceId,
       privateKey: () => kp.privateKey,
     });
+    if (sync == null) throw new Error("a keyed daemon must build its sync");
     expect(sync.e2e).toBe(true);
     // The transport under the wrapper refuses a payload that skipped it.
     await expect(
@@ -184,6 +185,7 @@ describe("createDaemonRelaySync — what `motebit run` / `serve` wire", () => {
       configuredToken: MASTER,
     });
     void deviceId;
+    if (sync == null) throw new Error("a keyed serve must build its sync");
     expect(sync.e2e).toBe(true);
     await sync.transport.remote.append({
       event_id: "ev-serve",
@@ -197,9 +199,12 @@ describe("createDaemonRelaySync — what `motebit run` / `serve` wire", () => {
     for (const body of wire) expect(body).not.toContain(SECRET);
   });
 
-  it("without the identity key (or an erased one) it is raw by design, and says so", async () => {
+  it("without the identity key (or an erased one) it builds NOTHING — no raw transport, no request", async () => {
+    // Design rev 3.1 §6 (d): a keyless daemon runs offline. It used to
+    // sync raw — every event and plan in plaintext.
     const syncUrl = await startRelay();
     const { mid, deviceId } = await registeredDevice();
+    const before = wire.length;
     for (const key of [undefined, new Uint8Array(32)]) {
       const sync = await createDaemonRelaySync({
         syncUrl,
@@ -207,7 +212,8 @@ describe("createDaemonRelaySync — what `motebit run` / `serve` wire", () => {
         deviceId,
         privateKey: () => key,
       });
-      expect(sync.e2e).toBe(false);
+      expect(sync).toBeNull();
     }
+    expect(wire.length).toBe(before);
   });
 });

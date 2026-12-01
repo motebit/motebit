@@ -45,6 +45,9 @@ vi.mock("@motebit/runtime", async () => ({
   cmdSelfTest: hoisted.selfTestSpy,
   servedToolNames: vi.fn(() => []),
   verifyAgentCommandEnvelope: vi.fn(),
+  answerAgentCommandFrame: vi.fn(),
+  deriveCommandFrameKey: vi.fn(),
+  AGENT_COMMAND_SEALED_CAPABILITY: "sealed_commands",
   getOrPinRelayKey: vi.fn(() => Promise.resolve(undefined)),
   RelayDelegationAdapter: vi.fn().mockImplementation(function () {
     return { kind: "relay-delegation-adapter" };

@@ -822,23 +822,10 @@ export const SITES: readonly SiteSpec[] = [
       firstFrame: true,
     },
   },
-  {
-    // The other fixture under which `run` can mint no token: the key does not
-    // open. (`serve` builds its socket only when the key opened, so it has no
-    // such row.)
-    id: "run WebSocket first frame (wrong passphrase)",
-    kind: "daemon",
-    routes: ALL_ROUTES,
-    sources: RUN_SOURCES,
-    fallback: "none",
-    passphrase: "wrong",
-    daemon: {
-      command: RUN,
-      drive: socketThenFrame,
-      channel: () => false,
-      firstFrame: true,
-    },
-  },
+  // No row for "the key does not open": since 2026-11-30 neither `run` nor
+  // `serve` builds a socket (or any sync transport) without the sync key —
+  // design command-reply rev 3.1 §6 (d), held by `check-cli-keyed-sync` and
+  // `keyless-cli-offline.test.ts`. A site that does not exist sends nothing.
   // ── `motebit serve` ──
   {
     id: "serve event sync",
@@ -921,7 +908,7 @@ export function site(id: string): SiteSpec {
 }
 
 /** One row's setup: where each relay URL source points, and which tokens are set and bound. */
-interface RowSetup {
+export interface RowSetup {
   /** The route that names the command's own relay. */
   route: Route;
   /** What every lower-precedence URL source holds (`other`), or nothing. */

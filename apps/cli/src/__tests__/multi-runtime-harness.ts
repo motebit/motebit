@@ -23,7 +23,19 @@
  */
 import { handleCommandResponse } from "@motebit/relay";
 import type { SyncRelay } from "@motebit/relay";
-import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "@motebit/runtime";
+import {
+  MotebitRuntime,
+  NullRenderer,
+  createInMemoryStorage,
+  executeRemoteCommand,
+} from "@motebit/runtime";
+import {
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  agentCommandAudience,
+  agentCommandPayload,
+  hexToBytes,
+  verifyRequestEnvelope,
+} from "@motebit/crypto";
 import type { HaltRequest, HaltAcknowledgement, HaltStoreAdapter } from "@motebit/sdk";
 import { handleRelayCommandFrame } from "../relay-command-frame.js";
 
@@ -157,6 +169,12 @@ export interface HarnessDeps {
   relay: SyncRelay;
   motebitId: string;
   identityPublicKey: string;
+  /**
+   * The command-frame key the runtime opens sealed commands with
+   * (`deriveCommandFrameKey` over the identity private key). Absent ⇒ the
+   * runtime holds no key, and refuses a sealed command `no_key`.
+   */
+  commandKey?: Uint8Array;
 }
 
 /**
@@ -254,6 +272,13 @@ export function attachRuntime(
      * not take for a stop, so the harness has to be able to produce it.
      */
     neverReplies?: boolean;
+    /**
+     * A responder built before sealing (`5b1103ee6`..main): it announces no
+     * `sealed_commands`, reads only `args`, and verifies exactly main's way —
+     * the plain audience over `{command, args}` — then executes. The H-A
+     * question is what such a build does with a sealed frame.
+     */
+    preSealingBuild?: boolean;
   },
 ): HarnessRuntime {
   const storage = createInMemoryStorage();
@@ -278,46 +303,74 @@ export function attachRuntime(
       id: string;
       command: string;
       args?: string;
+      sealed_args?: string;
       envelope?: unknown;
     };
     if (frame.type !== "command_request") return;
     if (opts.neverReplies === true) return;
+    const reply = (raw: string): void => {
+      const msg = JSON.parse(raw) as { id: string; result: unknown };
+      replied.push(msg.result);
+      // Back up the wire. Delivery is first-wins, so one answer
+      // settles the request and the relay does not need to know which
+      // machine sent it. Attribution arrives with the broadcast
+      // (issue #681), and this call gains that argument then — which
+      // is the point at which the harness can assert who answered and
+      // who stayed silent. The motebit and the declared device it arrived
+      // from are already required: the relay settles a request only from
+      // the motebit it was sent to and the delivered peer's stable
+      // identity (#691 item 6), as its socket handler passes them.
+      try {
+        handleCommandResponse(msg.id, msg.result, {
+          motebitId: deps.motebitId,
+          // What the relay's socket handler passes: the DECLARED id (none
+          // for an undeclared peer) and no token `did` (the harness
+          // authenticates nothing).
+          declaredDeviceId: (opts.deviceIdDeclared ?? true) ? opts.deviceId : null,
+          authenticatedDid: null,
+        });
+      } catch (err) {
+        // Never swallowed. A reply that cannot be delivered is the
+        // harness being broken, not the subject.
+        wireFaults.push(
+          `reply for ${msg.id} could not be delivered: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    };
+    if (opts.preSealingBuild === true) {
+      // Main's responder, verbatim in substance: verify the plain shape,
+      // execute, answer in plaintext.
+      const valid = await verifyRequestEnvelope(
+        frame.envelope as never,
+        hexToBytes(deps.identityPublicKey),
+        {
+          payload: agentCommandPayload(frame.command, frame.args),
+          expectedAud: agentCommandAudience(deps.motebitId),
+        },
+      ).catch(() => false);
+      reply(
+        JSON.stringify({
+          type: "command_response",
+          id: frame.id,
+          result: valid
+            ? await executeRemoteCommand(runtime, frame.command, frame.args)
+            : {
+                summary:
+                  "command_request rejected: envelope verification failed (signature, audience, freshness, or payload digest)",
+              },
+        }),
+      );
+      return;
+    }
     // The real handler, on the real runtime, with this MACHINE's
     // replay guard.
     await handleRelayCommandFrame(frame, {
       runtime,
       motebitId: deps.motebitId,
       identityPublicKey: deps.identityPublicKey,
+      commandKey: () => deps.commandKey,
       checkReplay: replayFor(opts.deviceId),
-      reply: (raw) => {
-        const msg = JSON.parse(raw) as { id: string; result: unknown };
-        replied.push(msg.result);
-        // Back up the wire. Delivery is first-wins, so one answer
-        // settles the request and the relay does not need to know which
-        // machine sent it. Attribution arrives with the broadcast
-        // (issue #681), and this call gains that argument then — which
-        // is the point at which the harness can assert who answered and
-        // who stayed silent. The motebit and the declared device it arrived
-        // from are already required: the relay settles a request only from
-        // the motebit it was sent to and the delivered peer's stable
-        // identity (#691 item 6), as its socket handler passes them.
-        try {
-          handleCommandResponse(msg.id, msg.result, {
-            motebitId: deps.motebitId,
-            // What the relay's socket handler passes: the DECLARED id (none
-            // for an undeclared peer) and no token `did` (the harness
-            // authenticates nothing).
-            declaredDeviceId: (opts.deviceIdDeclared ?? true) ? opts.deviceId : null,
-            authenticatedDid: null,
-          });
-        } catch (err) {
-          // Never swallowed. A reply that cannot be delivered is the
-          // harness being broken, not the subject.
-          wireFaults.push(
-            `reply for ${msg.id} could not be delivered: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      },
+      reply,
     });
   };
 
@@ -337,7 +390,11 @@ export function attachRuntime(
     },
     deviceId: opts.deviceId,
     deviceIdDeclared: opts.deviceIdDeclared ?? true,
-    capabilities: opts.capabilities,
+    // A current build answers sealed commands and says so on connect.
+    capabilities:
+      opts.preSealingBuild === true
+        ? opts.capabilities
+        : [...opts.capabilities, AGENT_COMMAND_SEALED_CAPABILITY],
   };
 
   const existing = deps.relay.connections.get(deps.motebitId) ?? [];

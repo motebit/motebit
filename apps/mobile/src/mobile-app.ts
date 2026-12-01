@@ -59,7 +59,7 @@ import {
   createSolanaHoldingsReader,
   mintAudienceToken,
   secureErase,
-  signAgentCommandEnvelope,
+  prepareAgentCommandRequest,
 } from "@motebit/encryption";
 
 /** The runtime's answer to a remote command (mirrors `@motebit/runtime`). */
@@ -1668,16 +1668,20 @@ export class MobileApp {
     // material, a missing WebCrypto path — the decoded identity private
     // key would otherwise stay live in the JS heap for the life of the
     // process. `createSyncToken` in this file already erases this way.
-    let envelope;
+    //
+    // Runtime verbs go SEALED (spec/signed-request-envelope-v1.md §11): the
+    // arguments and the answer cross the relay as AES-GCM ciphertext under
+    // the command-frame key, bound to this envelope by its AAD. AES-GCM with
+    // AAD runs on react-native-quick-crypto's WebCrypto. The nonce is fresh
+    // per request (mandatory when sealed; it also keeps two identical
+    // commands in one millisecond apart for the replay guard).
+    let request;
     try {
-      envelope = await signAgentCommandEnvelope({
+      request = await prepareAgentCommandRequest({
         command,
         ...(args !== undefined && args !== "" ? { args } : {}),
         motebitId: this.motebitId,
         identityPrivateKey: privBytes,
-        // Distinguishes two identical commands sent in the same
-        // millisecond; without it the replay guard refuses the second.
-        nonce: crypto.randomUUID(),
       });
     } finally {
       secureErase(privBytes);
@@ -1692,11 +1696,7 @@ export class MobileApp {
     const res = await fetch(`${syncUrl}/api/v1/agents/${this.motebitId}/command`, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        command,
-        ...(args !== undefined && args !== "" ? { args } : {}),
-        envelope,
-      }),
+      body: JSON.stringify(request.body),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
@@ -1747,7 +1747,14 @@ export class MobileApp {
     // command. That skew is exactly what the relay's compatibility
     // fallback exists to tolerate, so it is reachable. `RelayClient`
     // already guards the same case on the desktop path.
-    const body: unknown = await res.json();
+    // An expected-sealed verb answered in plaintext is an error, never a
+    // result; a refusal from the closed set is shown as the refusal this
+    // phone holds the text for, never as text that arrived.
+    const reply = await request.readReply((await res.json()) as unknown);
+    if (reply.kind === "refused") {
+      throw new Error(reply.summary);
+    }
+    const body = reply.result;
     if (
       body == null ||
       typeof body !== "object" ||

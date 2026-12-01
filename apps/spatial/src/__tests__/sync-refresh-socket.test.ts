@@ -47,7 +47,7 @@ interface RelayState {
   sockets: FakeSocket[];
   down: boolean;
   pushed: string[];
-  responses: Array<{ socket: number; id: string }>;
+  responses: Array<{ socket: number; id: string; result?: unknown }>;
   /** How long the relay takes to answer `auth`. */
   authDelayMs: number;
 }
@@ -83,6 +83,7 @@ class FakeSocket {
     const msg = JSON.parse(data) as {
       type: string;
       id?: string;
+      result?: unknown;
       events?: Array<{ event_id: string }>;
     };
     if (msg.type === "auth") {
@@ -102,7 +103,7 @@ class FakeSocket {
         });
       });
     } else if (msg.type === "command_response") {
-      relay.responses.push({ socket: this.index, id: msg.id ?? "" });
+      relay.responses.push({ socket: this.index, id: msg.id ?? "", result: msg.result });
     }
   }
 
@@ -176,13 +177,18 @@ function makeRuntime(): any {
 
 let token: () => Promise<string>;
 
+let identity: { publicKey: string; privateKey: Uint8Array } = {
+  publicKey: "a".repeat(64),
+  privateKey: new Uint8Array(32).fill(7),
+};
+
 function makeDeps(runtime: unknown): SpatialSyncControllerDeps {
-  let pk: Uint8Array | null = new Uint8Array(32).fill(7);
+  let pk: Uint8Array | null = identity.privateKey;
   return {
     getRuntime: () => runtime as never,
     getMotebitId: () => "m-123",
     getDeviceId: () => "d-456",
-    getPublicKey: () => "a".repeat(64),
+    getPublicKey: () => identity.publicKey,
     getNetworkSettings: () => ({ relayUrl: "https://relay.test", showNetwork: true }),
     getStorage: () => null,
     getPlanStore: () => null,
@@ -214,6 +220,7 @@ async function started() {
 beforeEach(() => {
   vi.useFakeTimers();
   relay = { sockets: [], down: false, pushed: [], responses: [], authDelayMs: 0 };
+  identity = { publicKey: "a".repeat(64), privateKey: new Uint8Array(32).fill(7) };
   token = async () => "signed-token";
   vi.stubGlobal("WebSocket", FakeSocket);
   vi.stubGlobal(
@@ -661,5 +668,67 @@ describe("#914: an event queued offline meets a refresh at every phase", () => {
     expect(engine.getCursor().last_version_clock).toBe(1);
     expect(relay.pushed).toContain("e-engine");
     await h.stop();
+  });
+});
+
+/**
+ * Sealed commands on the spatial responder (spec/signed-request-envelope-v1.md
+ * §11): it announces `sealed_commands`, answers a sealed frame with
+ * `{sealed}` that opens only for the request, and refuses the plaintext
+ * shape with the fixed reply.
+ */
+describe("spatial answers sealed commands", () => {
+  async function answerFor(id: string): Promise<unknown> {
+    for (let i = 0; i < 300; i++) {
+      const hit = relay.responses.find((r) => r.id === id);
+      if (hit) return hit.result;
+      await vi.advanceTimersByTimeAsync(5);
+      await new Promise((r) => realSetTimeout(r, 1));
+    }
+    throw new Error(`no answer for ${id}`);
+  }
+
+  async function realIdentity() {
+    const { generateKeypair, bytesToHex } = await import("@motebit/encryption");
+    const kp = await generateKeypair();
+    identity = { publicKey: bytesToHex(kp.publicKey), privateKey: new Uint8Array(kp.privateKey) };
+    return kp;
+  }
+
+  it("announces sealed_commands; a sealed answer carries no Medical text and opens for the request", async () => {
+    const kp = await realIdentity();
+    const { ctrl } = await started();
+    const sock = relay.sockets[relay.sockets.length - 1]!;
+    expect(decodeURIComponent(sock.url)).toContain("sealed_commands");
+    const { prepareAgentCommandRequest } = await import("@motebit/encryption");
+    const req = await prepareAgentCommandRequest({
+      command: "forget",
+      args: "Medical: SENTINEL",
+      motebitId: "m-123",
+      identityPrivateKey: kp.privateKey,
+    });
+    sock.deliver({ type: "command_request", id: "sealed-s", ...req.body });
+    const result = await answerFor("sealed-s");
+    expect(Object.keys(result as object)).toEqual(["sealed"]);
+    expect(JSON.stringify(result)).not.toContain("SENTINEL");
+    expect((await req.readReply(result)).kind).toBe("result");
+    void ctrl;
+  });
+
+  it("an old requester's plaintext halt is refused with the fixed reply", async () => {
+    const kp = await realIdentity();
+    await started();
+    const sock = relay.sockets[relay.sockets.length - 1]!;
+    const { signAgentCommandEnvelope } = await import("@motebit/encryption");
+    const envelope = await signAgentCommandEnvelope({
+      command: "halt",
+      motebitId: "m-123",
+      identityPrivateKey: kp.privateKey,
+    });
+    sock.deliver({ type: "command_request", id: "plain-s", command: "halt", envelope });
+    expect(await answerFor("plain-s")).toEqual({
+      refused: "requires_sealed",
+      summary: "this device requires sealed commands; update the requesting client",
+    });
   });
 });
