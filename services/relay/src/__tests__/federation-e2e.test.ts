@@ -621,6 +621,9 @@ describe("Federation E2E", () => {
       relayB.moteDb.db
         .prepare("UPDATE agent_registry SET settlement_address = ? WHERE motebit_id = ?")
         .run(workerAddress, agent.motebitId);
+      // The worker's identity key wrote it: discovery serves only an honoured
+      // address (device-authority containment M3).
+      holderWroteSettlementAddresses(relayB);
 
       await establishPeering(relayA, relayB);
 
