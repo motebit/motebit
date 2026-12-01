@@ -112,6 +112,12 @@ export const AgentServiceListingSchema = z
       .describe(
         "The agent's own on-chain address for direct payment (e.g. EVM `0x…`; market-v1 §11.3). NOT the x402 destination — x402 pays the relay treasury. In the reference relay its presence is the listing's opt-in to the x402 gate; absent, a priced listing is still priced and funded from the delegator's virtual account.",
       ),
+    pay_to_address_verified: z
+      .boolean()
+      .optional()
+      .describe(
+        "Whether the serving relay holds evidence that `pay_to_address` was written by the agent's identity key (not a paired device's own key, not the operator). `false` or absent means unverified; a payer paying `pay_to_address` directly SHOULD refuse an unverified address. Relay-asserted provenance, not a signature over the address.",
+      ),
     regulatory_risk: z
       .number()
       .optional()

@@ -20,7 +20,7 @@ import type { SyncRelay } from "../index.js";
 import { generateKeypair, bytesToHex } from "@motebit/crypto";
 // eslint-disable-next-line no-restricted-imports -- tests mint their own bearer tokens
 import { createSignedToken } from "@motebit/encryption";
-import { createTestRelay, JSON_AUTH } from "./test-helpers.js";
+import { createTestRelay, JSON_AUTH, holdIdentityKey } from "./test-helpers.js";
 
 async function seedAgent(relay: SyncRelay): Promise<{
   motebitId: string;
@@ -40,6 +40,7 @@ async function seedAgent(relay: SyncRelay): Promise<{
     body: JSON.stringify({ motebit_id, device_name: "T", public_key: bytesToHex(kp.publicKey) }),
   });
   const { device_id } = (await devRes.json()) as { device_id: string };
+  holdIdentityKey(relay, motebit_id, bytesToHex(kp.publicKey));
   return { motebitId: motebit_id, deviceId: device_id, privateKey: kp.privateKey };
 }
 

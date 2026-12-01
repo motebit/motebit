@@ -190,14 +190,25 @@ import {
   canonicalJson,
   sign as ed25519Sign,
   bytesToHex,
+  verifyDeviceRegistration,
 } from "@motebit/encryption";
-import type { KeySuccessionRecord } from "@motebit/encryption";
+import type { KeySuccessionRecord, SignableDeviceRegistration } from "@motebit/encryption";
 import { ExecutionReceiptSchema } from "@motebit/wire-schemas";
 import { checkIdempotency, completeIdempotency } from "./idempotency.js";
 import { getAccountBalanceDetailed } from "./accounts.js";
 import { listStoredReceipts, getStoredReceiptJson } from "./receipts-store.js";
 import type { AuthEvent } from "./auth-events.js";
 import type { VerifiedKeySource } from "./auth.js";
+import { honouredSettlementAddress } from "./settlement-destination.js";
+import {
+  CALLER_KEY_CLASS,
+  achievedKeyClass,
+  identityClassError,
+  isIdentityClassRefusal,
+  requiredKeyClass,
+  requireIdentityClassFor,
+  type KeyClass,
+} from "./key-class.js";
 import {
   isAgentRevocationReason,
   type AgentRevocationReason,
@@ -215,7 +226,11 @@ import {
   buildSignedRevocationFeed,
 } from "./agent-revocation.js";
 import { createLogger } from "./logger.js";
-import { recordMasterTokenOnce, recordRefusalBeforeVerify } from "./auth-events.js";
+import {
+  OPERATOR_PRESENTED,
+  recordMasterTokenOnce,
+  recordRefusalBeforeVerify,
+} from "./auth-events.js";
 import { refuseInvalidIds, refuseNonStringText } from "./id-bounds.js";
 import { readBoundTrustCredentialsForSubjects } from "./credential-store.js";
 
@@ -487,17 +502,7 @@ export interface AgentsDeps {
   parseTokenPayloadUnsafe: (
     token: string,
   ) => { mid: string; did: string; iat: number; exp: number; jti?: string } | null;
-  verifySignedTokenForDevice: (
-    token: string,
-    motebitId: string,
-    identityManager: IdentityManager,
-    expectedAudience: TokenAudience,
-    blacklistCheck?: (jti: string, motebitId: string) => boolean,
-    agentRevokedCheck?: (motebitId: string) => boolean,
-    agentKeyLookup?: (motebitId: string) => string | null,
-    onReject?: (reason: string) => void,
-    onVerified?: (publicKey: string, source: VerifiedKeySource) => void,
-  ) => Promise<boolean>;
+  verifySignedTokenForDevice: typeof import("./auth.js").verifySignedTokenForDevice;
   isTokenBlacklisted: (jti: string, motebitId: string) => boolean;
   isAgentRevoked: (motebitId: string) => boolean;
   /**
@@ -519,6 +524,13 @@ export interface AgentsDeps {
    * optional, a refusal stops being recorded the day a refactor drops it.
    */
   recordAuthEvent: (event: AuthEvent) => void;
+  /**
+   * The operator's first-party identity list (`MOTEBIT_FIRST_PARTY_IDENTITIES`):
+   * `motebit_id → public_key` from each service's own `motebit.json`. Scopes
+   * the E-op allowance for legacy (non-sovereign) first-party molecules
+   * (identity-keys.ts `recordOperatorServiceKey`). Absent ⇒ no allowance.
+   */
+  firstPartyIdentities?: ReadonlyMap<string, string>;
 }
 
 /** Subset of AgentsDeps the auth middleware needs. */
@@ -719,15 +731,21 @@ export function registerAgentAuthMiddleware(deps: AgentAuthMiddlewareDeps): void
     // no route at all (the default).
     const agentAudience: TokenAudience =
       relayRouteAudience(c.req.method, c.req.path) ?? "admin:query";
+    // The class of key this route demands (key-class.ts): the audience's
+    // class refined per route; a (method, path) the table does not resolve
+    // demands the IDENTITY key — fail closed, never DEV by default.
+    const keyClass = requiredKeyClass(c.req.method, c.req.path);
 
     // The key the token verified under, from the row that verified it —
     // captured here, never re-read by a route (auth.ts `onVerified`).
-    const verified: { key?: string; via?: VerifiedKeySource } = {};
+    const verified: { key?: string; via?: VerifiedKeySource; achieved?: KeyClass } = {};
+    let refusal: string | undefined;
     const valid = await verifySignedTokenForDevice(
       token,
       claims.mid,
       identityManager,
       agentAudience,
+      keyClass,
       isTokenBlacklisted,
       isAgentRevoked,
       undefined,
@@ -735,6 +753,7 @@ export function registerAgentAuthMiddleware(deps: AgentAuthMiddlewareDeps): void
       // silently is exactly what made the balance 401 undiagnosable — the
       // dedicated dualAuth logged nothing because it never rejected.
       (reason) => {
+        refusal = reason;
         logger.warn("auth.agent_token_rejected", {
           reason,
           expectedAudience: agentAudience,
@@ -751,12 +770,19 @@ export function registerAgentAuthMiddleware(deps: AgentAuthMiddlewareDeps): void
           correlationId: c.req.header("x-correlation-id") ?? null,
         });
       },
-      (key, via) => {
+      (key, via, achieved) => {
         verified.key = key;
         verified.via = via;
+        verified.achieved = achieved;
       },
     );
     if (!valid) {
+      // A token that verified but under the wrong CLASS of key is a 403
+      // naming the refusal, not a 401: the token is genuine, the key is not
+      // the identity's (key-class.ts).
+      if (refusal !== undefined && isIdentityClassRefusal(refusal)) {
+        throw identityClassError(refusal);
+      }
       throw new HTTPException(401, { message: "Token verification failed" });
     }
 
@@ -765,6 +791,7 @@ export function registerAgentAuthMiddleware(deps: AgentAuthMiddlewareDeps): void
       c.set("callerVerifiedKey" as never, verified.key);
       c.set("callerVerifiedKeySource" as never, verified.via);
     }
+    if (verified.achieved != null) c.set(CALLER_KEY_CLASS, verified.achieved);
     await next();
   };
 
@@ -827,6 +854,7 @@ export function registerAgentAuthMiddleware(deps: AgentAuthMiddlewareDeps): void
       claims.mid,
       identityManager,
       "proposal",
+      "device",
       isTokenBlacklisted,
       isAgentRevoked,
       undefined,
@@ -846,6 +874,9 @@ export function registerAgentAuthMiddleware(deps: AgentAuthMiddlewareDeps): void
           reason,
           correlationId: c.req.header("x-correlation-id") ?? null,
         });
+      },
+      (_key, _via, achieved) => {
+        c.set(CALLER_KEY_CLASS, achieved);
       },
     );
     if (!valid) {
@@ -1264,10 +1295,36 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
       body.public_key,
       body.device_id,
     );
-    // Bootstrap writes NOTHING to the holder (§5f, DB1): it takes no
-    // signature, so it proves nothing — not even current possession of the
-    // key it names. The rebuild let it record a first key and anyone could
-    // plant one for an id this relay had not seen (#750 round 2, W1).
+    // An UNSIGNED bootstrap writes nothing to the holder (§5f, DB1): it
+    // proves nothing — not even current possession of the key it names
+    // (#750 round 2, W1).
+    //
+    // A SIGNED one (device-authority containment §4, "bootstrap E-sov"): the
+    // CLI, molecules, the probe and the REPL already sign their introduction
+    // with the key it names — the device-registration construction
+    // register-self verifies (`verifyDeviceRegistration`: JCS + Ed25519 over
+    // the whole body, fresh within ±5 minutes). A valid, fresh signature IS
+    // current possession, so E-sov runs here exactly as at register-self: the
+    // id must be the sovereign commitment to the key and
+    // `recordFirstIdentityKey`'s predicate must hold. A bad or stale
+    // signature is treated as UNSIGNED — no holder, and no refusal, because
+    // main accepts both and an attacker would simply omit the signature.
+    const rawSignature = (body as Record<string, unknown>).signature;
+    if (typeof rawSignature === "string") {
+      const signed = body as unknown as SignableDeviceRegistration;
+      const verdict = await verifyDeviceRegistration(signed);
+      if (
+        verdict.valid &&
+        signed.motebit_id === motebitId &&
+        signed.device_id === device.device_id &&
+        signed.public_key === body.public_key
+      ) {
+        const proof = await proveSovereignFirstKey(motebitId, body.public_key);
+        if (proof) {
+          recordFirstIdentityKey(moteDb.db, proof, { source: "register-self", now: Date.now() });
+        }
+      }
+    }
 
     return c.json(
       {
@@ -1733,14 +1790,39 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
         publicKey,
         guardianPublicKey: guardianPublicKey ?? null,
         now,
+        firstPartyKey: deps.firstPartyIdentities?.get(motebitId),
       });
     }
+
+    // DEVICE-AUTHORITY CONTAINMENT (M4, key-class.ts). The register's
+    // A-fields — `settlement_address`, `settlement_modes`, `sweep_threshold`
+    // and `guardian_public_key` — are written only by the IDENTITY key (or
+    // the operator). The class is the key this request's bearer verified
+    // under (captured by the middleware, never re-read) compared with the
+    // holder AFTER the E-sov write above: a bearer that became the holder in
+    // this very request is identity-class, so its first guardian and
+    // settlement fields are written. A device-class register writes NULL for
+    // every A-field — no comparison, no race — and the UPDATE keeps what is
+    // stored (`COALESCE(?, stored)`), so a holder-less molecule keeps booting
+    // and its settlement fields simply do not change.
+    const registerBearerKey = callerMotebitId === motebitId ? verifiedKey : undefined;
+    const operatorRegister = isOperatorBearer && c.get(OPERATOR_PRESENTED) === true;
+    const registerIdentityClass =
+      registerBearerKey !== undefined &&
+      achievedKeyClass(registerBearerKey, holderKeyOf(moteDb.db, motebitId)) === "identity";
+    const writesAFields = operatorRegister || registerIdentityClass;
+    const aGuardian = writesAFields ? guardianPublicKey : undefined;
+    const aSettlementAddress = writesAFields ? settlementAddress : undefined;
+    const aSettlementModes = writesAFields ? settlementModes : undefined;
+    const aSweepThreshold = writesAFields ? sweepThreshold : null;
+    // Provenance (M3): 1 only when the identity key wrote the address.
+    const addressByHolder = registerIdentityClass && aSettlementAddress != null ? 1 : 0;
 
     moteDb.db
       .prepare(
         `
-      INSERT INTO agent_registry (motebit_id, public_key, endpoint_url, capabilities, metadata, registered_at, last_heartbeat, expires_at, guardian_public_key, federation_visible, settlement_address, settlement_modes, sweep_threshold)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO agent_registry (motebit_id, public_key, endpoint_url, capabilities, metadata, registered_at, last_heartbeat, expires_at, guardian_public_key, federation_visible, settlement_address, settlement_modes, sweep_threshold, settlement_address_by_holder)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'relay'), ?, ?)
       ON CONFLICT(motebit_id) DO UPDATE SET
         public_key = excluded.public_key,
         endpoint_url = CASE WHEN agent_registry.revoked = 1 THEN agent_registry.endpoint_url ELSE excluded.endpoint_url END,
@@ -1751,8 +1833,11 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
         guardian_public_key = COALESCE(excluded.guardian_public_key, agent_registry.guardian_public_key),
         federation_visible = excluded.federation_visible,
         settlement_address = COALESCE(excluded.settlement_address, agent_registry.settlement_address),
-        settlement_modes = COALESCE(excluded.settlement_modes, agent_registry.settlement_modes),
+        settlement_modes = COALESCE(?, agent_registry.settlement_modes),
         sweep_threshold = COALESCE(excluded.sweep_threshold, agent_registry.sweep_threshold),
+        settlement_address_by_holder = CASE WHEN excluded.settlement_address IS NULL
+          THEN agent_registry.settlement_address_by_holder
+          ELSE excluded.settlement_address_by_holder END,
         delisted_at = CASE WHEN agent_registry.revoked = 1 THEN agent_registry.delisted_at ELSE NULL END
     `,
       )
@@ -1765,11 +1850,16 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
         now,
         now,
         expiresAt,
-        guardianPublicKey ?? null,
+        aGuardian ?? null,
         fedVisibleVal,
-        settlementAddress ?? null,
-        settlementModes ?? "relay",
-        sweepThreshold,
+        aSettlementAddress ?? null,
+        // The relay default (`relay`) applies only at INSERT (COALESCE in
+        // VALUES); the UPDATE keeps the stored modes when none are given —
+        // main reset them to `relay` on every registration.
+        aSettlementModes ?? null,
+        aSweepThreshold,
+        addressByHolder,
+        aSettlementModes ?? null,
       );
 
     // Every verified guardian attestation reaches the holder, whatever the key
@@ -1778,7 +1868,8 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
     // No other holder write at this door: a key moves through a verified link
     // (applySuccession, above) or arrives as E-sov / E-op (above) — never
     // because a registration named it (§5d W3).
-    if (guardianPublicKey) {
+    if (aGuardian) {
+      const guardianPublicKey = aGuardian;
       recordIdentityGuardian(moteDb.db, { motebitId, guardianPublicKey, now });
       // Its PROVENANCE, only when this request proved the identity's current
       // key: the bearer's device row holds the held key, or this request
@@ -1905,6 +1996,10 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
         message: "Caller can only edit its own sweep config",
       });
     }
+    // Where the sweep pays out: an identity act (key-class.ts). A write
+    // here is HOLDER-written — the provenance the sweep and P2P admission
+    // read (settlement-destination.ts).
+    requireIdentityClassFor(c, moteDb.db, motebitId, deps.recordAuthEvent);
 
     const body = await c.req.json<{
       sweep_threshold?: number | null;
@@ -1959,6 +2054,10 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
     if (hasAddress) {
       sets.push("settlement_address = ?");
       vals.push(body.settlement_address ?? null);
+      // Provenance (M3): 1 only when the identity key wrote it; the
+      // operator's write is not the holder's (settlement-destination.ts).
+      sets.push("settlement_address_by_holder = ?");
+      vals.push(c.get(CALLER_KEY_CLASS) === "identity" ? 1 : 0);
     }
 
     // Empty PATCH is a no-op — return current state, don't error. Matches the
@@ -2317,13 +2416,11 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
     // from the registry — never the merged discover shelf a peer can feed. The
     // payer refuses to pay a discovered address this does not confirm (M1;
     // docs/doctrine/settlement-authority-binding.md § "Where binding is enforced").
-    const registered = moteDb.db
-      .prepare("SELECT settlement_address FROM agent_registry WHERE motebit_id = ?")
-      .get(workerId) as { settlement_address: string | null } | undefined;
-    const binding =
-      registered?.settlement_address != null && registered.settlement_address !== ""
-        ? { settlement_address: registered.settlement_address }
-        : {};
+    // Device-authority containment (M3): served only when the address is the
+    // holder's derived address or holder-written; otherwise `{}` and the
+    // payer refuses (`worker_settlement_unbound`) — never a fallback.
+    const honoured = honouredSettlementAddress(moteDb.db, workerId);
+    const binding = honoured != null ? { settlement_address: honoured } : {};
 
     const unitCostDollars = getListingUnitCost(moteDb, workerId, capability);
     const amounts: { expected_amount_micro?: number; expected_fee_micro?: number } = {};
@@ -2465,6 +2562,7 @@ export function registerAgentRoutes(deps: AgentsDeps): void {
     if (!callerMotebitId) {
       throw new HTTPException(400, { message: "Cannot determine motebit_id from token" });
     }
+    requireIdentityClassFor(c, moteDb.db, callerMotebitId, deps.recordAuthEvent);
 
     // Departure from DISCOVERY, not from the relay's knowledge of who this
     // identity is: the row is delisted (registry-delist.ts), never deleted.

@@ -274,7 +274,7 @@ type Kind = "sovereign" | "legacy";
  */
 const SETTERS: Record<
   string,
-  { kinds: Kind[]; proven: boolean; plant: (kind: Kind) => Promise<Planted> }
+  { kinds: Kind[]; proven: boolean; landed?: boolean; plant: (kind: Kind) => Promise<Planted> }
 > = {
   "identity-key register": {
     kinds: ["sovereign", "legacy"],
@@ -328,6 +328,9 @@ const SETTERS: Record<
   "paired-device token": {
     kinds: ["sovereign", "legacy"],
     proven: false,
+    // Device-authority containment (M4, key-class.ts): a device-class
+    // register writes NULL for the guardian — the plant never lands.
+    landed: false,
     plant: async (kind) => {
       const k0 = await generateKeypair();
       const kd = await generateKeypair();
@@ -434,7 +437,7 @@ describe("guardian recovery is accepted IFF the guardian was set with provenance
           // The verdict the route applies once re-enabled: accepted IFF the
           // guardian on file is proven AND signed the record.
           const gp = provenanceOf(p.mid);
-          expect(gp.guardian).toBe(hex(p.guardian));
+          expect(gp.guardian).toBe(def.landed === false ? null : hex(p.guardian));
           expect(gp.proven).toBe(def.proven);
           expect(gp.proven && hex(signingKey) === gp.guardian).toBe(accept);
         });
@@ -470,7 +473,9 @@ describe("the exact repro: a paired device plants its own guardian and takes the
     );
     const res = await rotateKey(mid, await bearer(mid, paired, kd, "rotate-key"), takeover);
     expectSuspended(res);
-    expect(provenanceOf(mid)).toEqual({ guardian: hex(g), proven: false });
+    // Device-authority containment (M4): the paired device's register wrote
+    // NULL for the guardian, so G never became the guardian on file.
+    expect(provenanceOf(mid)).toEqual({ guardian: null, proven: false });
     expect(notProvenWording(mid)).toMatch(/identity key/i);
     expect(servedKey(mid)).toBe(hex(k0));
     expect(registryKey(mid)).toBe(hex(k0));
@@ -507,7 +512,7 @@ describe("the exact repro: a paired device plants its own guardian and takes the
       succession,
     });
     expectSuspended(res);
-    expect(provenanceOf(mid)).toEqual({ guardian: hex(g), proven: false });
+    expect(provenanceOf(mid)).toEqual({ guardian: null, proven: false });
     expect(servedKey(mid)).toBe(hex(k0));
     expect(successions(mid)).toBe(0);
     const ev = relay.moteDb.db
@@ -574,7 +579,9 @@ describe("the exact repro: a paired device plants its own guardian and takes the
     );
     const res = await rotateKey(mid, await stranger(), record);
     expectSuspended(res);
-    expect(provenanceOf(mid)).toEqual({ guardian: hex(g1), proven: false });
+    // Device-authority containment (M4): the replay is a device-class
+    // register, which writes no guardian — g2 stays, proven.
+    expect(provenanceOf(mid)).toEqual({ guardian: hex(g2), proven: true });
     expect(servedKey(mid)).toBe(hex(k0));
   });
 
@@ -591,7 +598,8 @@ describe("the exact repro: a paired device plants its own guardian and takes the
     const rec = async () =>
       signGuardianRecoverySuccession(g.privateKey, k1.privateKey, k0.publicKey, k1.publicKey);
     expectSuspended(await rotateKey(mid, await stranger(), await rec()));
-    expect(provenanceOf(mid)).toEqual({ guardian: hex(g), proven: false });
+    // Device-authority containment (M4): the paired device's guardian never landed.
+    expect(provenanceOf(mid)).toEqual({ guardian: null, proven: false });
     // The owner re-sets the same guardian under the identity key.
     expect(
       (await register(mid, await bearer(mid, "laptop", k0), { public_key: hex(k0), ...fields }))
@@ -708,7 +716,7 @@ describe("differential: every non-guardian-recovery request answers as on origin
     expect(servedKey(mid)).toBe(hex(k0));
   });
 
-  it("register WITH a guardian answers 200 whatever its provenance, and serves the guardian as on main", async () => {
+  it("register WITH a guardian answers 200 whatever its provenance; a paired device's guardian is not written (device-authority containment)", async () => {
     const k0 = await generateKeypair();
     const mid = await deriveSovereignMotebitId(hex(k0));
     expect(await registerSelf(mid, "laptop", k0)).toBe(201);
@@ -721,8 +729,10 @@ describe("differential: every non-guardian-recovery request answers as on origin
     expect(r.status).toBe(200);
     const row = relay.moteDb.db
       .prepare("SELECT guardian_public_key FROM identity_keys WHERE motebit_id = ?")
-      .get(mid) as { guardian_public_key: string };
-    expect(row.guardian_public_key).toBe(hex(g));
+      .get(mid) as { guardian_public_key: string | null };
+    // On main the paired device's guardian was served (the planted guardian
+    // of the takeover); a device-class register now writes NULL (M4).
+    expect(row.guardian_public_key).toBeNull();
   });
 
   it("register with an invalid guardian attestation: 400, as on main", async () => {
@@ -882,7 +892,8 @@ describe("legacy ids: a guardian that can never be proven is refused, and the re
     );
     const res = await rotateKey(mid, await stranger(), rec);
     expectSuspended(res);
-    expect(provenanceOf(mid)).toEqual({ guardian: hex(g), proven: false });
+    // Device-authority containment (M4): the paired device's guardian never landed.
+    expect(provenanceOf(mid)).toEqual({ guardian: null, proven: false });
     expect(notProvenWording(mid)).toMatch(
       /re-set the guardian with a request proven by the current identity key/,
     );
@@ -938,7 +949,9 @@ describe("the bearer's key is the one the middleware verified, never re-read in 
     );
     const res = await rotateKey(mid, await stranger(), rec);
     expectSuspended(res);
-    expect(provenanceOf(mid)).toEqual({ guardian: hex(g), proven: false });
+    // The token was verified under kd: a device-class register, which writes
+    // no guardian at all (M4) — let alone a proven one.
+    expect(provenanceOf(mid)).toEqual({ guardian: null, proven: false });
     expect(servedKey(mid)).toBe(hex(k0));
   });
 
@@ -952,7 +965,15 @@ describe("the bearer's key is the one the middleware verified, never re-read in 
     const mid = await deriveSovereignMotebitId(hex(k0));
     expect(await bootstrap(mid, "laptop", k0)).toBe(201);
     const kd = await generateKeypair();
-    const paired = await pairDevice(mid, "laptop", k0, kd);
+    // A holder-less identity cannot approve a pairing any more (an ID-class
+    // act, key-class.ts), so the paired device's row is seeded as an earlier
+    // relay's approve left it.
+    const paired = `paired-${crypto.randomUUID()}`;
+    relay.moteDb.db
+      .prepare(
+        "INSERT INTO devices (device_id, motebit_id, device_token, public_key, registered_at, device_name) VALUES (?, ?, ?, ?, ?, 'Paired')",
+      )
+      .run(paired, mid, crypto.randomUUID(), hex(kd), Date.now());
     expect(servedKey(mid)).toBeNull();
     const g = await generateKeypair();
     const auth = await bearer(mid, paired, kd);
@@ -998,7 +1019,8 @@ describe("the bearer's key is the one the middleware verified, never re-read in 
     );
     const res = await rotateKey(mid, await stranger(), rec);
     expectSuspended(res);
-    expect(provenanceOf(mid)).toEqual({ guardian: hex(g), proven: false });
+    // A device-class register wrote no guardian at all (M4).
+    expect(provenanceOf(mid)).toEqual({ guardian: null, proven: false });
     expect(successions(mid)).toBe(0);
   });
 });

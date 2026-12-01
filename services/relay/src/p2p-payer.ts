@@ -13,13 +13,13 @@
  * `deriveSolanaAddress(public_key)` — identity key = address, the derived
  * rung of docs/doctrine/settlement-authority-binding.md. The key is:
  *
- *   - for a caller authenticated by a signed token: the key that token
- *     verified under, in this request (possession proven now; every surface
- *     pays from the wallet its signing key derives — `identitySeed:
- *     signingKeys.privateKey`);
- *   - for the operator's master token acting for a body `submitted_by`: any
- *     key the relay holds for that identity (`keysHeldBy`) — the operator is
- *     the authority that asserts the submitter;
+ *   - for a caller authenticated by a signed token: the submitter's HOLDER
+ *     key (`identity_keys`), and only when the token verified under exactly
+ *     that key (device-authority containment §3 — a paired device's own key
+ *     derives a wallet that is not the identity's);
+ *   - for the operator's master token acting for a body `submitted_by`: that
+ *     identity's holder key only — the operator is the authority that
+ *     asserts the submitter, not every key the relay holds for it;
  *   - for anyone else: none, so the submission is refused.
  *
  * The check runs BEFORE any admission write, so a refusal claims nothing and
@@ -39,7 +39,7 @@ import {
   type SolanaRpcAdapter,
 } from "@motebit/wallet-solana";
 import type { DatabaseDriver } from "@motebit/persistence";
-import { keysHeldBy } from "./identity-keys.js";
+import { holderKeyOf } from "./identity-keys.js";
 
 /** What the chain says about a P2P payment transaction's payer. */
 export type P2pPayerVerdict =
@@ -191,12 +191,18 @@ export function payerCandidates(
     const a = addressOf(k);
     if (a !== null) out.add(a);
   };
+  // Device-authority containment (§3): the payer is `derive(holder)` ONLY.
+  // A signed caller pays from its holder's wallet, and only when the key its
+  // token verified under IS that holder (case-folded) — a paired device's
+  // own key derives a wallet that is not the identity's. The operator acts
+  // for the submitter's holder, never for every key the relay holds for it
+  // (a device row's key among them). This protects attribution, not custody.
+  const holder = caller.submitter != null ? holderKeyOf(db, caller.submitter) : null;
+  if (holder === null) return out;
   if (caller.verifiedKey != null) {
-    add(caller.verifiedKey);
+    if (caller.verifiedKey.toLowerCase() === holder.toLowerCase()) add(holder);
     return out;
   }
-  if (caller.operator && caller.submitter != null) {
-    for (const k of keysHeldBy(db, caller.submitter)) add(k);
-  }
+  if (caller.operator) add(holder);
   return out;
 }

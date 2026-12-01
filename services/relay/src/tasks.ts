@@ -8,7 +8,6 @@
  */
 
 import type { Hono } from "hono";
-import type { TokenAudience } from "@motebit/protocol";
 import type { OutboundUrlOptions } from "@motebit/sdk";
 import { HTTPException } from "hono/http-exception";
 import type { DatabaseDriver, MotebitDatabase } from "@motebit/persistence";
@@ -182,7 +181,19 @@ function x402SettlementRef(
 import { isGrantRevokedBy } from "./delegation-revocations.js";
 import { isKnownIdentity } from "./identity-revocation.js";
 import { ON_SHELF, ON_SHELF_PREDICATE } from "./registry-delist.js";
-import { identityGuardianFor, keysHeldBy, verificationKeyFor } from "./identity-keys.js";
+import {
+  holderKeyOf,
+  identityGuardianFor,
+  keysHeldBy,
+  verificationKeyFor,
+} from "./identity-keys.js";
+import { settlementAddressHonoured } from "./settlement-destination.js";
+import {
+  CALLER_KEY_CLASS,
+  IDENTITY_KEY_REQUIRED,
+  NO_IDENTITY_KEY_ON_FILE,
+  identityClassError,
+} from "./key-class.js";
 import type { ReconcileKeyConnections } from "./connection-ports.js";
 import { candidatesUnderPin, pinRefusesClaim, pinnedSelection, taskPinOf } from "./task-pin.js";
 
@@ -373,16 +384,11 @@ export interface TasksDeps {
   shutdownSignal?: AbortSignal;
   /** Auth helpers from relay auth layer */
   parseTokenPayloadUnsafe: (token: string) => import("./auth.js").TokenPayload | null;
-  verifySignedTokenForDevice: (
-    token: string,
-    motebitId: string,
-    identityManager: IdentityManager,
-    expectedAudience: TokenAudience,
-    blacklistCheck?: (jti: string, motebitId: string) => boolean,
-    agentRevokedCheck?: (motebitId: string) => boolean,
-  ) => Promise<boolean>;
+  verifySignedTokenForDevice: typeof import("./auth.js").verifySignedTokenForDevice;
   isTokenBlacklisted: (jti: string, motebitId: string) => boolean;
   isAgentRevoked: (motebitId: string) => boolean;
+  /** Durable auth-event record for a priced submission refused its key class (key-class.ts). */
+  recordAuthEvent?: (event: import("./auth-events.js").AuthEvent) => void;
   /** Platform fee rate (0–1). Defaults to SDK constant (0.05) if not provided. */
   platformFeeRate?: number;
   /**
@@ -3155,6 +3161,38 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
     const { pricingCapability, unitCost: unitCostAtSubmission, grossMicro } = terms.price;
     const priceSnapshot = grossMicro > 0 ? grossMicro : undefined;
 
+    // DEVICE-AUTHORITY CONTAINMENT (§3, key-class.ts): a PRICED submission
+    // spends the identity's money and is attributed to it, so it demands the
+    // identity key — checked here, the first statement of the priced path,
+    // before the P2P payer read and before any x402 `settle()`. The operator's
+    // master token (no key class, `OPERATOR_PRESENTED`) passes; a token whose
+    // class the auth layer did not set, with no operator mark, is refused.
+    if (grossMicro > 0) {
+      const keyClass = c.get(CALLER_KEY_CLASS) as string | undefined;
+      const operator = c.get(OPERATOR_PRESENTED) === true;
+      if (!(keyClass === "identity" || (keyClass == null && operator))) {
+        const reason =
+          callerMotebitId != null && holderKeyOf(moteDb.db, callerMotebitId) !== null
+            ? IDENTITY_KEY_REQUIRED
+            : NO_IDENTITY_KEY_ON_FILE;
+        logger.warn("task.priced_submit_refused", {
+          correlationId: taskId,
+          caller: callerMotebitId ?? null,
+          reason,
+        });
+        deps.recordAuthEvent?.({
+          kind: "device_token_rejected",
+          method: "POST",
+          path: c.req.path,
+          motebitId: callerMotebitId ?? null,
+          audience: "task:submit",
+          reason,
+          correlationId: c.req.header("x-correlation-id") ?? null,
+        });
+        throw identityClassError(reason);
+      }
+    }
+
     // THIS request's x402 payment, verified by the gate and bound to this
     // request's context (#907) — never a value another request left behind.
     // Not settled yet: the funding block below settles it, once, after every
@@ -3347,7 +3385,7 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
       //   - REVOKED ⇒ never local (the row is kept for key state only).
       const workerRow = moteDb.db
         .prepare(
-          `SELECT settlement_address, public_key,
+          `SELECT settlement_address, settlement_address_by_holder, public_key,
                   (revoked IS NOT NULL AND revoked != 0) AS is_revoked,
                   (${ON_SHELF_PREDICATE}) AS on_shelf
              FROM agent_registry WHERE motebit_id = ?`,
@@ -3355,6 +3393,7 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
         .get(body.target_agent) as
         | {
             settlement_address: string | null;
+            settlement_address_by_holder: number | null;
             public_key: string | null;
             is_revoked: number;
             on_shelf: number;
@@ -3423,24 +3462,39 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
         // being paid P2P), so this branch should be unreachable for admission.
         // Should it be reached, the only destination accepted is the one the
         // worker's own key derives; anything else is refused.
-        const derivedOk = (): boolean => {
-          // Holder, else main's registry read (§5f verification reader).
-          const workerKey = verificationKeyFor(
-            moteDb.db,
-            body.target_agent!,
-            workerReg.public_key ?? undefined,
+        //
+        // DEVICE-AUTHORITY CONTAINMENT (M3, settlement-destination.ts): a
+        // registered address counts only when it is the holder's derived
+        // address or holder-written — a paired device's own key could write
+        // it. Otherwise it is treated as ABSENT, so the proof must pay the
+        // holder's derived address. A worker with NO holder is refused: the
+        // only other key a derived address could come from is the registry
+        // key, which a device may have written.
+        const workerHolder = holderKeyOf(moteDb.db, body.target_agent);
+        if (workerHolder === null) {
+          throw new TaskError(
+            "TASK_P2P_WORKER_NO_IDENTITY_KEY",
+            "worker_has_no_identity_key: this worker has no identity key on file, so no settlement address of its can be bound to it — P2P to it is refused",
+            403,
           );
-          return workerKey != null && isDerivedSettlementBinding(proof.to_address, workerKey);
-        };
-        const addressOk = workerReg.settlement_address
-          ? proof.to_address === workerReg.settlement_address
-          : derivedOk();
+        }
+        const registeredAddress = settlementAddressHonoured(
+          moteDb.db,
+          body.target_agent,
+          workerReg.settlement_address,
+          workerReg.settlement_address_by_holder,
+        )
+          ? workerReg.settlement_address
+          : null;
+        const derivedOk = (): boolean =>
+          isDerivedSettlementBinding(proof.to_address, workerHolder.toLowerCase());
+        const addressOk = registeredAddress ? proof.to_address === registeredAddress : derivedOk();
         if (!addressOk) {
           throw new TaskError(
             "TASK_P2P_ADDRESS_MISMATCH",
-            workerReg.settlement_address
+            registeredAddress
               ? "Payment proof to_address does not match worker's settlement address"
-              : "Payment proof to_address is not the worker's identity-derived address (the worker has no registered settlement address)",
+              : "Payment proof to_address is not the worker's identity-derived address (the worker has no holder-bound settlement address)",
             400,
           );
         }
@@ -5034,6 +5088,7 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
         claims.mid,
         identityManager,
         "task:query",
+        "device",
         isTokenBlacklisted,
         isAgentRevoked,
       );
@@ -5137,6 +5192,7 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
           motebitId,
           identityManager,
           "task:result",
+          "device",
           isTokenBlacklisted,
           isAgentRevoked,
         );

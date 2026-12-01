@@ -25,7 +25,7 @@ import { generateKeypair, bytesToHex } from "@motebit/encryption";
 import type { SolvencyProof } from "@motebit/protocol";
 import { creditAccount, getAccountBalanceDetailed, requestWithdrawal } from "../accounts.js";
 import { startSweepLoop } from "../sweep.js";
-import { AUTH_HEADER, createTestRelay } from "./test-helpers.js";
+import { AUTH_HEADER, createTestRelay, holderWroteSettlementAddresses } from "./test-helpers.js";
 
 const SOLANA_ADDR = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgHkv";
 
@@ -47,6 +47,7 @@ async function register(
       ...(opts.sweepThreshold !== undefined ? { sweep_threshold: opts.sweepThreshold } : {}),
     }),
   });
+  holderWroteSettlementAddresses(relay);
 }
 
 /**

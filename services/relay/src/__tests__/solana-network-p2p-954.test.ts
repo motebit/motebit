@@ -29,6 +29,7 @@ import {
   buildP2pPaymentProof,
   walletOf,
   JSON_AUTH,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import { toMicro } from "../accounts.js";
 import { startFakeSolanaRpc, type FakeSolanaRpc } from "./booted-entry-harness.js";
@@ -94,6 +95,7 @@ async function pricedWorker(r: SyncRelay): Promise<{ worker: Agent; dispatched: 
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(r);
   expect(a.status).toBeLessThan(300);
   await r.app.request(`/api/v1/agents/${worker.motebitId}/listing`, {
     method: "POST",

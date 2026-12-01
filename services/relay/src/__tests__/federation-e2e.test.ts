@@ -27,6 +27,8 @@ import {
   API_TOKEN,
   jsonAuthWithIdempotency,
   createTestRelay,
+  holderWroteSettlementAddresses,
+  holdIdentityKey,
 } from "./test-helpers.js";
 import {
   heartbeatRequest,
@@ -210,6 +212,7 @@ async function registerAgent(
       public_key: publicKeyHex,
     }),
   });
+  holdIdentityKey(relay, motebitId, publicKeyHex);
 
   // Register in agent registry
   await relay.app.request("/api/v1/agents/register", {
@@ -282,6 +285,7 @@ async function registerSovereignWorker(
       settlement_modes: "p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   await relay.app.request(`/api/v1/agents/${motebitId}/listing`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...AUTH_HEADER },
@@ -617,6 +621,9 @@ describe("Federation E2E", () => {
       relayB.moteDb.db
         .prepare("UPDATE agent_registry SET settlement_address = ? WHERE motebit_id = ?")
         .run(workerAddress, agent.motebitId);
+      // The worker's identity key wrote it: discovery serves only an honoured
+      // address (device-authority containment M3).
+      holderWroteSettlementAddresses(relayB);
 
       await establishPeering(relayA, relayB);
 

@@ -28,6 +28,7 @@ import {
   createAgent,
   buildP2pPaymentProof,
   seedBalance,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import type { SyncRelay } from "../index.js";
 
@@ -52,6 +53,7 @@ async function registerWorker(
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   await relay.app.request(`/api/v1/agents/${motebitId}/listing`, {
     method: "POST",
     headers: JSON_AUTH,

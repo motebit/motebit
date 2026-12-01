@@ -288,11 +288,14 @@ describe("identity-keys", () => {
       expect(await proveSovereignFirstKey("legacy-random-id", hex(kp))).toBeNull();
     });
 
-    it("recordFirstIdentityKey writes only when no holder, no chain, no registry key, and every held key IS this one (DA2, F3)", async () => {
+    it("recordFirstIdentityKey writes only when no holder, no chain, and every keyed device row IS this key or pairing-provenanced (DA2, F3; device-authority containment §4)", async () => {
       const cases: Array<[string, (mid: string, k: string) => void, boolean]> = [
         ["nothing on file", () => {}, true],
         ["its own device row only", (mid, k) => plantDevice(db, mid, `${mid}-own`, k), true],
-        ["a DIFFERENT registry key", (mid) => plantRegistry(db, mid, B), false],
+        // The pairing-provenance relaxation (founder-approved, §4): a registry
+        // key a device can write is no evidence, so a DIFFERENT one no longer
+        // blocks the proven sovereign first key.
+        ["a DIFFERENT registry key", (mid) => plantRegistry(db, mid, B), true],
         [
           "a registry key equal to it (discovery's copy)",
           (mid, k) => plantRegistry(db, mid, k),

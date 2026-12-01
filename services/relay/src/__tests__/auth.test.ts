@@ -149,7 +149,7 @@ describe("verifySignedTokenForDevice — agent-registry sibling fallback", () =>
     const kp = await generateKeypair();
     const token = await mintToken(kp.privateKey);
     // No device row, no agentKeyLookup → the pre-fix behavior: silent 401.
-    const ok = await verifySignedTokenForDevice(token, mid, noDeviceIM, "market:listing");
+    const ok = await verifySignedTokenForDevice(token, mid, noDeviceIM, "market:listing", "device");
     expect(ok).toBe(false);
   });
 
@@ -162,6 +162,7 @@ describe("verifySignedTokenForDevice — agent-registry sibling fallback", () =>
       mid,
       noDeviceIM,
       "market:listing",
+      "device",
       undefined,
       undefined,
       lookup,
@@ -178,6 +179,7 @@ describe("verifySignedTokenForDevice — agent-registry sibling fallback", () =>
       mid,
       noDeviceIM,
       "market:listing",
+      "device",
       undefined,
       undefined,
       lookup,
@@ -194,6 +196,7 @@ describe("verifySignedTokenForDevice — agent-registry sibling fallback", () =>
       mid,
       noDeviceIM,
       "market:listing",
+      "device",
       undefined,
       () => true, // agentRevokedCheck → revoked
       lookup,
@@ -212,6 +215,7 @@ describe("verifySignedTokenForDevice — agent-registry sibling fallback", () =>
       mid,
       noDeviceIM,
       "market:listing",
+      "device",
       undefined,
       undefined,
       lookup,
@@ -231,6 +235,7 @@ describe("verifySignedTokenForDevice — agent-registry sibling fallback", () =>
       mid,
       deviceIM(bytesToHex(kp.publicKey)),
       "market:listing",
+      "device",
       undefined,
       undefined,
       lookup,
@@ -270,6 +275,7 @@ describe("verifySignedTokenForDevice — rejection legibility (#460)", () => {
       mid,
       noDeviceIM,
       "account:balance",
+      "device",
       undefined,
       undefined,
       undefined,
@@ -288,6 +294,7 @@ describe("verifySignedTokenForDevice — rejection legibility (#460)", () => {
       mid,
       deviceIM(bytesToHex(kp.publicKey)),
       "account:balance",
+      "device",
       undefined,
       undefined,
       undefined,
@@ -307,6 +314,7 @@ describe("verifySignedTokenForDevice — rejection legibility (#460)", () => {
       mid,
       deviceIM(bytesToHex(registered.publicKey)),
       "account:balance",
+      "device",
       undefined,
       undefined,
       undefined,
@@ -325,6 +333,7 @@ describe("verifySignedTokenForDevice — rejection legibility (#460)", () => {
       mid,
       deviceIM(bytesToHex(kp.publicKey)),
       "account:balance",
+      "device",
       undefined,
       undefined,
       undefined,

@@ -42,6 +42,7 @@ import {
   JSON_AUTH,
   p2pTreasuryAddress,
   seedBalance,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 
 const WORKER_ADDR = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgHkv";
@@ -99,6 +100,7 @@ async function pricedWorker(relay: SyncRelay): Promise<string> {
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   await relay.app.request(`/api/v1/agents/${id}/listing`, {
     method: "POST",
     headers: JSON_AUTH,
