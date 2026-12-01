@@ -22,6 +22,20 @@
  *   - check-sensitivity-routing (hook order, no provider term, the
  *     registration-coverage arm and the tripwire arm of check-tool-outbound).
  *
+ * F3-core (race-safe money admission, design rev 13.14 F3.4) — each entry
+ * with its own discriminating driver in money-admission-f3.test.ts, read
+ * from the store (ceiling, nonce) and the run count, never a spy:
+ *   - the commit in the guard (no await before it, never moved to prepare,
+ *     never skipped, never applying the prepare-time state);
+ *   - the definition match (uncached risk, the late binding, R4→R0) and the
+ *     union trigger's fresh half;
+ *   - capability kinds and binding (ticket required, never human-approved by
+ *     default; single use; tool/args; turn/grant ⇒ stale) and the turn-end
+ *     discard (asserted on the ledger's own state);
+ *   - the early path's real refusal and its principal-correct text;
+ *   - denied recording at every site and for the SQLITE_BUSY* family;
+ *   - the A0 hook at guard time, and the gate's no-refund rule.
+ *
  *   node scripts/tampers/outbound-a0.ts
  */
 import path from "node:path";
@@ -75,8 +89,8 @@ const LOOP_ONLY = [
   },
   {
     file: RUNTIME_SRC,
-    from: "        const tool = inner.list().find((t) => t.name === name);",
-    to: "        const tool = inner.list().find((t) => t.name === name);\n        const refusedInLoop = tool != null ? refuseInLoop(tool, call) : null;\n        if (refusedInLoop != null) return refusedInLoop;",
+    from: "        const capability = mintForDecided(name, args);",
+    to: "        const tool = inner.list().find((t) => t.name === name);\n        const refusedInLoop = tool != null ? refuseInLoop(tool, call) : null;\n        if (refusedInLoop != null) return refusedInLoop;\n        const capability = mintForDecided(name, args);",
   },
 ];
 
@@ -90,6 +104,29 @@ const NOT_FOREIGN = {
 };
 
 const GATE = ["node_modules/.bin/tsx", "scripts/check-sensitivity-routing.ts"];
+
+// ── F3-core (race-safe money admission, design rev 13.14 F3.4) ──
+const F3_TEST = "src/__tests__/money-admission-f3.test.ts";
+const CAPABILITY = "packages/runtime/src/money-capability.ts";
+const METER_SRC = "packages/runtime/src/money-meter.ts";
+const PERSISTENCE = "packages/persistence/src/index.ts";
+const BLAST = "packages/policy/src/grant-blast-radius.ts";
+const MX = "F3 matrix: each registry path on each backend";
+const LO = "F3 loop-only refusers at the calling yield";
+const VG = "F3 executeToolGated: mutations at the verifyGrantForTurn await";
+const UN = "F3 union trigger";
+const CB = "F3 capability binding and stale entries";
+const AR = "F3 approval resume (human-approved)";
+const MT = "F3 no await between the commit and the handler";
+const TH = "F3 two-handle SQLite (two connections, one WAL file)";
+const AU = "F3 capability authority: kinds, tickets and binding";
+
+/** M1: the early path's refusal carries no text of its own, so the loop composes it from `denial`. */
+const EARLY_TEXT_FROM_DENIAL = {
+  file: RUNTIME_SRC,
+  from: "            refusal: refused.error ?? FOREIGN_REFUSAL_MESSAGE,\n",
+  to: "",
+};
 const GATE_SRC = "scripts/check-tool-outbound.ts";
 
 const TAMPERS: TamperEntry[] = [
@@ -324,8 +361,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: RUNTIME_SRC,
-        from: "    if (isOutboundSensitivityRefusal(result)) {",
-        to: "    if (isOutboundSensitivityRefusal(result) && Date.now() < 0) {",
+        from: "    if (isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result)) {",
+        to: "    if ((isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result)) && Date.now() < 0) {",
       },
     ],
     pkg: RUNTIME,
@@ -337,8 +374,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: STREAMING,
-        from: "const refusedOutbound = isOutboundSensitivityRefusal(result);",
-        to: "const refusedOutbound = isOutboundSensitivityRefusal(result) && Date.now() < 0;",
+        from: "          isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result);",
+        to: "          (isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result)) && Date.now() < 0;",
       },
     ],
     pkg: RUNTIME,
@@ -403,7 +440,7 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: RUNTIME_SRC,
-        from: "        isRuntimeRefusal: (result) => isOutboundSensitivityRefusal(result),\n",
+        from: "        isRuntimeRefusal: (result) =>\n          isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result),\n",
         to: "",
       },
     ],
@@ -423,21 +460,24 @@ const TAMPERS: TamperEntry[] = [
       },
     ],
     pkg: RUNTIME,
-    test: RT_TEST,
-    red: `${M} executeToolGated: the meter is never consulted, nothing runs`,
+    test: F3_TEST,
+    // Under F3-core the commit is at the guard, so this early check no longer
+    // guards spend; it decides WHICH refusal the caller reads (the A0 reason
+    // before any meter wording). The driver discriminates exactly that.
+    red: `${VG} the early A0 check answers before prepare: at Medical an exhausted call gets the A0 reason, never the meter's`,
   },
   {
-    name: "the loop's meter meters a refused tool",
+    name: "meterForLoop's early path returns { allowed: true } again (unmetered allow)",
     edits: [
       {
         file: RUNTIME_SRC,
-        from: "      if (def != null && outboundRefusedAt(",
-        to: "      if (def != null && Date.now() < 0 && outboundRefusedAt(",
+        from: "          return {\n            allowed: false,\n            denial: OUTBOUND_REFUSED_REASON,",
+        to: "          return {\n            allowed: true,\n            denial: OUTBOUND_REFUSED_REASON,",
       },
     ],
     pkg: RUNTIME,
-    test: RT_TEST,
-    red: `${M} the AI loop: a grant-cleared R4 outbound call is refused before the meter`,
+    test: F3_TEST,
+    red: `${CB} the early path's meter verdict is a real refusal with the A0 reason and principal-correct text`,
   },
 
   // ── External / MCP tools forced outbound ──
@@ -727,14 +767,8 @@ const TAMPERS: TamperEntry[] = [
       `${M} the AI loop: a grant-cleared R4 outbound call is refused before the meter`,
     ] as const
   ).map((red): TamperEntry => ({
-    name: `the loop's meter answers for the refusal with its denial text → ${red.slice(M.length + 1, M.length + 40)}…`,
-    edits: [
-      {
-        file: RUNTIME_SRC,
-        from: "        return { allowed: true };",
-        to: "        return { allowed: false, denial: OUTBOUND_REFUSED_REASON };",
-      },
-    ],
+    name: `early-path refusal text composed from verdict.denial → ${red.slice(M.length + 1, M.length + 40)}…`,
+    edits: [EARLY_TEXT_FROM_DENIAL],
     pkg: RUNTIME,
     test: RT_TEST,
     red,
@@ -744,8 +778,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: "packages/ai-core/src/loop.ts",
-        from: '              deps.policyGate.recordResult?.(\n                turnCtx,\n                decision,\n                toolCall.name,\n                toolCall.args,\n                "denied",\n                0,\n                `money_meter_denied:',
-        to: '              if (Date.now() < 0) deps.policyGate.recordResult?.(\n                turnCtx,\n                decision,\n                toolCall.name,\n                toolCall.args,\n                "denied",\n                0,\n                `money_meter_denied:',
+        from: '              deps.policyGate.recordResult?.(\n                turnCtx,\n                decision,\n                toolCall.name,\n                toolCall.args,\n                "denied",\n                0,\n                verdict.ledgerReason ?? `money_meter_denied:',
+        to: '              if (Date.now() < 0) deps.policyGate.recordResult?.(\n                turnCtx,\n                decision,\n                toolCall.name,\n                toolCall.args,\n                "denied",\n                0,\n                verdict.ledgerReason ?? `money_meter_denied:',
       },
     ],
     pkg: RUNTIME,
@@ -778,6 +812,320 @@ const TAMPERS: TamperEntry[] = [
     pkg: "@motebit/ai-core",
     test: "src/__tests__/loop-record-result.test.ts",
     red: "runTurnStreaming — a runtime refusal is DENIED, not failed (A0) with NO policy gate (the fallback path), a runtime refusal's chunk outcome is still denied",
+  },
+  // ── F3-core: race-safe money admission (design rev 13.14, F3.4) ──
+  {
+    name: "F3: an await between the scoped predicate and the commit",
+    edits: [
+      {
+        file: REGISTRY,
+        from: "    if (refused != null) return refused;\n",
+        to: "    if (refused != null) return refused;\n    await Promise.resolve();\n",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${MT} loop: a microtask queued right before execute is still pending at the handler's first line`,
+  },
+  {
+    name: "F3: the commit moved out of the guard (to the loop's prepare)",
+    edits: [
+      {
+        file: CAPABILITY,
+        from: "          decision = store.tryConsumeSync({",
+        to: "          decision = { allowed: true };\n          if (Date.now() < 0) store.tryConsumeSync({",
+      },
+      {
+        file: RUNTIME_SRC,
+        from: "      const prepared = await this.moneyPrepare(grant, toolName, args);\n",
+        to: "      const prepared = await this.moneyPrepare(grant, toolName, args);\n      if (prepared.allowed) await this.moneyMeter(grant, toolName, args);\n",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${LO} probe 2: a /model switch to a minimal-tier model spends 0, 0 runs, recorded denied`,
+  },
+  {
+    name: "F3: the definition match reads the cached classify",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "      freshRisk: (def) => this.policy.classifyFresh(def).risk,",
+        to: "      freshRisk: (def) => this.policy.classify(def).risk,",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${MX} executeToolGated on in-memory refuser after the decision — risk replace (definition mismatch): unchanged, 0 runs, recorded denied`,
+  },
+  {
+    name: "F3: mint without ticket, and the guard's ticketless refusal bypassed",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "                prepared.ticket,\n",
+        to: "                null as never,\n",
+      },
+      {
+        file: CAPABILITY,
+        from: '        if (ticket == null) return refuse("missing_ticket");',
+        to: "        if (ticket == null) return ADMITTED;",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${MX} executeToolGated on in-memory valid metered call: +amount, nonce = issued_at, 1 run`,
+  },
+  {
+    name: "F3: the guard skips tryConsumeSync",
+    edits: [
+      {
+        file: CAPABILITY,
+        from: "        const store = ports.store;",
+        to: "        const store = {\n          tryConsumeSync: () => ({ allowed: true }),\n        } as unknown as GrantSpendStore;",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${MX} loop on better-sqlite3 valid metered call: +amount, nonce = issued_at, 1 run`,
+  },
+  {
+    name: "F3: tryConsumeSync applies the prepare-time nextState",
+    edits: [
+      {
+        file: METER_SRC,
+        from: "      ticket: Object.freeze({ grant_id: verifiedGrant.grant_id, ceiling, action, nonce }),",
+        to: "      ticket: Object.freeze({\n        grant_id: verifiedGrant.grant_id,\n        ceiling,\n        action,\n        nonce,\n        next: dry.nextState,\n      } as MoneyTicket),",
+      },
+      {
+        file: CAPABILITY,
+        from: "            nonce: ticket.nonce,\n            now: now(),\n",
+        to: "            nonce: ticket.nonce,\n            now: now(),\n            ...({ next: (ticket as { next?: unknown }).next } as object),\n",
+      },
+      {
+        file: PERSISTENCE,
+        from: "    return this.driver.transaction(() => {\n",
+        to: "    return this.driver.transaction(() => {\n      const pre = (input as { next?: GrantSpendState }).next;\n      if (pre != null) {\n        this.stmtPut.run(\n          pre.grant_id,\n          pre.window_started_at,\n          pre.window_spent_micro,\n          pre.window_action_count,\n          JSON.stringify(pre.per_counterparty_micro),\n          pre.lifetime_spent_micro,\n          pre.high_water_nonce,\n        );\n        return { allowed: true } as BlastRadiusDecision;\n      }\n",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    rebuild: ["@motebit/persistence"],
+    red: `${TH} (i) A prepares, B commits, then A commits: A re-reads fresh state and is refused lifetime_exceeded`,
+  },
+  ...(["executeToolGated", "loop"] as const).map((p): TamperEntry => ({
+    name: `F3: the guard catches only plain SQLITE_BUSY → two-handle (ii) on ${p}`,
+    edits: [
+      {
+        file: CAPABILITY,
+        from: '  return typeof code === "string" && code.startsWith("SQLITE_BUSY") ? code : null;',
+        to: '  return typeof code === "string" && code === "SQLITE_BUSY" ? code : null;',
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${TH} (ii) ${p}: B commits inside A's open commit transaction ⇒ SQLITE_BUSY_SNAPSHOT is a marked refusal, recorded DENIED`,
+  })),
+  ...(["executeToolGated", "loop"] as const).map((p): TamperEntry => ({
+    name: `F3: BUSY recorded failed (the refusal loses its mark) → two-handle (ii) on ${p}`,
+    edits: [
+      {
+        file: CAPABILITY,
+        from: "  REFUSALS.add(refusal);",
+        to: '  if (!reason.startsWith("SQLITE_BUSY")) REFUSALS.add(refusal);',
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${TH} (ii) ${p}: B commits inside A's open commit transaction ⇒ SQLITE_BUSY_SNAPSHOT is a marked refusal, recorded DENIED`,
+  })),
+  {
+    name: "F3: drop the late-binding check at the definition match",
+    edits: [
+      {
+        file: CAPABILITY,
+        from: '    if ((def.moneyBinding === "late") !== decided.late) return false;\n',
+        to: "",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${VG} late swapped to eager during the verify await: refused, 0 runs, 0 spent (main: ran unmetered)`,
+  },
+  {
+    name: "F3: drop the definition match (metered)",
+    edits: [
+      {
+        file: CAPABILITY,
+        from: '        if (!definitionMatches(bound.decided, def)) return refuse("definition_mismatch");\n',
+        to: "",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${VG} R4→R0 replace during the verify await (capability presented): refused at the definition match, unchanged`,
+  },
+  {
+    name: "F3: the guard ignores the turn / grant binding",
+    edits: [
+      {
+        file: CAPABILITY,
+        from: '        if (bound.turn !== scope.turn) return refuse("stale");\n',
+        to: "",
+      },
+      {
+        file: CAPABILITY,
+        from: '        if (!sameGrant(bound.grant, scope.grant)) return refuse("stale");\n',
+        to: "",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${CB} a capability minted but not consumed (refused by the A0 hook) presented in turn 2 is refused stale`,
+  },
+  {
+    name: "F3: no turn-end discard of decided entries",
+    edits: [{ file: RUNTIME_SRC, from: "      this.#moneyDecisions.discardDecided();\n", to: "" }],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${CB} no turn-end discard: an unexecuted turn-1 entry (abort at calling) is gone once the turn ends`,
+  },
+  {
+    name: "F3: early-path refusal text composed from verdict.denial (foreign, Medical)",
+    edits: [EARLY_TEXT_FROM_DENIAL],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${CB} early-path refusal on a FOREIGN turn carrying a produced grant at Medical: result, status and history are content-free`,
+  },
+  {
+    name: "F3: approval resume records a marked money refusal failed (streaming.ts)",
+    edits: [
+      {
+        file: STREAMING,
+        from: "          isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result);",
+        to: "          isOutboundSensitivityRefusal(result);",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${AR} resume refusal: a paused non-money call whose tool became R4 before resume is refused, recorded DENIED`,
+  },
+  {
+    name: "F3: invokeLocalTool records a marked money refusal failed",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "    if (isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result)) {",
+        to: "    if (isOutboundSensitivityRefusal(result)) {",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${UN} invokeLocalTool: a cached non-money tool replaced with R4 is refused by the guard, recorded DENIED`,
+  },
+  {
+    name: "F3: the loop records a marked money refusal failed (isRuntimeRefusal)",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "        isRuntimeRefusal: (result) =>\n          isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result),\n",
+        to: "        isRuntimeRefusal: (result) => isOutboundSensitivityRefusal(result),\n",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${MX} loop on in-memory refuser after the decision — unregister (unknown tool): unchanged, 0 runs, recorded denied`,
+  },
+  {
+    name: "F3: executeToolGated records a marked money refusal failed",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: '      isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result)\n        ? "denied"\n        : result.ok,',
+        to: '      isOutboundSensitivityRefusal(result) ? "denied" : result.ok,',
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${VG} unregister during the verify await: unchanged, 0 runs, recorded denied`,
+  },
+  {
+    name: "F3: executeToolGated's prepare-deny path records failed",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: '                "denied",\n                0,\n                `money_meter_denied:${prepared.denial}`,',
+        to: "                false,\n                0,\n                `money_meter_denied:${prepared.denial}`,",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${MX} executeToolGated on in-memory exhausted grant: lifetime_exceeded, marked, unchanged, recorded denied`,
+  },
+  {
+    name: "F3: drop the fresh half of the union trigger",
+    edits: [
+      {
+        file: REGISTRY,
+        from: "        guard.isMoney(entry.definition) ||\n        guard.isMoneyFresh(entry.definition))",
+        to: "        guard.isMoney(entry.definition))",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${UN} cached non-money, replaced with R4, no capability: refused by the fresh half (main: ran)`,
+  },
+  {
+    name: "F3: the capability store drops the single-use delete",
+    edits: [{ file: CAPABILITY, from: "        live.delete(cap);\n", to: "" }],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${AU} a valid metered capability commits exactly once (replay is refused single-use)`,
+  },
+  {
+    name: "F3: the binding check ignores tool and args",
+    edits: [
+      {
+        file: CAPABILITY,
+        from: '        if (bound.key !== key) return refuse("unbound");\n',
+        to: "",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${AU} ticket substitution: other tool, other args, or a ticket moved to another grant's call ⇒ refused, nothing written`,
+  },
+  {
+    name: "F3: a ticketless metered capability falls back to human-approved",
+    edits: [
+      {
+        file: CAPABILITY,
+        from: '        if (ticket == null) return refuse("missing_ticket");',
+        to: "        if (ticket == null) return ADMITTED;",
+      },
+    ],
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${AU} missing ticket (metered capability): refused, nothing written, never human-approved`,
+  },
+  {
+    name: "F3: the A0 hook removed → guard-time A0 refusal",
+    edits: NO_HOOK,
+    pkg: RUNTIME,
+    test: F3_TEST,
+    red: `${VG} guard-time A0 refusal: a tier rise at the prepare await is refused by the registry hook, unchanged`,
+  },
+  {
+    name: "F3 gate: a refund added to the spend store",
+    edits: [
+      {
+        file: BLAST,
+        from: "  /** Test/inspection helper — current accumulator for a grant, if any. */\n  peek(grant_id: string): GrantSpendState | undefined {\n    return this.states.get(grant_id);",
+        to: "  refund(grant_id: string): void {\n    this.states.delete(grant_id);\n  }\n\n  /** Test/inspection helper — current accumulator for a grant, if any. */\n  peek(grant_id: string): GrantSpendState | undefined {\n    return this.states.get(grant_id);",
+      },
+    ],
+    command: GATE,
+    redMarker: "defines or calls a refund",
   },
 ];
 

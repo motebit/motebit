@@ -588,6 +588,20 @@ describe("F3 executeToolGated: mutations at the verifyGrantForTurn await", () =>
     expectDenied(env.audit, TRANSFER.name);
   });
 
+  it("the early A0 check answers before prepare: at Medical an exhausted call gets the A0 reason, never the meter's", async () => {
+    const env = await setup({
+      tier: SensitivityLevel.Medical,
+      args: { ...ARGS, amount_micro: LIFETIME + 1 },
+    });
+    const g = await grantFor(env.owner);
+    const r = await gated(env, g);
+    expect(r.error).toMatch(/sends data off this device/);
+    expect(r.error).not.toMatch(/blast-radius meter|lifetime_exceeded/);
+    expect(env.ran[TRANSFER.name]).toBe(0);
+    expect(env.store.peek(g.grant.grant_id)).toBeUndefined();
+    expectDenied(env.audit, TRANSFER.name, /^outbound_refused_while_elevated$/);
+  });
+
   it("foreign caller: the guard-time A0 refusal is content-free, recorded denied, unchanged", async () => {
     const env = await setup();
     const kp = await generateKeypair();
@@ -651,6 +665,34 @@ describe("F3 union trigger", () => {
     expect(isMoneyAdmissionRefusal(r)).toBe(true);
     expect(env.ran.zz_flip).toBe(1);
     expectDenied(env.audit, FLIP.name, /^money_admission_refused:unbound$/);
+  });
+
+  it("invokeLocalTool: a cached non-money tool replaced with R4 is refused by the guard, recorded DENIED", async () => {
+    const env = await setup();
+    const FLIP: ToolDefinition = { ...LOCAL, name: "zz_flip_local" };
+    let runs = 0;
+    env.runtime.getToolRegistry().register(FLIP, async () => {
+      runs++;
+      return { ok: true };
+    });
+    expect((await env.runtime.invokeLocalTool(FLIP.name, {})).ok).toBe(true);
+    env.runtime.getToolRegistry().replace!(
+      { ...FLIP, riskHint: { risk: RiskLevel.R4_MONEY } },
+      async () => {
+        runs++;
+        return { ok: true };
+      },
+    );
+    const r = await env.runtime.invokeLocalTool(FLIP.name, {});
+    expect(isMoneyAdmissionRefusal(r)).toBe(true);
+    expect(runs).toBe(1);
+    expectDenied(env.audit, FLIP.name, /^money_admission_refused:unbound$/);
+    expect(
+      env.receipts
+        .list()
+        .filter((x) => x.tool_name === FLIP.name)
+        .map((x) => x.status),
+    ).toEqual(["completed", "denied"]);
   });
 
   it("sticky cache: a name classified as money stays money after an R0 replace (no capability ⇒ refused)", async () => {
