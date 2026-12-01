@@ -748,7 +748,7 @@ export class MotebitRuntime {
    */
   readonly #mintMoney: Pick<
     MoneyCapabilityAuthority,
-    "mintMetered" | "mintLate" | "mintHumanApproved" | "isLive"
+    "mintMetered" | "mintLate" | "mintHumanApproved" | "isLive" | "guard"
   >;
   /**
    * The grant-spend store, shared by the committing meter (`moneyMeter`, the
@@ -1107,7 +1107,9 @@ export class MotebitRuntime {
     // grant), the definition match against the decided snapshot (risk read
     // uncached), and for a metered call the commit (`tryConsumeSync`).
     this.#grantSpendStore = config.grantSpendStore ?? new InMemoryGrantSpendStore();
-    const money = createMoneyCapabilityAuthority({
+    // Bound straight to the private field, never to a local: the factory
+    // result is reachable only as `this.#mintMoney` (check-money-authority).
+    this.#mintMoney = createMoneyCapabilityAuthority({
       isMoney: (def) => this.policy.classify(def).risk >= RiskLevel.R4_MONEY,
       freshRisk: (def) => this.policy.classifyFresh(def).risk,
       moneyRisk: RiskLevel.R4_MONEY,
@@ -1123,8 +1125,7 @@ export class MotebitRuntime {
       }),
       store: this.#grantSpendStore,
     });
-    this.#mintMoney = money;
-    this.toolRegistry.installMoneyGuard(money.guard);
+    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);
     // #943: the one place a hire's carried receipt is recorded — for the
     // destination the caller named (a turn's key), default the owner.
     this.toolRegistry.setDelegationReceiptRouter((destination, receipt, trustCredited) =>

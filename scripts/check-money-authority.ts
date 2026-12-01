@@ -597,40 +597,110 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
   );
 }
 
-// === 6a. `#mintMoney` is read only as a direct call receiver ============
-// The mint-site counts below are only complete if every mint is spelled
-// `this.#mintMoney.<method>(…)`. An alias (`const m = this.#mintMoney`), an
-// argument (`f(this.#mintMoney)`), a destructure, a computed access
-// (`this.#mintMoney["mintLate"]`), a detached method (`.mintLate.call(…)`,
-// `.bind`) or a non-`this` receiver would mint where no count looks. So the
-// rule is syntactic and total (TypeScript AST over the whole file): every
-// `#mintMoney` occurrence is either the one constructor write
-// (`this.#mintMoney = …`), the field declaration, or the receiver of a direct
-// call `this.#mintMoney.<identifier>(…)`. The per-method call counts come
-// from the same walk, so a line break inside a mint cannot hide it either.
+// === 6a. `#mintMoney`: one binding, direct-call reads, sites bound by AST ==
+// The mint-site counts are complete only if every mint is spelled
+// `this.#mintMoney.<method>(…)` at a known site. Aperture: ONE file,
+// `packages/runtime/src/motebit-runtime.ts`, and nothing outside it can reach
+// the minter because `#mintMoney` is ECMAScript-private. Within that file the
+// rule is syntactic and total (TypeScript AST over the whole file):
+//   - the factory `createMoneyCapabilityAuthority` is referenced only by its
+//     (unrenamed) import and ONE call, and that call is the right-hand side of
+//     the single write `this.#mintMoney = …`, in the constructor — the
+//     authority is never bound to a local (a local would mint uncounted);
+//   - every other `#mintMoney` occurrence is the field declaration or the
+//     receiver of a direct call `this.#mintMoney.<identifier>(…)` — an alias,
+//     argument, destructure, computed or detached access, or a non-`this`
+//     receiver is a violation;
+//   - the one non-call read is `this.#mintMoney.guard`, only as the argument
+//     of `this.toolRegistry.installMoneyGuard(…)` in the constructor; any
+//     other read of `.guard` (property, element or destructure) is a violation;
+//   - each mint kind is bound to its enclosing scope chain (methods, named
+//     functions/arrows, `<fn>` for anonymous ones): the multiset of sites must
+//     equal MINT_SITES exactly, so a mint moved into a new method, or a new
+//     closure, goes red even when the per-kind count is unchanged.
+// A line break inside a mint cannot hide it: the counts come from the walk.
 const MINT_MONEY_FIELD = "#mintMoney";
+const MINT_MONEY_FACTORY = "createMoneyCapabilityAuthority";
+const MINT_MONEY_RECEIVERS = ["mintMetered", "mintLate", "mintHumanApproved", "isLive"];
+type MintSites = Record<string, string[]>;
+/** The gate-decided mint sites in motebit-runtime.ts, by enclosing scope chain. */
+const MINT_SITES: MintSites = {
+  mintMetered: [
+    "MotebitRuntime.executeToolGated",
+    "MotebitRuntime.wrapToolRegistryForLoop.mintForDecided",
+  ],
+  mintLate: [
+    "MotebitRuntime.executeToolGated",
+    "MotebitRuntime.wrapToolRegistryForLoop.mintForDecided",
+  ],
+  mintHumanApproved: ["MotebitRuntime.buildStreamingDeps.approvedCallCapability"],
+};
+/** The enclosing named-scope chain of a node, outermost first. */
+function scopeChain(n: ts.Node): string {
+  const names: string[] = [];
+  for (let a: ts.Node | undefined = n.parent; a != null; a = a.parent) {
+    if (ts.isConstructorDeclaration(a)) {
+      names.push("constructor");
+    } else if (
+      (ts.isClassDeclaration(a) ||
+        ts.isClassExpression(a) ||
+        ts.isMethodDeclaration(a) ||
+        ts.isFunctionDeclaration(a) ||
+        ts.isGetAccessorDeclaration(a) ||
+        ts.isSetAccessorDeclaration(a) ||
+        ts.isPropertyDeclaration(a)) &&
+      a.name != null
+    ) {
+      names.push(a.name.getText());
+    } else if (ts.isArrowFunction(a) || ts.isFunctionExpression(a)) {
+      const holder = a.parent;
+      if (
+        (ts.isVariableDeclaration(holder) || ts.isPropertyAssignment(holder)) &&
+        holder.initializer === a &&
+        ts.isIdentifier(holder.name)
+      ) {
+        names.push(holder.name.text);
+      } else if (!ts.isPropertyDeclaration(holder)) {
+        names.push(a.name?.text ?? "<fn>");
+      }
+    }
+  }
+  return names.reverse().join(".") || "<module>";
+}
+const isThisMintMoney = (n: ts.Node): n is ts.PropertyAccessExpression =>
+  ts.isPropertyAccessExpression(n) &&
+  n.expression.kind === ts.SyntaxKind.ThisKeyword &&
+  ts.isPrivateIdentifier(n.name) &&
+  n.name.text === MINT_MONEY_FIELD;
 interface MintMoneyAccess {
   violations: string[];
   calls: Map<string, number>;
+  sites: Map<string, string[]>;
   writes: number;
+  factoryBound: number;
+  guardInstalls: number;
 }
 function mintMoneyAccess(fileName: string, source: string): MintMoneyAccess {
   const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
-  const out: MintMoneyAccess = { violations: [], calls: new Map(), writes: 0 };
-  const where = (n: ts.Node): string => {
-    const { line } = sf.getLineAndCharacterOfPosition(n.getStart(sf));
-    return `${fileName}:${line + 1}  ${n.parent.getText(sf).split("\n")[0]!.trim()}`;
+  const out: MintMoneyAccess = {
+    violations: [],
+    calls: new Map(),
+    sites: new Map(),
+    writes: 0,
+    factoryBound: 0,
+    guardInstalls: 0,
   };
+  const where = (n: ts.Node, why: string): string => {
+    const { line } = sf.getLineAndCharacterOfPosition(n.getStart(sf));
+    return `${fileName}:${line + 1}  ${n.parent.getText(sf).split("\n")[0]!.trim()}  (${why})`;
+  };
+  const inCtor = (n: ts.Node): boolean => scopeChain(n) === "MotebitRuntime.constructor";
   const visit = (node: ts.Node): void => {
     if (ts.isPrivateIdentifier(node) && node.text === MINT_MONEY_FIELD) {
       const parent = node.parent;
       if (ts.isPropertyDeclaration(parent) && parent.name === node) {
         // the field declaration itself
-      } else if (
-        ts.isPropertyAccessExpression(parent) &&
-        parent.name === node &&
-        parent.expression.kind === ts.SyntaxKind.ThisKeyword
-      ) {
+      } else if (isThisMintMoney(parent)) {
         const use = parent.parent;
         if (
           ts.isBinaryExpression(use) &&
@@ -638,6 +708,7 @@ function mintMoneyAccess(fileName: string, source: string): MintMoneyAccess {
           use.operatorToken.kind === ts.SyntaxKind.EqualsToken
         ) {
           out.writes++;
+          if (!inCtor(use)) out.violations.push(where(parent, "written outside the constructor"));
         } else if (
           ts.isPropertyAccessExpression(use) &&
           use.expression === parent &&
@@ -645,12 +716,70 @@ function mintMoneyAccess(fileName: string, source: string): MintMoneyAccess {
           ts.isCallExpression(use.parent) &&
           use.parent.expression === use
         ) {
-          out.calls.set(use.name.text, (out.calls.get(use.name.text) ?? 0) + 1);
+          const m = use.name.text;
+          out.calls.set(m, (out.calls.get(m) ?? 0) + 1);
+          out.sites.set(m, [...(out.sites.get(m) ?? []), scopeChain(use)]);
+        } else if (
+          ts.isPropertyAccessExpression(use) &&
+          use.expression === parent &&
+          use.name.text === "guard"
+        ) {
+          // decided by the `.guard` rule below
         } else {
-          out.violations.push(where(parent));
+          out.violations.push(where(parent, "not a direct call receiver"));
         }
       } else {
-        out.violations.push(where(node));
+        out.violations.push(where(node, "non-`this` receiver"));
+      }
+    }
+    if (ts.isIdentifier(node) && node.text === MINT_MONEY_FACTORY) {
+      const parent = node.parent;
+      if (ts.isImportSpecifier(parent) && parent.name === node && parent.propertyName == null) {
+        // the unrenamed import
+      } else if (ts.isCallExpression(parent) && parent.expression === node) {
+        const assign = parent.parent;
+        if (
+          ts.isBinaryExpression(assign) &&
+          assign.right === parent &&
+          assign.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          isThisMintMoney(assign.left) &&
+          inCtor(assign)
+        ) {
+          out.factoryBound++;
+        } else {
+          out.violations.push(
+            where(parent, "factory result must be the right-hand side of `this.#mintMoney = …`"),
+          );
+        }
+      } else {
+        out.violations.push(where(node, "factory referenced other than its one bound call"));
+      }
+    }
+    const guardRead =
+      (ts.isPropertyAccessExpression(node) && node.name.text === "guard") ||
+      (ts.isElementAccessExpression(node) &&
+        ts.isStringLiteralLike(node.argumentExpression) &&
+        node.argumentExpression.text === "guard") ||
+      (ts.isBindingElement(node) && (node.propertyName ?? node.name).getText(sf) === "guard");
+    if (guardRead) {
+      const install = node.parent;
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        isThisMintMoney(node.expression) &&
+        ts.isCallExpression(install) &&
+        install.arguments.length === 1 &&
+        install.arguments[0] === node &&
+        install.expression.getText(sf) === "this.toolRegistry.installMoneyGuard" &&
+        inCtor(install)
+      ) {
+        out.guardInstalls++;
+      } else {
+        out.violations.push(
+          where(
+            node,
+            "`.guard` is read only as `this.toolRegistry.installMoneyGuard(this.#mintMoney.guard)` in the constructor",
+          ),
+        );
       }
     }
     ts.forEachChild(node, visit);
@@ -658,45 +787,95 @@ function mintMoneyAccess(fileName: string, source: string): MintMoneyAccess {
   visit(sf);
   return out;
 }
+/** Every way `access` departs from one bound authority minting at exactly `expected`. */
+function mintMoneyProblems(access: MintMoneyAccess, expected: MintSites): string[] {
+  const problems = [...access.violations];
+  if (access.writes !== 1)
+    problems.push(`${access.writes} write(s) of \`this.#mintMoney\` (want 1)`);
+  if (access.factoryBound !== 1)
+    problems.push(
+      `${access.factoryBound} bound factory call(s) (want 1, as \`this.#mintMoney = ${MINT_MONEY_FACTORY}(…)\`)`,
+    );
+  if (access.guardInstalls !== 1)
+    problems.push(
+      `${access.guardInstalls} guard install(s) from \`this.#mintMoney.guard\` (want 1)`,
+    );
+  for (const m of access.calls.keys()) {
+    if (!MINT_MONEY_RECEIVERS.includes(m)) problems.push(`unknown \`this.#mintMoney.${m}(…)\``);
+  }
+  for (const kind of new Set([...Object.keys(expected), ...access.sites.keys()])) {
+    if (kind === "isLive") continue;
+    const want = [...(expected[kind] ?? [])].sort();
+    const got = [...(access.sites.get(kind) ?? [])].sort();
+    if (JSON.stringify(want) !== JSON.stringify(got)) {
+      problems.push(
+        `mint sites are bound to their enclosing scope: \`${kind}\` want ${JSON.stringify(want)}, found ${JSON.stringify(got)}`,
+      );
+    }
+  }
+  return problems;
+}
 // Self-test: each planted form must be reported; the clean form must not.
+// Every form is the clean class with one defect, so a report is attributable.
+const MM_CTOR =
+  "    this.#mintMoney = createMoneyCapabilityAuthority({});\n" +
+  "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n";
+const MM_F = "    return this.#mintMoney\n      .mintLate(1);\n";
+const mmClass = (extra: string, ctor = MM_CTOR, f = MM_F): string =>
+  `import { createMoneyCapabilityAuthority } from "./money-capability.js";\n` +
+  `class MotebitRuntime {\n  readonly #mintMoney: M;\n  constructor() {\n${ctor}  }\n  f() {\n${f}  }\n${extra}}\n`;
+const MINT_MONEY_SELFTEST_SITES: MintSites = { mintLate: ["MotebitRuntime.f"] };
 const MINT_MONEY_SELFTEST: Record<string, string> = {
-  alias:
-    "class R {\n  readonly #mintMoney = m;\n  f() {\n    const money = this.#mintMoney;\n    return money.mintLate(1);\n  }\n}\n",
-  argument:
-    "class R {\n  readonly #mintMoney = m;\n  f() {\n    return g(this.#mintMoney);\n  }\n}\n",
-  destructure:
-    "class R {\n  readonly #mintMoney = m;\n  f() {\n    const { mintLate } = this.#mintMoney;\n    return mintLate(1);\n  }\n}\n",
-  computed:
-    'class R {\n  readonly #mintMoney = m;\n  f() {\n    return this.#mintMoney["mintLate"](1);\n  }\n}\n',
-  detached:
-    "class R {\n  readonly #mintMoney = m;\n  f() {\n    return this.#mintMoney.mintLate.call(null, 1);\n  }\n}\n",
-  other_receiver:
-    "class R {\n  readonly #mintMoney = m;\n  f(o: R) {\n    return o.#mintMoney.mintLate(1);\n  }\n}\n",
+  alias: mmClass("  g() {\n    const money = this.#mintMoney;\n    return money.isLive(1);\n  }\n"),
+  argument: mmClass("  g() {\n    return g(this.#mintMoney);\n  }\n"),
+  destructure: mmClass(
+    "  g() {\n    const { isLive } = this.#mintMoney;\n    return isLive(1);\n  }\n",
+  ),
+  computed: mmClass('  g() {\n    return this.#mintMoney["isLive"](1);\n  }\n'),
+  detached: mmClass("  g() {\n    return this.#mintMoney.isLive.call(null, 1);\n  }\n"),
+  other_receiver: mmClass("  g(o: MotebitRuntime) {\n    return o.#mintMoney.isLive(1);\n  }\n"),
+  ctor_local_factory: mmClass(
+    "",
+    "    const money = createMoneyCapabilityAuthority({});\n" +
+      "    this.#mintMoney = money;\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+      "    (this as any).leak = () => money.mintLate(2);\n",
+  ),
+  second_factory: mmClass(
+    "  g() {\n    return createMoneyCapabilityAuthority({}).mintLate(2);\n  }\n",
+  ),
+  renamed_factory: mmClass(
+    "  g() {\n    const f = createMoneyCapabilityAuthority;\n    return f;\n  }\n",
+  ),
+  guard_elsewhere: mmClass("  g(r: R) {\n    r.installMoneyGuard(this.#mintMoney.guard);\n  }\n"),
+  guard_destructure: mmClass("  g(a: A) {\n    const { guard } = a;\n    return guard;\n  }\n"),
+  moved_site: mmClass(
+    "  g() {\n    return this.#mintMoney.mintLate(1);\n  }\n",
+    MM_CTOR,
+    "    return 1;\n",
+  ),
 };
-const MINT_MONEY_SELFTEST_CLEAN =
-  "class R {\n  readonly #mintMoney: M;\n  constructor() {\n    this.#mintMoney = m;\n  }\n  f() {\n    return this.#mintMoney\n      .mintLate(1);\n  }\n}\n";
+const MINT_MONEY_SELFTEST_CLEAN = mmClass("  g() {\n    return this.#mintMoney.isLive(1);\n  }\n");
 {
+  const run = (form: string, src: string): string[] =>
+    mintMoneyProblems(mintMoneyAccess(`${form}.ts`, src), MINT_MONEY_SELFTEST_SITES);
   const missed = Object.entries(MINT_MONEY_SELFTEST)
-    .filter(([form, src]) => mintMoneyAccess(`${form}.ts`, src).violations.length === 0)
+    .filter(([form, src]) => run(form, src).length === 0)
     .map(([form]) => form);
-  const clean = mintMoneyAccess("clean.ts", MINT_MONEY_SELFTEST_CLEAN);
-  if (
-    missed.length > 0 ||
-    clean.violations.length > 0 ||
-    clean.writes !== 1 ||
-    clean.calls.get("mintLate") !== 1
-  ) {
+  const clean = run("clean", MINT_MONEY_SELFTEST_CLEAN);
+  const n = Object.keys(MINT_MONEY_SELFTEST).length;
+  if (missed.length > 0 || clean.length > 0) {
     fail(
       "assertion 6a self-test: the `#mintMoney` access rule " +
         (missed.length > 0 ? `no longer reports these planted forms: ${missed.join(", ")}` : "") +
-        (clean.violations.length > 0 || clean.writes !== 1 || clean.calls.get("mintLate") !== 1
-          ? " misreads the clean form (a direct call across a line break and one constructor write)"
+        (clean.length > 0
+          ? ` misreads the clean form (one bound factory write, one guard install, a direct call across a line break): ${clean.join("; ")}`
           : "") +
-        ". Fix mintMoneyAccess in scripts/check-money-authority.ts until every MINT_MONEY_SELFTEST form is reported.",
+        ". Fix mintMoneyAccess / mintMoneyProblems in scripts/check-money-authority.ts until every MINT_MONEY_SELFTEST form is reported.",
     );
   } else {
     console.log(
-      `check-money-authority: #mintMoney access rule self-test ${Object.keys(MINT_MONEY_SELFTEST).length}/${Object.keys(MINT_MONEY_SELFTEST).length} planted forms reported (alias, argument, destructure, computed, detached, other receiver); clean form passes.`,
+      `check-money-authority: #mintMoney access rule self-test ${n}/${n} planted forms reported (${Object.keys(MINT_MONEY_SELFTEST).join(", ")}); clean form passes.`,
     );
   }
 }
@@ -728,20 +907,11 @@ const MINT_MONEY_SELFTEST_CLEAN =
   const verifier = readFile("packages/runtime/src/grant-verifier.ts") ?? "";
   const capability = readFile("packages/runtime/src/money-capability.ts") ?? "";
   const access = mintMoneyAccess("packages/runtime/src/motebit-runtime.ts", runtime);
-  const astMints = (m: string): number => access.calls.get(m) ?? 0;
+  const accessProblems = mintMoneyProblems(access, MINT_SITES);
   const checks: Array<[boolean, string]> = [
     [
-      access.violations.length === 0 && access.writes === 1,
-      `\`#mintMoney\` may be read only as the receiver of a direct call \`this.#mintMoney.<method>(…)\` and written once in the constructor — an alias, argument, destructure, computed or detached access mints where no site count looks. Found ${access.writes} write(s) and ${access.violations.length} other access(es):\n${access.violations.map((v) => `  - ${v}`).join("\n")}\nFix: call \`this.#mintMoney.<method>(…)\` directly at the gate-decided site`,
-    ],
-    [
-      astMints("mintMetered") === 2 &&
-        astMints("mintLate") === 2 &&
-        astMints("mintHumanApproved") === 1 &&
-        [...access.calls.keys()].every((m) =>
-          ["mintMetered", "mintLate", "mintHumanApproved", "isLive"].includes(m),
-        ),
-      `the AST count of \`this.#mintMoney.<method>(…)\` calls must be 2 mintMetered, 2 late, 1 human-approved (plus \`isLive\` reads) — found ${JSON.stringify(Object.fromEntries(access.calls))}`,
+      accessProblems.length === 0,
+      `\`#mintMoney\` must be bound once, straight from the factory (\`this.#mintMoney = ${MINT_MONEY_FACTORY}(…)\` in the constructor, never a local), read only as the receiver of a direct call \`this.#mintMoney.<method>(…)\` (plus the one \`this.toolRegistry.installMoneyGuard(this.#mintMoney.guard)\`), and mint only at the sites in MINT_SITES (2 mintMetered, 2 mintLate, 1 mintHumanApproved, each bound to its enclosing scope). Found:\n${accessProblems.map((v) => `  - ${v}`).join("\n")}\nFix: call \`this.#mintMoney.<method>(…)\` directly at a gate-decided site; a new site is a reviewed change to MINT_SITES`,
     ],
     [
       /readonly #tools = new Map/.test(registry) && !/private tools\b/.test(registry),
@@ -788,7 +958,7 @@ const MINT_MONEY_SELFTEST_CLEAN =
     ],
     [
       /readonly #mintMoney:/.test(runtime) &&
-        /this\.toolRegistry\.installMoneyGuard\(money\.guard\)/.test(runtime),
+        /this\.toolRegistry\.installMoneyGuard\(this\.#mintMoney\.guard\)/.test(runtime),
       "MotebitRuntime must build the money authority, install its guard on its registry, and keep the minter in the ECMAScript-private `#mintMoney`",
     ],
     [
@@ -823,8 +993,9 @@ const MINT_MONEY_SELFTEST_CLEAN =
       "check-money-authority: runtime capability — 4 files checked (simple-tool-registry, " +
         "motebit-runtime, grant-verifier, money-capability): #tools private, capability consumed " +
         "before the handler, guard install-once, kind-at-mint (2 metered-with-ticket, 2 late, " +
-        "1 human-approved site; ticketless metered refused; `#mintMoney` read only as a direct " +
-        "call receiver, by AST), produced-grant + delegator pinning.",
+        "1 human-approved site, each bound by AST to its enclosing scope; ticketless metered " +
+        "refused; `#mintMoney` bound once from the factory, read only as a direct call receiver " +
+        "and the one `.guard` install), produced-grant + delegator pinning.",
     );
   }
 }

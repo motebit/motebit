@@ -37,7 +37,10 @@
  *   - the A0 hook at guard time, and the gate's no-refund rule.
  *
  * check-money-authority's `#mintMoney` access rule: an alias that mints an
- * extra capability where no site count looks (the cold-review finding).
+ * extra capability where no site count looks (the cold-review finding); the
+ * factory result bound to a constructor local that mints uncounted; and a
+ * mint moved into a new method with the per-kind count unchanged (each kind
+ * is bound to its enclosing scope).
  *
  *   node scripts/tampers/outbound-a0.ts
  */
@@ -1141,7 +1144,48 @@ const TAMPERS: TamperEntry[] = [
       },
     ],
     command: MONEY_GATE,
-    redMarker: "may be read only as the receiver of a direct call",
+    redMarker: "read only as the receiver of a direct call",
+  },
+  {
+    name: "money-authority gate: the factory result bound to a constructor local that mints uncounted",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "    this.#mintMoney = createMoneyCapabilityAuthority({\n",
+        to: "    const money = createMoneyCapabilityAuthority({\n",
+      },
+      {
+        file: RUNTIME_SRC,
+        from: "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n",
+        to:
+          "    this.#mintMoney = money;\n" +
+          "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+          '    (this as any).leakMint = (n: string, a: Record<string, unknown>) => money.mintLate(n, a, { turn: null, grant: { grant_id: "g", nonce: 0 } } as never, { late: true, risk: 4 } as never);\n',
+      },
+    ],
+    command: MONEY_GATE,
+    redMarker: "factory result must be the right-hand side of `this.#mintMoney = …`",
+  },
+  {
+    name: "money-authority gate: a mintLate moved into a new method (count unchanged)",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "              moneyCapability: this.#mintMoney.mintLate(name, args, scope, decided),\n",
+        to: "              moneyCapability: this.lateMint(name, args, scope, decided),\n",
+      },
+      {
+        file: RUNTIME_SRC,
+        from: "  async executeToolGated(\n",
+        to:
+          "  private lateMint(n: string, a: Record<string, unknown>, s: never, d: never): MoneyCapability {\n" +
+          "    return this.#mintMoney.mintLate(n, a, s, d);\n" +
+          "  }\n\n" +
+          "  async executeToolGated(\n",
+      },
+    ],
+    command: MONEY_GATE,
+    redMarker: "mint sites are bound to their enclosing scope: `mintLate`",
   },
 ];
 
