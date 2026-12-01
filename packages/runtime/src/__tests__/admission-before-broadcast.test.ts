@@ -198,7 +198,8 @@ function world(opts: {
           allowed: !refused,
           ...(refused ? { reason: "Active dispute d-1 between agents" } : {}),
           expected_amount_micro: again === "amounts_changed" ? 2_000_000 : 1_000_000,
-          expected_fee_micro: again === "amounts_changed" ? 100_000 : 50_000,
+          // The protocol fee at the signed 0.05 rate: computeP2pFeeMicro(amount, 0.05).
+          expected_fee_micro: again === "amounts_changed" ? 105_263 : 52_632,
           ...(again === "address_absent"
             ? {}
             : {
@@ -413,7 +414,8 @@ describe("M3 — invariant: broadcasts == 0 whenever admission was not secured",
     const result = await delegate(w);
     expect(w.broadcasts).toHaveLength(0);
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error.code).toBe("p2p_ineligible");
+    // A changed price is a mismatch, never an eligibility verdict.
+    if (!result.ok) expect(result.error.code).toBe("price_mismatch");
   });
 
   it("(b, narrowed) local pair turned ineligible before broadcast ⇒ nothing broadcast (M3a)", async () => {
@@ -458,7 +460,8 @@ describe("M3 — invariant: broadcasts == 0 whenever admission was not secured",
     expect(w.submits).toHaveLength(0);
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error.code).toBe("p2p_ineligible");
+      // A changed price or fee is a mismatch, never an eligibility verdict.
+      expect(result.error.code).toBe("price_mismatch");
       expect(result.error.message).toContain("expected amounts changed");
     }
   });

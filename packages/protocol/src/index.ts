@@ -2486,6 +2486,18 @@ export interface BudgetAllocation {
 export const PLATFORM_FEE_RATE = 0.05;
 
 /**
+ * The highest relay fee rate a paying client accepts, read from a relay's
+ * signed discovery metadata (`fee_rate`, spec/discovery-v1.md §3.2). A rate
+ * signed by the trusted key is still only the relay's declaration: a client
+ * prices an irreversible payment with it, so a rate above this cap is refused
+ * before anything is priced. Applies per rate (the origin relay's and, on a
+ * federated hire, the executor relay's), and the fee legs are then bound to
+ * the protocol formula at that rate. The client-side enforcement of the 5%
+ * fee; consistency, not spending authority.
+ */
+export const MAX_ACCEPTED_FEE_RATE = 0.05;
+
+/**
  * Per-task settlement bookkeeping artifact.
  *
  * Foundation Law (services/relay/CLAUDE.md rule 6):

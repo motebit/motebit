@@ -486,6 +486,7 @@ describe("Interactive Delegation (delegate_to_agent tool)", () => {
                 motebit_id: "bob-worker",
                 settlement_address: "BobWorkerAddr1111111111111111111111111111111",
                 settlement_modes: "relay,p2p",
+                pricing: [{ capability: "web_search", unit_cost: 0.05 }],
               },
             ],
           }),

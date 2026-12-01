@@ -42,7 +42,13 @@
 
 import type { PlanStep, DelegatedStepResult, ExecutionReceipt } from "@motebit/sdk";
 import type { TokenAudience } from "@motebit/sdk";
-import { MCP_CALL_AUDIENCE, REFERENCE_MCP_CALL_TOKEN_TTL_MS } from "@motebit/sdk";
+import {
+  MCP_CALL_AUDIENCE,
+  REFERENCE_MCP_CALL_TOKEN_TTL_MS,
+  MAX_ACCEPTED_FEE_RATE,
+  computeP2pFeeMicro,
+  toMicro,
+} from "@motebit/sdk";
 import type { StepDelegationAdapter } from "./plan-engine.js";
 
 // ── Config ──────────────────────────────────────────────────────────
@@ -151,6 +157,15 @@ export interface SovereignDelegationConfig {
    * paid, unretrieved result is refused before any money moves.
    */
   paidLedger?: SovereignPaidLedger;
+  /**
+   * The relay fee leg of every pay-forward hire: the discovery relay's fee
+   * rate from its SIGNED metadata under the pinned key, and the treasury
+   * derived from that key. Called before any payment; a throw, or a rate
+   * above `MAX_ACCEPTED_FEE_RATE`, refuses the hire with nothing paid. The
+   * fee leg is `computeP2pFeeMicro(workerMicro, feeRate)` — bound to the
+   * protocol formula at that capped rate.
+   */
+  relayFee: () => Promise<{ treasuryAddress: string; feeRate: number }>;
   /** Where ledger-write failures are reported. Default `console.warn`. */
   logger?: { warn(message: string, context?: Record<string, unknown>): void };
   /** Max retry attempts on failure (default 2, so up to 3 total attempts). */
@@ -206,6 +221,34 @@ interface DiscoveredCandidate {
 /** What one MCP presentation produced — a parsed receipt, or why there is none. */
 type McpOutcome =
   { kind: "receipt"; receipt: ExecutionReceipt } | { kind: "undelivered"; reason: string };
+
+/**
+ * The price rule for a pay-forward hire, restated from the runtime's
+ * `exactPrice` (this package sits below the runtime in the layer DAG): a
+ * worker is ranked and paid on its per-task entry for the EXACT capability,
+ * in dollars, converted with `toMicro`. Empty pricing is free; non-empty
+ * pricing with no exact per-task entry (another capability's entry, a
+ * per-call price) is unrankable; an exact entry that is negative,
+ * non-finite or not a number is unrankable. There is no default price.
+ */
+export function payForwardPrice(
+  pricing: unknown,
+  capability: string,
+): { kind: "free" } | { kind: "priced"; unitCost: number } | { kind: "unrankable" } {
+  if (pricing == null) return { kind: "free" };
+  if (!Array.isArray(pricing)) return { kind: "unrankable" };
+  if (pricing.length === 0) return { kind: "free" };
+  const entry = (
+    pricing as Array<{ capability?: unknown; unit_cost?: unknown; per?: unknown } | null>
+  ).find((p) => p != null && p.capability === capability && p.per === "task");
+  if (entry == null) return { kind: "unrankable" };
+  const value = entry.unit_cost;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return { kind: "unrankable" };
+  }
+  if (toMicro(value) === 0) return { kind: "free" };
+  return { kind: "priced", unitCost: value };
+}
 
 // ── Adapter ─────────────────────────────────────────────────────────
 
@@ -308,23 +351,69 @@ export class SovereignDelegationAdapter implements StepDelegationAdapter {
       throw new Error("No candidates found for sovereign delegation");
     }
 
+    // ONE entry per worker, or no hire. The selector keys candidates by
+    // `motebit_id` and the payer takes an entry by `motebit_id`, so a set
+    // that lists one worker twice (at two prices) lets the price ranked and
+    // the price paid be different entries. Refused whole, before the
+    // selector runs — the same rule as the runtime's resolver.
+    const seenIds = new Set<string>();
+    const duplicateId = candidates.find((c) => {
+      if (seenIds.has(c.motebit_id)) return true;
+      seenIds.add(c.motebit_id);
+      return false;
+    })?.motebit_id;
+    if (duplicateId != null) {
+      this.config.logger?.warn("delegation.worker_selection_refused", {
+        reason: "duplicate_worker_in_discovery",
+        worker: duplicateId,
+      });
+      throw terminal(
+        `worker_selection_required: discovery listed worker "${duplicateId}" more than once — refusing to choose who is paid from an ambiguous set. No money moved.`,
+      );
+    }
+
     // The relay's order is an INPUT SET, never the choice: the delegator's
     // own selector picks (docs/doctrine/first-person-worker-routing.md).
+    // Each candidate is ranked on the price it will be paid — its per-task
+    // entry for the EXACT capability (`payForwardPrice`) — or not at all.
     const capabilityForRanking = step.required_capabilities?.[0] ?? "";
+    const rankable = candidates
+      .map((c) => ({ c, price: payForwardPrice(c.pricing, capabilityForRanking) }))
+      .filter(
+        (
+          r,
+        ): r is {
+          c: DiscoveredCandidate;
+          price: { kind: "free" } | { kind: "priced"; unitCost: number };
+        } => r.price.kind !== "unrankable",
+      );
+    if (rankable.length === 0) {
+      throw new Error(
+        "No candidates with a per-task price for exactly this capability for sovereign delegation",
+      );
+    }
     const chosenId = await this.config.selectWorker(
-      candidates.map((c) => {
-        const unitCost = c.pricing.find((p) => p.per === "task")?.unit_cost;
-        return { motebit_id: c.motebit_id, ...(unitCost != null ? { unitCost } : {}) };
-      }),
+      rankable.map((r) => ({
+        motebit_id: r.c.motebit_id,
+        ...(r.price.kind === "priced" ? { unitCost: r.price.unitCost } : {}),
+      })),
       { capability: capabilityForRanking },
     );
-    const candidate =
-      chosenId != null ? candidates.find((c) => c.motebit_id === chosenId) : undefined;
-    if (candidate == null) {
+    const chosen = chosenId != null ? rankable.find((r) => r.c.motebit_id === chosenId) : undefined;
+    if (chosen == null) {
       // "No candidates" is non-retryable in delegateStep: nothing was paid,
       // and the relay's ranking is never consulted as a fallback.
       throw new Error("No candidates chosen by the first-person selector for sovereign delegation");
     }
+    // A free winner has nothing to pay forward, and this adapter has no
+    // relay fallback: refuse (nothing paid).
+    if (chosen.price.kind !== "priced") {
+      throw new Error(
+        "No candidates to pay: the selected worker charges nothing for this capability (sovereign delegation pays forward only)",
+      );
+    }
+    const candidate = chosen.c;
+    const workerMicro = toMicro(chosen.price.unitCost);
 
     if (!candidate.endpoint_url) {
       const err = new Error("Candidate has no MCP endpoint URL");
@@ -342,8 +431,32 @@ export class SovereignDelegationAdapter implements StepDelegationAdapter {
     // ── Paid-intent interlock — BEFORE any money moves ────────────
     this.refuseIfAlreadyPaid(candidate.motebit_id, capability);
 
+    // ── The fee leg, bound before anything moves ──────────────────
+    // The rate comes from the relay's signed metadata and is capped; the
+    // fee is the protocol formula at that rate. Any failure refuses here,
+    // before the worker leg is sent.
+    let fee: { treasuryAddress: string; feeMicro: number };
+    try {
+      const relayFee = await this.config.relayFee();
+      if (!(relayFee.feeRate >= 0 && relayFee.feeRate <= MAX_ACCEPTED_FEE_RATE)) {
+        throw new Error(
+          `relay fee rate ${relayFee.feeRate} is above the accepted maximum ${MAX_ACCEPTED_FEE_RATE}`,
+        );
+      }
+      fee = {
+        treasuryAddress: relayFee.treasuryAddress,
+        feeMicro: computeP2pFeeMicro(workerMicro, relayFee.feeRate),
+      };
+    } catch (err: unknown) {
+      throw terminal(
+        `Refused before payment: the relay fee leg could not be bound (${
+          err instanceof Error ? err.message : String(err)
+        }). No money moved.`,
+      );
+    }
+
     // ── Phase 2: PAY ──────────────────────────────────────────────
-    const costMicro = this.estimateCost(candidate.pricing, step);
+    const costMicro = workerMicro;
     const txHash = await this.pay(candidate, costMicro);
     this.paidSignatures.push(txHash);
 
@@ -354,7 +467,7 @@ export class SovereignDelegationAdapter implements StepDelegationAdapter {
       taskId: sovereignTaskId,
       txHash,
       paidMicro: costMicro,
-      feeMicro: 0,
+      feeMicro: fee.feeMicro,
       recordedAt: this.now(),
     };
 
@@ -362,6 +475,24 @@ export class SovereignDelegationAdapter implements StepDelegationAdapter {
     // dies mid-call, every later session reads it as paid-unretrieved and
     // refuses to buy the same work again.
     this.ledgerWrite("record_in_flight", entry, (l) => l.recordInFlight(entry));
+
+    // The fee leg. NOT atomic with the worker leg (the atomic multi-leg
+    // builder is a precondition for enabling this adapter, F8): the worker
+    // is paid, so a fee leg that fails stops the step as paid-unretrieved
+    // rather than presenting the task or paying the worker again.
+    if (fee.feeMicro > 0) {
+      try {
+        const feeTx = await this.payTo(fee.treasuryAddress, fee.feeMicro, candidate.motebit_id);
+        this.paidSignatures.push(feeTx);
+      } catch (err: unknown) {
+        throw this.paidUnretrieved(
+          entry,
+          `the relay fee leg (${fee.feeMicro} micro) was not confirmed paid: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
     onTaskSubmitted?.(sovereignTaskId);
 
     // ── Phase 3: EXECUTE ──────────────────────────────────────────
@@ -463,7 +594,12 @@ export class SovereignDelegationAdapter implements StepDelegationAdapter {
    * before it can count as "not paid".
    */
   private async pay(candidate: DiscoveredCandidate, costMicro: number): Promise<string> {
-    const toAddress = candidate.pay_to_address!;
+    return this.payTo(candidate.pay_to_address!, costMicro, candidate.motebit_id);
+  }
+
+  /** Pay `costMicro` to `toAddress` (see {@link pay}); `agentId` names the hire on failure. */
+  private async payTo(toAddress: string, costMicro: number, agentId: string): Promise<string> {
+    const candidate = { motebit_id: agentId };
     const microAmount = BigInt(costMicro);
     const sentAtMs = this.now();
     try {
@@ -617,17 +753,6 @@ export class SovereignDelegationAdapter implements StepDelegationAdapter {
       .filter((c) => !excludeSet.has(c.motebit_id))
       .filter((c) => c.is_online)
       .filter((c) => c.endpoint_url != null && c.pay_to_address != null);
-  }
-
-  // ── Cost estimation ─────────────────────────────────────────────
-
-  private estimateCost(
-    pricing: Array<{ capability: string; unit_cost: number; per: string }>,
-    _step: PlanStep,
-  ): number {
-    // Use the first task-level pricing, or default to 500000 micro-units ($0.50)
-    const taskPricing = pricing.find((p) => p.per === "task");
-    return taskPricing?.unit_cost ?? 500_000;
   }
 
   // ── MCP task execution ──────────────────────────────────────────

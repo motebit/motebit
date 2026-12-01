@@ -122,6 +122,7 @@ describe("motebit delegate --sovereign records into the durable ledger (#874)", 
     const config = {
       positionals: ["delegate", "research", "X"],
       sovereign: true,
+      target: WORKER,
       capability: "web_search",
       payNewAgents: true,
     } as unknown as CliConfig;

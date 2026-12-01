@@ -82,6 +82,7 @@ function config(budget: string): CliConfig {
   return {
     positionals: ["delegate", "research", "X"],
     sovereign: true,
+    target: "worker-researcher",
     capability: "web_search",
     budget,
   } as unknown as CliConfig;

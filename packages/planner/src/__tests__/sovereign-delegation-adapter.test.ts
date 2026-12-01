@@ -68,6 +68,8 @@ function makeConfig(overrides?: Partial<SovereignDelegationConfig>): SovereignDe
     mintAudienceToken: vi.fn().mockResolvedValue({ token: "mock-token" }),
     verifyReceipt: vi.fn().mockResolvedValue(true),
     hexToBytes: vi.fn().mockReturnValue(new Uint8Array(32)),
+    // A 0 fee rate: no fee leg, so these tests count only the worker leg.
+    relayFee: async () => ({ treasuryAddress: "TreasuryAddr", feeRate: 0 }),
     hash: vi.fn().mockResolvedValue("hash-abc"),
     ...overrides,
   };
@@ -94,9 +96,7 @@ describe("SovereignDelegationAdapter", () => {
                 composite: 0.9,
                 endpoint_url: "https://bob.test/mcp",
                 pay_to_address: "BobSolanaAddr123",
-                pricing: [
-                  { capability: "web_search", unit_cost: 500000, currency: "USD", per: "task" },
-                ],
+                pricing: [{ capability: "http_mcp", unit_cost: 0.5, currency: "USD", per: "task" }],
                 is_online: true,
               },
             ],
@@ -170,9 +170,7 @@ describe("SovereignDelegationAdapter", () => {
                 composite: 0.9,
                 endpoint_url: "https://bob.test/mcp",
                 pay_to_address: "BobSolanaAddr123",
-                pricing: [
-                  { capability: "web_search", unit_cost: 500000, currency: "USD", per: "task" },
-                ],
+                pricing: [{ capability: "http_mcp", unit_cost: 0.5, currency: "USD", per: "task" }],
                 is_online: true,
               },
             ],
@@ -228,9 +226,7 @@ describe("SovereignDelegationAdapter", () => {
               composite: 0.9,
               endpoint_url: "https://bob.test/mcp",
               pay_to_address: "BobAddr",
-              pricing: [
-                { capability: "web_search", unit_cost: 500000, currency: "USD", per: "task" },
-              ],
+              pricing: [{ capability: "http_mcp", unit_cost: 0.5, currency: "USD", per: "task" }],
               is_online: true,
             },
           ],
@@ -262,9 +258,7 @@ describe("SovereignDelegationAdapter", () => {
               composite: 0.9,
               endpoint_url: "https://bob.test/mcp",
               pay_to_address: "BobAddr",
-              pricing: [
-                { capability: "web_search", unit_cost: 500000, currency: "USD", per: "task" },
-              ],
+              pricing: [{ capability: "http_mcp", unit_cost: 0.5, currency: "USD", per: "task" }],
               is_online: true,
             },
           ],
@@ -325,9 +319,7 @@ describe("SovereignDelegationAdapter", () => {
                 composite: 0.9,
                 endpoint_url: "https://bob.test/mcp",
                 pay_to_address: "BobAddr",
-                pricing: [
-                  { capability: "web_search", unit_cost: 500000, currency: "USD", per: "task" },
-                ],
+                pricing: [{ capability: "http_mcp", unit_cost: 0.5, currency: "USD", per: "task" }],
                 is_online: true,
               },
             ],
