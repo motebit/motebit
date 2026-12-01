@@ -312,7 +312,7 @@ The concept paper identifies "Tracking Data Flows of an AI System" as an area of
 
 2. **Sensitivity classification.** The MemoryGovernor (`packages/policy/src/memory-governance.ts`) classifies data by sensitivity level (none / personal / medical / financial / secret) at the point of storage. When an agent aggregates data across tools, the highest sensitivity level governs the aggregate — addressing the data aggregation concern raised in the concept paper. Medical, financial, and secret data never reach external AI providers; this is enforced at the context assembly boundary, not as a model-level filter.
 
-3. **Retention and deletion.** Each sensitivity level carries configurable retention periods. The privacy layer (`packages/privacy-layer/`) enforces time-based expiration with cryptographic deletion certificates — verifiable proof that data was destroyed per policy. Data export (GDPR-style portability) is supported through the identity file and privacy layer.
+3. **Retention and deletion.** Each sensitivity level carries configurable retention periods. The privacy layer (`packages/privacy-layer/`) enforces time-based expiration with signed deletion certificates — a verifiable record that the deletion operation ran on the named record, at the named time, under the named policy. A certificate does not prove the bytes were destroyed: copies in the local event log, storage residue, backups and synced devices are outside its claim. Data export (GDPR-style portability) is supported through the identity file and privacy layer.
 
 All classification and retention decisions are recorded in the append-only event log.
 

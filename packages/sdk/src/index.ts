@@ -143,9 +143,12 @@ export interface MemoryStorageAdapter {
    * Erase a node — physically remove the row and any edges referencing it.
    * Required by the `mutable_pruning` retention contract per
    * docs/doctrine/retention-policy.md §"Decision 7": certificates of
-   * kind `mutable_pruning` attest that the bytes are unrecoverable, so
-   * a tombstoned-but-stored node would silently weaken the cert's
-   * claim. Distinct from `tombstoneNode`, which keeps the row with a
+   * kind `mutable_pruning` attest that the erase operation ran on the
+   * node, so a tombstoned-but-stored node would contradict the cert's
+   * claim. The cert does not claim the bytes are physically
+   * unrecoverable (free-page/WAL residue, backups, replicas and synced
+   * copies are out of scope; see the doctrine's "What a deletion
+   * certificate attests"). Distinct from `tombstoneNode`, which keeps the row with a
    * `tombstoned: true` flag for soft-delete lifecycle (decay /
    * notability passes that don't issue a deletion cert).
    *

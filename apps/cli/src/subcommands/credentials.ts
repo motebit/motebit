@@ -9,6 +9,7 @@
  * can present to external verifiers.
  */
 
+import { existsSync } from "node:fs";
 import { openMotebitDatabase } from "@motebit/persistence";
 import type { CliConfig } from "../args.js";
 import { loadFullConfig } from "../config.js";
@@ -40,19 +41,24 @@ export async function handleCredentials(config: CliConfig): Promise<void> {
     issued_at: number;
   };
   let localCreds: CredRow[] = [];
-  try {
-    const dbPath = getDbPath(config.dbPath);
+  // No database file yet (a fresh machine): nothing stored locally, continue
+  // with the relay only. A database that EXISTS but cannot be opened is a
+  // DatabaseOpenError that propagates — reported by main() with its cause,
+  // exit non-zero — never silently shown as "no local credentials".
+  const dbPath = getDbPath(config.dbPath);
+  if (existsSync(dbPath)) {
     const moteDb = await openMotebitDatabase(dbPath);
-    const stored = moteDb.credentialStore.list(motebitId, undefined, 200);
-    localCreds = stored.map((sc) => ({
-      credential_id: sc.credential_id,
-      credential_type: sc.credential_type,
-      credential: JSON.parse(sc.credential_json) as CredRow["credential"],
-      issued_at: sc.issued_at,
-    }));
-    moteDb.close();
-  } catch {
-    // Local store unavailable — continue with relay only
+    try {
+      const stored = moteDb.credentialStore.list(motebitId, undefined, 200);
+      localCreds = stored.map((sc) => ({
+        credential_id: sc.credential_id,
+        credential_type: sc.credential_type,
+        credential: JSON.parse(sc.credential_json) as CredRow["credential"],
+        issued_at: sc.issued_at,
+      }));
+    } finally {
+      moteDb.close();
+    }
   }
 
   // If --presentation, fetch a bundled VP (relay required)

@@ -13,6 +13,7 @@ import {
   REFERENCE_TRUST_THRESHOLDS,
   trustMultiply,
   joinParallelRoutes,
+  trustLevelToScore,
 } from "@motebit/protocol";
 
 // ── Re-export protocol primitives ──────────────────────────────────
@@ -28,6 +29,35 @@ export {
   joinParallelRoutes,
   REFERENCE_TRUST_THRESHOLDS,
 } from "@motebit/protocol";
+
+// ── Judgment: Routing Trust Score (BSL) ────────────────────────────
+
+/**
+ * The trust score a categorical level contributes to ROUTING — worker
+ * selection, agent-graph edges, credential-issuer weighting.
+ *
+ * Containment under arc A's default-deny principle: contact that produced no
+ * bound outcome confers no routing trust. `FirstContact` is written for every
+ * verified inbound MCP caller (`recordAgentInteraction`), so a worker could
+ * raise its own hiring rank just by calling us. Routing therefore scores
+ * `FirstContact` exactly like "no row" (`Unknown`). A first-receipt
+ * `FirstContact` row loses nothing that was earned: its bound outcome still
+ * counts through the reliability axis (its task counts), and Verified /
+ * Trusted / Blocked keep their protocol scores. The level enum, the wire, and
+ * `TRUST_LEVEL_SCORES` (interop law) are unchanged — this is a selection-side
+ * lookup, not a rewrite of the level.
+ *
+ * Cost, accepted deliberately: the lookup reads the level, not who set it, so
+ * an OWNER-set `first_contact` (e.g. a downgrade via `/agents trust <id>
+ * first_contact` → `setAgentTrustLevel`) also routes as Unknown (trust axis
+ * 0.1, was 0.3). Owner-set Verified / Trusted / Blocked are unaffected.
+ */
+export function routingTrustScore(level: AgentTrustLevel | string | null | undefined): number {
+  if (level == null || level === (AgentTrustLevel.FirstContact as string)) {
+    return trustLevelToScore(AgentTrustLevel.Unknown);
+  }
+  return trustLevelToScore(level);
+}
 
 // ── Judgment: Trust Level Transitions (BSL) ────────────────────────
 

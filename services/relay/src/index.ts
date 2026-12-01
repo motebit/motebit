@@ -184,7 +184,7 @@ import {
 } from "./accounts.js";
 import { allocationEscrowHeld } from "./dispute-fund-ledger.js";
 import { allocationHoldPayer, forwardOf, moveAllocationMoney } from "./allocation-escrow.js";
-import { createPairingTables, registerPairingRoutes } from "./pairing.js";
+import { createPairingTables, registerPairingRoutes, sweepExpiredKeyTransfers } from "./pairing.js";
 import { registerStateExportRoutes } from "./state-export.js";
 import { registerTrustGraphRoutes } from "./trust-graph.js";
 import { registerListingsRoutes } from "./listings.js";
@@ -1021,12 +1021,12 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
 
   // Strict driver — requires native better-sqlite3 (declared directly in
   // services/relay/package.json so `pnpm deploy --prod` flattens it into the
-  // runtime image). The sql.js WASM fallback in `openMotebitDatabase` is
-  // reserved for exotic-platform consumers (CLI scaffold on Nix/WSL) — a
-  // relay running on sql.js silently loses WAL + debounces writes with
-  // full-file rewrites, which is wrong for the only centralized, durability-
-  // sensitive node in the architecture. If better-sqlite3 is missing at
-  // runtime we want a loud boot-time failure, not a silent downgrade.
+  // runtime image). No database file ever falls back to sql.js any more
+  // (`openMotebitDatabase` falls back only for `:memory:`); both factories
+  // refuse a file with a typed DatabaseOpenError. If better-sqlite3 is
+  // missing at runtime this throws `native_unavailable` at boot — a loud
+  // failure, never a silent downgrade of the only centralized, durability-
+  // sensitive node in the architecture.
   // See drift-defenses #42 and docs/doctrine/settlement-rails.md.
   const moteDb: MotebitDatabase = createMotebitDatabase(dbPath);
   const eventStore = new EventStore(moteDb.eventStore);
@@ -1501,6 +1501,17 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
   };
   const taskCleanupInterval = superviseInterval(loopSupervisor, "task-cleanup", 60_000, () => {
     const now = Date.now();
+    // Pairing key transfers: the encrypted identity seed of an expired or
+    // denied session is cleared (pairing.ts, "Key-transfer retention").
+    // First, and in its own guard: a throw from any later step of this tick
+    // must not stop it, and a failure here must not starve them.
+    try {
+      sweepExpiredKeyTransfers(moteDb.db, now);
+    } catch (err: unknown) {
+      logger.warn("pairing.key_transfer_sweep_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     // Mark, then expire, tasks past their TTL, and release stale
     // allocation holds (sweepTaskLifecycle above).
     sweepTaskLifecycle(now);

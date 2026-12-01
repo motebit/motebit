@@ -737,7 +737,11 @@ describe("explainedRankCandidates", () => {
           trust: 0.8,
           cost: 1,
           latency: 100,
-          reliability: 0.9,
+          // 0.5 (was 0.9): with no SLA floor (listing claims contribute
+          // nothing to ranking), B's direct reliability is the 0.5 prior and
+          // A's is its 8/10 record, so the A→B leg must stay below 0.5/0.8
+          // for "via A is worse on every execution dimension" to hold.
+          reliability: 0.5,
           regulatory_risk: 0,
         } as RouteWeight,
       },
@@ -1268,8 +1272,10 @@ describe("organizational trust baseline via guardian", () => {
 
 // ── SLA Integration in Routing ─────────────────────────────────────
 
+// Self-declared SLA fields are stored and shown, never ranked (containment
+// under arc A's default-deny principle; listing-claims-no-ranking.test.ts).
 describe("SLA fields in routing", () => {
-  it("uses SLA max_latency_ms as latency fallback when no measured stats", () => {
+  it("ignores SLA max_latency_ms when there are no measured stats (neutral default)", () => {
     const candidate = makeCandidate({
       motebit_id: asMotebitId("sla-agent"),
       latency_stats: null, // no measurements
@@ -1280,8 +1286,8 @@ describe("SLA fields in routing", () => {
 
     const graph = buildRoutingGraph(SELF_ID, [candidate]);
     const edge = graph.getEdge(SELF_ID, "sla-agent")!;
-    // SLA says 2000ms, so latency edge should be 2000 (not default 5000)
-    expect(edge.latency).toBe(2000);
+    // SLA says 2000ms; an unverified claim, so the neutral default 5000 applies
+    expect(edge.latency).toBe(5000);
   });
 
   it("prefers measured latency over SLA declaration", () => {
@@ -1299,7 +1305,7 @@ describe("SLA fields in routing", () => {
     expect(edge.latency).toBe(800);
   });
 
-  it("SLA availability_guarantee acts as reliability floor for agents without quality data", () => {
+  it("SLA availability_guarantee is not a reliability floor for agents without quality data", () => {
     const newAgentWithSLA = makeCandidate({
       motebit_id: asMotebitId("sla-reliable"),
       trust_record: makeTrustRecord({
@@ -1314,8 +1320,8 @@ describe("SLA fields in routing", () => {
 
     const graph = buildRoutingGraph(SELF_ID, [newAgentWithSLA]);
     const edge = graph.getEdge(SELF_ID, "sla-reliable")!;
-    // Track record says 0.67, SLA says 0.95, insufficient quality data → SLA floor applies
-    expect(edge.reliability).toBeGreaterThanOrEqual(0.95);
+    // Track record says 0.67, SLA claims 0.95 — the record alone decides
+    expect(edge.reliability).toBeCloseTo(2 / 3, 10);
   });
 
   it("evidence overrides SLA floor when quality samples sufficient", () => {
@@ -1495,13 +1501,14 @@ describe("hardware attestation chain bottleneck (product semiring)", () => {
     // Composite (default weights): 0.36*0.3 + costScore*0.2 + latencyNorm*0.15 + reliability*0.15 + riskScore*0.2
     //   costScore = 1/(1+0.01) ≈ 0.99010... (cost=0.01 from default pricing)
     //   latencyNorm = 1/(1+1000/1000) = 0.5 (avg_ms=1000)
-    //   reliability = 8/10 (8 successful / 2 failed) = 0.8 — exceeds SLA floor of 0.99? 0.99 wins per floor logic
-    // Recompute: trust_record.avg_quality unset (=1.0 default), quality_sample_count unset (=0) — SLA floor 0.99 applies.
+    //   reliability = 8/10 (8 successful / 2 failed) = 0.8 — the record alone; the
+    //   listing's self-declared availability_guarantee (0.99) is no floor (listing
+    //   claims contribute nothing to ranking; before that containment 0.99 won here).
     //   riskScore = 1/(1+0) = 1.0 (no regulatory_risk)
-    //   composite = 0.36*0.3 + 0.99010*0.2 + 0.5*0.15 + 0.99*0.15 + 1.0*0.2
-    //             = 0.108 + 0.198020 + 0.075 + 0.1485 + 0.2 = 0.729520...
+    //   composite = 0.36*0.3 + 0.99010*0.2 + 0.5*0.15 + 0.8*0.15 + 1.0*0.2
+    //             = 0.108 + 0.198020 + 0.075 + 0.12 + 0.2 = 0.701020...
     expect(score.composite).toBeCloseTo(
-      0.36 * 0.3 + (1 / 1.01) * 0.2 + 0.5 * 0.15 + 0.99 * 0.15 + 1.0 * 0.2,
+      0.36 * 0.3 + (1 / 1.01) * 0.2 + 0.5 * 0.15 + 0.8 * 0.15 + 1.0 * 0.2,
       10,
     );
   });
