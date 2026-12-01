@@ -196,8 +196,8 @@ const PROBES: readonly Probe[] = [
     mutate: (src) =>
       replaceOnce(
         src,
-        '          "task:result",\n          isTokenBlacklisted,\n          isAgentRevoked,\n        );\n        if (!verified) {',
-        '          "task:result",\n          isTokenBlacklisted,\n          isAgentRevoked,\n        );\n        if (false && !verified) {',
+        '          "task:result",\n          "device",\n          isTokenBlacklisted,\n          isAgentRevoked,\n        );\n        if (!verified) {',
+        '          "task:result",\n          "device",\n          isTokenBlacklisted,\n          isAgentRevoked,\n        );\n        if (false && !verified) {',
       ),
     observable:
       "a wrong-audience token must be refused (403) and settle/trust nothing across the cascade",
