@@ -368,7 +368,8 @@ export function attachRuntime(
       runtime,
       motebitId: deps.motebitId,
       identityPublicKey: deps.identityPublicKey,
-      commandKey: () => deps.commandKey,
+      // A fresh copy per frame: the handler zeroes the key it is handed.
+      commandKey: () => (deps.commandKey ? new Uint8Array(deps.commandKey) : undefined),
       checkReplay: replayFor(opts.deviceId),
       reply,
     });

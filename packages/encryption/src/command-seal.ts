@@ -158,6 +158,12 @@ export interface PreparedAgentCommandRequest {
    * an error, never a result.
    */
   readReply(body: unknown): Promise<AgentCommandReply>;
+  /**
+   * Zero the command-frame key this request holds. `readReply` does it
+   * itself; a caller that never reads a reply (a transport failure, a
+   * non-2xx) calls this in its `finally`. Idempotent.
+   */
+  dispose(): void;
 }
 
 /**
@@ -192,22 +198,34 @@ export async function prepareAgentCommandRequest(opts: {
       },
       sealed: false,
       readReply: (body) => Promise.resolve({ kind: "result", result: body }),
+      dispose: () => {},
     };
   }
   const key = deriveCommandFrameKey(opts.identityPrivateKey);
+  const dispose = (): void => {
+    key.fill(0);
+  };
   const binding = { key, motebitId: opts.motebitId, command: opts.command, nonce };
-  const sealedArgs = await sealAgentCommandArgs({
-    ...binding,
-    ...(opts.args !== undefined ? { args: opts.args } : {}),
-  });
-  const envelope: SignedRequestEnvelope = await signAgentCommandEnvelope({
-    command: opts.command,
-    sealedArgs,
-    motebitId: opts.motebitId,
-    identityPrivateKey: opts.identityPrivateKey,
-    ...(opts.now ? { now: opts.now } : {}),
-    nonce,
-  });
+  let sealedArgs: string;
+  let envelope: SignedRequestEnvelope;
+  try {
+    sealedArgs = await sealAgentCommandArgs({
+      ...binding,
+      ...(opts.args !== undefined ? { args: opts.args } : {}),
+    });
+    envelope = await signAgentCommandEnvelope({
+      command: opts.command,
+      sealedArgs,
+      motebitId: opts.motebitId,
+      identityPrivateKey: opts.identityPrivateKey,
+      ...(opts.now ? { now: opts.now } : {}),
+      nonce,
+    });
+  } catch (err: unknown) {
+    // A failed seal or signature leaves no key behind.
+    dispose();
+    throw err;
+  }
   return {
     body: { command: opts.command, sealed_args: sealedArgs, envelope },
     sealed: true,
@@ -215,9 +233,10 @@ export async function prepareAgentCommandRequest(opts: {
       try {
         return await readSealedReply(body, { ...binding, requestSignature: envelope.signature });
       } finally {
-        key.fill(0);
+        dispose();
       }
     },
+    dispose,
   };
 }
 

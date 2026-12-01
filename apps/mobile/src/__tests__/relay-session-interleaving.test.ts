@@ -166,6 +166,11 @@ vi.mock("@motebit/runtime", async () => ({
   deriveCommandFrameKey: vi.fn(() => new Uint8Array(32).fill(9)),
   // The one answer a responder gives (verify, open, execute, seal): both of
   // its awaits are boundaries a relay session can be torn down across.
+  CommandReplayGuard: class {
+    check() {
+      return { accepted: true };
+    }
+  },
   answerAgentCommandFrame: vi.fn(async () => {
     await h.gate("cmd-verify");
     await h.gate("cmd-exec");

@@ -46,6 +46,11 @@ vi.mock("@motebit/runtime", async () => ({
   getOrPinRelayKey: vi.fn(),
   verifyAgentCommandEnvelope: vi.fn(),
   answerAgentCommandFrame: vi.fn(),
+  CommandReplayGuard: class {
+    check() {
+      return { accepted: true };
+    }
+  },
   deriveCommandFrameKey: vi.fn(),
   AGENT_COMMAND_SEALED_CAPABILITY: "sealed_commands",
 }));

@@ -731,4 +731,23 @@ describe("spatial answers sealed commands", () => {
       summary: "this device requires sealed commands; update the requesting client",
     });
   });
+
+  it("the same sealed frame delivered twice: the second is refused as a replay", async () => {
+    const kp = await realIdentity();
+    await started();
+    const sock = relay.sockets[relay.sockets.length - 1]!;
+    const { prepareAgentCommandRequest } = await import("@motebit/encryption");
+    const req = await prepareAgentCommandRequest({
+      command: "state",
+      motebitId: "m-123",
+      identityPrivateKey: kp.privateKey,
+    });
+    sock.deliver({ type: "command_request", id: "replay-s1", ...req.body });
+    expect(Object.keys((await answerFor("replay-s1")) as object)).toEqual(["sealed"]);
+    sock.deliver({ type: "command_request", id: "replay-s2", ...req.body });
+    expect(await answerFor("replay-s2")).toEqual({
+      refused: "replay",
+      summary: "command_request rejected: replay",
+    });
+  });
 });

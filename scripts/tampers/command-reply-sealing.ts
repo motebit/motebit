@@ -460,6 +460,129 @@ const TAMPERS: TamperEntry[] = [
     only: true,
     red: "keyless CLI: each sync site builds nothing REPL `/sync` with a keyless session: prints the line, sends nothing",
   },
+  // ── review round: M1, L1, L2, P1 ──
+  {
+    name: "CLI run: sealed_commands not announced on its socket",
+    edits: [
+      {
+        file: "apps/cli/src/daemon.ts",
+        from: "        // §11); the relay routes a sealed request only to a peer saying so.\n        AGENT_COMMAND_SEALED_CAPABILITY,\n",
+        to: "        // §11); the relay routes a sealed request only to a peer saying so.\n",
+      },
+    ],
+    pkg: "motebit",
+    test: "src/__tests__/daemon-sealed-capability.test.ts",
+    only: true,
+    red: "the daemons announce sealed_commands on the socket they open motebit run",
+  },
+  {
+    name: "CLI serve: sealed_commands not announced on its socket",
+    edits: [
+      {
+        file: "apps/cli/src/daemon.ts",
+        from: "            DeviceCapability.UnattendedRuntime,\n            AGENT_COMMAND_SEALED_CAPABILITY,\n",
+        to: "            DeviceCapability.UnattendedRuntime,\n",
+      },
+    ],
+    pkg: "motebit",
+    test: "src/__tests__/daemon-sealed-capability.test.ts",
+    only: true,
+    red: "the daemons announce sealed_commands on the socket they open motebit serve",
+  },
+  {
+    name: "relay: args:null beside sealed_args refused (disagrees with the responder)",
+    edits: [
+      {
+        file: ROUTE,
+        from: "    if (sealedArgs !== undefined && body.args !== undefined && body.args !== null) {",
+        to: "    if (sealedArgs !== undefined && body.args !== undefined) {",
+      },
+    ],
+    pkg: "@motebit/relay",
+    test: T_RELAY,
+    red: "the relay accepts, verifies and forwards sealed_args `args: null` beside sealed_args is absent — accepted, as the responder reads it",
+  },
+  {
+    name: "runtime: the responder's command key left unzeroed",
+    edits: [
+      {
+        file: FRAME,
+        from: "      // The key is this frame's alone: zeroed on every path, a throw included.\n      commandKey.fill(0);\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_FRAME,
+    red: "answerAgentCommandFrame — the command key is zeroed on every path when sealing the answer throws",
+  },
+  {
+    name: "encryption: the requester's key left unzeroed when signing throws",
+    edits: [
+      {
+        file: SEAL,
+        from: "    // A failed seal or signature leaves no key behind.\n    dispose();\n",
+        to: "",
+      },
+    ],
+    pkg: "@motebit/encryption",
+    test: "src/__tests__/command-seal-dispose.test.ts",
+    red: "prepareAgentCommandRequest — the command-frame key is zeroed on every path when signing throws",
+  },
+  {
+    name: "desktop: no replay guard",
+    edits: [
+      {
+        file: "apps/desktop/src/sync-controller.ts",
+        from: "            checkReplay: (sig) => this.commandReplay.check(sig),",
+        to: "            checkReplay: () => ({ accepted: true }),",
+      },
+    ],
+    pkg: "@motebit/desktop",
+    test: "src/__tests__/sync-refresh-socket.test.ts",
+    only: true,
+    red: "desktop answers sealed commands the same sealed frame delivered twice: the second is refused as a replay",
+  },
+  {
+    name: "web: no replay guard",
+    edits: [
+      {
+        file: "apps/web/src/web-app.ts",
+        from: "            checkReplay: (sig) => this.commandReplay.check(sig),",
+        to: "            checkReplay: () => ({ accepted: true }),",
+      },
+    ],
+    pkg: "@motebit/web",
+    test: "src/__tests__/sync-refresh-socket.test.ts",
+    only: true,
+    red: "web answers sealed commands the same sealed frame delivered twice: the second is refused as a replay",
+  },
+  {
+    name: "spatial: no replay guard",
+    edits: [
+      {
+        file: "apps/spatial/src/sync-controller.ts",
+        from: "              checkReplay: (sig) => this.commandReplay.check(sig),",
+        to: "              checkReplay: () => ({ accepted: true }),",
+      },
+    ],
+    pkg: "@motebit/spatial",
+    test: "src/__tests__/sync-refresh-socket.test.ts",
+    only: true,
+    red: "spatial answers sealed commands the same sealed frame delivered twice: the second is refused as a replay",
+  },
+  {
+    name: "mobile: no replay guard",
+    edits: [
+      {
+        file: "apps/mobile/src/sync-controller.ts",
+        from: "              checkReplay: (sig) => this.commandReplay.check(sig),",
+        to: "              checkReplay: () => ({ accepted: true }),",
+      },
+    ],
+    pkg: "@motebit/mobile",
+    test: "src/__tests__/sealed-commands-responder.test.ts",
+    red: "mobile answers sealed commands the same sealed frame delivered twice: the second is refused as a replay",
+  },
 ];
 
 void runTampers(TAMPERS, { root: ROOT });

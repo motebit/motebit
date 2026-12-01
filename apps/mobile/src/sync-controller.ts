@@ -22,6 +22,7 @@ import {
   servedToolNames,
   getOrPinRelayKey,
   answerAgentCommandFrame,
+  CommandReplayGuard,
   deriveCommandFrameKey,
   AGENT_COMMAND_SEALED_CAPABILITY,
   type AgentCommandFrame,
@@ -141,6 +142,17 @@ interface RelayAttempt {
 }
 
 export class MobileSyncController {
+  /**
+   * Remote commands are single-use on this surface: the replay guard
+   * every responder must hand `answerAgentCommandFrame`, keyed on the
+   * verified envelope's signature (a sealed envelope carries a fresh signed
+   * nonce, so each request's signature is unique). In memory, kept for twice
+   * the verifier's 300 s freshness window. Stated gap: a restart forgets
+   * it, so an envelope this process accepted can be replayed to it once
+   * after a restart while still fresh; the CLI's guard is durable and
+   * shared by `motebit run` and `motebit serve`, this one is not.
+   */
+  private readonly commandReplay = new CommandReplayGuard();
   /** The live attempt, if any. Relay work is reachable ONLY through its session. */
   private attempt: RelayAttempt | null = null;
   /** Sessions not tied to an attempt (a syncNow before startSync); OFF ends them too. */
@@ -1010,6 +1022,7 @@ export class MobileSyncController {
               runtime: rt,
               motebitId: this.deps.getMotebitId(),
               identityPublicKey: this.deps.getPublicKey(),
+              checkReplay: (sig) => this.commandReplay.check(sig),
               commandKey: async () => {
                 const privHex = await this.deps.getKeyring().get("device_private_key");
                 if (privHex == null || privHex === "") return undefined;

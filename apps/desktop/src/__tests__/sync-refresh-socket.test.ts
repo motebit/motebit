@@ -693,4 +693,24 @@ describe("desktop answers sealed commands", () => {
     });
     ctrl.stopSync();
   });
+
+  it("the same sealed frame delivered twice: the second is refused as a replay", async () => {
+    const kp = await realKeys();
+    const { prepareAgentCommandRequest } = await import("@motebit/encryption");
+    const { ctrl } = await started();
+    const sock = openSockets()[0]!;
+    const req = await prepareAgentCommandRequest({
+      command: "state",
+      motebitId: "motebit-1",
+      identityPrivateKey: kp.privateKey,
+    });
+    sock.deliver({ type: "command_request", id: "replay-1", ...req.body });
+    expect(Object.keys((await answerFor("replay-1")) as object)).toEqual(["sealed"]);
+    sock.deliver({ type: "command_request", id: "replay-2", ...req.body });
+    expect(await answerFor("replay-2")).toEqual({
+      refused: "replay",
+      summary: "command_request rejected: replay",
+    });
+    ctrl.stopSync();
+  });
 });

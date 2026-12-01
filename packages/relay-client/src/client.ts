@@ -331,45 +331,50 @@ export class RelayClient {
       identityPrivateKey: opts.identityPrivateKey,
       now: this.now,
     });
-    const body = await this.requestJson("POST", path, {
-      // The envelope is the end-to-end AUTHORIZATION; the bearer is
-      // transport auth, and the route requires it — `/agents/*` is
-      // behind the agent auth middleware and this path is not in
-      // `PUBLIC_AGENT_ROUTES`, so without a token the request is
-      // rejected before the envelope is ever examined. The audience is
-      // the route's default for a path with no more specific one.
-      audience: "admin:query",
-      // Retry is off: these verbs mutate, and the envelope carries a
-      // freshness window a blind retry would race.
-      retry: false,
-      jsonBody: request.body,
-    });
-    let reply;
     try {
-      reply = await request.readReply(body);
-    } catch (err: unknown) {
-      // A sealed answer that does not open for this request, or a runtime
-      // verb answered in plaintext outside the closed refusal set: never
-      // shown as a result.
-      throw new RelayClientError(
-        "parse",
-        path,
-        `command response was not a sealed answer to this request: ${err instanceof Error ? err.message : String(err)}`,
-        { cause: err },
-      );
+      const body = await this.requestJson("POST", path, {
+        // The envelope is the end-to-end AUTHORIZATION; the bearer is
+        // transport auth, and the route requires it — `/agents/*` is
+        // behind the agent auth middleware and this path is not in
+        // `PUBLIC_AGENT_ROUTES`, so without a token the request is
+        // rejected before the envelope is ever examined. The audience is
+        // the route's default for a path with no more specific one.
+        audience: "admin:query",
+        // Retry is off: these verbs mutate, and the envelope carries a
+        // freshness window a blind retry would race.
+        retry: false,
+        jsonBody: request.body,
+      });
+      let reply;
+      try {
+        reply = await request.readReply(body);
+      } catch (err: unknown) {
+        // A sealed answer that does not open for this request, or a runtime
+        // verb answered in plaintext outside the closed refusal set: never
+        // shown as a result.
+        throw new RelayClientError(
+          "parse",
+          path,
+          `command response was not a sealed answer to this request: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
+      if (reply.kind === "refused") {
+        throw new RelayClientError("refused", path, reply.summary);
+      }
+      const result = reply.result;
+      if (
+        typeof result !== "object" ||
+        result === null ||
+        typeof (result as CommandResult).summary !== "string"
+      ) {
+        throw new RelayClientError("parse", path, "command response had no `summary`");
+      }
+      return result as CommandResult;
+    } finally {
+      // Zero the command-frame key on every path, a failed request included.
+      request.dispose();
     }
-    if (reply.kind === "refused") {
-      throw new RelayClientError("refused", path, reply.summary);
-    }
-    const result = reply.result;
-    if (
-      typeof result !== "object" ||
-      result === null ||
-      typeof (result as CommandResult).summary !== "string"
-    ) {
-      throw new RelayClientError("parse", path, "command response had no `summary`");
-    }
-    return result as CommandResult;
   }
 
   // ── Transport kernel ─────────────────────────────────────────────────

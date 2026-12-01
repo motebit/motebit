@@ -32,6 +32,7 @@ import {
   getOrPinRelayKey,
   sameRelay,
   answerAgentCommandFrame,
+  CommandReplayGuard,
   deriveCommandFrameKey,
   AGENT_COMMAND_SEALED_CAPABILITY,
   type AgentCommandFrame,
@@ -92,6 +93,17 @@ export interface SyncControllerDeps {
 }
 
 export class SyncController {
+  /**
+   * Remote commands are single-use on this surface: the replay guard
+   * every responder must hand `answerAgentCommandFrame`, keyed on the
+   * verified envelope's signature (a sealed envelope carries a fresh signed
+   * nonce, so each request's signature is unique). In memory, kept for twice
+   * the verifier's 300 s freshness window. Stated gap: a restart forgets
+   * it, so an envelope this process accepted can be replayed to it once
+   * after a restart while still fresh; the CLI's guard is durable and
+   * shared by `motebit run` and `motebit serve`, this one is not.
+   */
+  private readonly commandReplay = new CommandReplayGuard();
   private _syncStatusCallback: ((event: SyncStatusEvent) => void) | null = null;
   private _lastSyncStatus: SyncStatusEvent = {
     status: "disconnected",
@@ -520,6 +532,7 @@ export class SyncController {
             runtime: rt,
             motebitId: this.deps.getMotebitId(),
             identityPublicKey: keypair.publicKey,
+            checkReplay: (sig) => this.commandReplay.check(sig),
             commandKey: () => deriveCommandFrameKey(servingPrivKey),
           });
           this._wsAdapter?.sendRaw(

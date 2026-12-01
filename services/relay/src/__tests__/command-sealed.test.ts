@@ -173,6 +173,35 @@ describe("the relay accepts, verifies and forwards sealed_args", () => {
     expect(daemon.frames).toEqual([]);
   });
 
+  it("`args: null` beside sealed_args is absent — accepted, as the responder reads it", async () => {
+    const daemon = sealedPeer("daemon", ALL_PEER_CAPS);
+    connect(daemon);
+    const req = await prepareAgentCommandRequest({
+      command: "state",
+      motebitId: AGENT_ID,
+      identityPrivateKey: keys.privateKey,
+    });
+    const { status, text } = await post({ ...req.body, args: null });
+    expect(status, text).toBe(200);
+    expect(daemon.frames).toHaveLength(1);
+    expect((await req.readReply(JSON.parse(text))).kind).toBe("result");
+  });
+
+  it("any other non-null args beside sealed_args is rejected 400", async () => {
+    const daemon = sealedPeer("daemon", ALL_PEER_CAPS);
+    connect(daemon);
+    for (const args of [5, "", false, { x: 1 }]) {
+      const req = await prepareAgentCommandRequest({
+        command: "halt",
+        motebitId: AGENT_ID,
+        identityPrivateKey: keys.privateKey,
+      });
+      const { status } = await post({ ...req.body, args });
+      expect(status, JSON.stringify(args)).toBe(400);
+    }
+    expect(daemon.frames).toEqual([]);
+  });
+
   it("sealed_args swapped in transit is refused 401 (the digest is over {command, sealed_args})", async () => {
     const daemon = sealedPeer("daemon", ALL_PEER_CAPS);
     connect(daemon);

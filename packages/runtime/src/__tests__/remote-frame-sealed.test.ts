@@ -12,6 +12,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import {
   AGENT_COMMAND_REFUSALS,
+  agentCommandRefusal,
   generateKeypair,
   bytesToHex,
   signAgentCommandEnvelope,
@@ -25,7 +26,7 @@ import {
 
 const executed = vi.hoisted(() => ({
   calls: [] as Array<{ command: string; args: string | undefined }>,
-  behaviour: "ok" as "ok" | "throw",
+  behaviour: "ok" as "ok" | "throw" | "unsealable",
 }));
 vi.mock("../commands/index.js", () => ({
   executeRemoteCommand: (_rt: unknown, command: string, args?: string) => {
@@ -33,6 +34,8 @@ vi.mock("../commands/index.js", () => ({
     if (executed.behaviour === "throw") {
       return Promise.reject(new Error("Medical: SENTINEL-ERROR"));
     }
+    // A result JSON cannot carry: sealing it throws.
+    if (executed.behaviour === "unsealable") return Promise.resolve({ n: BigInt(1) });
     return Promise.resolve({ summary: `ran ${command} with Medical: ${args ?? "none"}` });
   },
 }));
@@ -59,6 +62,7 @@ function deps(over: Partial<Parameters<typeof answerAgentCommandFrame>[1]> = {})
     motebitId: AGENT,
     identityPublicKey: pubHex,
     commandKey: () => deriveCommandFrameKey(keys.privateKey),
+    checkReplay: () => ({ accepted: true }),
     ...over,
   };
 }
@@ -176,5 +180,57 @@ describe("answerAgentCommandFrame — refusals (the closed set)", () => {
       summary: AGENT_COMMAND_REFUSALS.envelope_invalid,
     });
     expect(executed.calls).toEqual([]);
+  });
+});
+
+describe("answerAgentCommandFrame — args beside sealed_args", () => {
+  it("`args: null` beside sealed_args is absent: the sealed command runs on its decrypted args", async () => {
+    const { frame, req } = await sealedFrame("forget", "SENTINEL-ARG");
+    const result = await answerAgentCommandFrame({ ...frame, args: null }, deps());
+    expect(executed.calls).toEqual([{ command: "forget", args: "SENTINEL-ARG" }]);
+    expect((await req.readReply(result)).kind).toBe("result");
+  });
+
+  it("any non-null args beside sealed_args is refused and not executed", async () => {
+    for (const args of [5, "", { x: 1 }]) {
+      const { frame } = await sealedFrame("halt");
+      const result = await answerAgentCommandFrame({ ...frame, args }, deps());
+      expect(result).toEqual(agentCommandRefusal("envelope_invalid"));
+    }
+    expect(executed.calls).toEqual([]);
+  });
+});
+
+describe("answerAgentCommandFrame — the command key is zeroed on every path", () => {
+  async function run(over: { behaviour?: typeof executed.behaviour; wrongKey?: boolean } = {}) {
+    executed.behaviour = over.behaviour ?? "ok";
+    const other = over.wrongKey ? await generateKeypair() : null;
+    const handed: Uint8Array[] = [];
+    const { frame } = await sealedFrame("state");
+    const result = await answerAgentCommandFrame(
+      frame,
+      deps({
+        commandKey: () => {
+          const k = deriveCommandFrameKey((other ?? keys).privateKey);
+          handed.push(k);
+          return k;
+        },
+      }),
+    );
+    expect(handed).toHaveLength(1);
+    expect(handed[0]!.every((b) => b === 0)).toBe(true);
+    return result;
+  }
+
+  it("after a sealed answer", async () => {
+    expect(Object.keys(await run())).toEqual(["sealed"]);
+  });
+
+  it("when sealed_args does not open", async () => {
+    expect(await run({ wrongKey: true })).toEqual(agentCommandRefusal("envelope_invalid"));
+  });
+
+  it("when sealing the answer throws", async () => {
+    expect(await run({ behaviour: "unsealable" })).toEqual(agentCommandRefusal("envelope_invalid"));
   });
 });

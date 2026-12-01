@@ -208,4 +208,21 @@ describe("mobile answers sealed commands", () => {
     });
     ctrl.stopSync();
   });
+
+  it("the same sealed frame delivered twice: the second is refused as a replay", async () => {
+    const { ctrl, sock } = await connected();
+    const req = await prepareAgentCommandRequest({
+      command: "state",
+      motebitId: MID,
+      identityPrivateKey: keys.privateKey,
+    });
+    sock.deliver({ type: "command_request", id: "replay-m1", ...req.body });
+    expect(Object.keys((await answerFor(sock, "replay-m1")) as object)).toEqual(["sealed"]);
+    sock.deliver({ type: "command_request", id: "replay-m2", ...req.body });
+    expect(await answerFor(sock, "replay-m2")).toEqual({
+      refused: "replay",
+      summary: "command_request rejected: replay",
+    });
+    ctrl.stopSync();
+  });
 });

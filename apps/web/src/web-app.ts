@@ -8,6 +8,7 @@ import {
   getOrPinRelayKey,
   sameRelay,
   answerAgentCommandFrame,
+  CommandReplayGuard,
   deriveCommandFrameKey,
   AGENT_COMMAND_SEALED_CAPABILITY,
   type AgentCommandFrame,
@@ -191,6 +192,17 @@ export type WebSyncStatus =
   "offline" | "connecting" | "connected" | "syncing" | "error" | "disconnected";
 
 export class UnbootedWebApp {
+  /**
+   * Remote commands are single-use on this surface: the replay guard
+   * every responder must hand `answerAgentCommandFrame`, keyed on the
+   * verified envelope's signature (a sealed envelope carries a fresh signed
+   * nonce, so each request's signature is unique). In memory, kept for twice
+   * the verifier's 300 s freshness window. Stated gap: a restart forgets
+   * it, so an envelope this process accepted can be replayed to it once
+   * after a restart while still fresh; the CLI's guard is durable and
+   * shared by `motebit run` and `motebit serve`, this one is not.
+   */
+  private readonly commandReplay = new CommandReplayGuard();
   private renderer = new ThreeJSAdapter();
   private cursorPresence = new CursorPresence();
   protected runtime: MotebitRuntime | null = null;
@@ -3987,6 +3999,7 @@ export class UnbootedWebApp {
             runtime,
             motebitId: runtime.motebitId,
             identityPublicKey: this._publicKeyHex,
+            checkReplay: (sig) => this.commandReplay.check(sig),
             commandKey: async () => {
               const privHex = await this.keyStore.loadPrivateKey();
               if (!privHex) return undefined;

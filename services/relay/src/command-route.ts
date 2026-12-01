@@ -360,7 +360,10 @@ export function registerCommandRoutes(deps: CommandRouteDeps): CommandRoutesHand
       throw new HTTPException(400, { message: "'sealed_args' must be a string" });
     }
     const sealedArgs = body.sealed_args;
-    if (sealedArgs !== undefined && body.args !== undefined) {
+    // `args: null` is absent (the payload normalizes absent args to null),
+    // exactly as the responder reads it; any other `args` beside
+    // `sealed_args` is refused.
+    if (sealedArgs !== undefined && body.args !== undefined && body.args !== null) {
       throw new HTTPException(400, {
         message: "A command carries exactly one of 'args' and 'sealed_args'",
       });

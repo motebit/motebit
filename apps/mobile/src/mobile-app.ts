@@ -1690,81 +1690,86 @@ export class MobileApp {
     // The audience must be the route's (`admin:query`) — the default
     // `sync` audience is rejected by exact-match verification, which
     // looks identical to a refused command.
-    const token = await this.createSyncToken("admin:query");
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-    const res = await fetch(`${syncUrl}/api/v1/agents/${this.motebitId}/command`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(request.body),
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      if (res.status === 401) {
-        // Two different rejections land here: the transport token, and
-        // the command envelope. Naming only one of them would be a
-        // confident wrong diagnosis — the earlier version blamed the
-        // device key for what was an audience mismatch. Carry the
-        // relay's own reason and offer the key as a possibility.
+    try {
+      const token = await this.createSyncToken("admin:query");
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const res = await fetch(`${syncUrl}/api/v1/agents/${this.motebitId}/command`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(request.body),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        if (res.status === 401) {
+          // Two different rejections land here: the transport token, and
+          // the command envelope. Naming only one of them would be a
+          // confident wrong diagnosis — the earlier version blamed the
+          // device key for what was an audience mismatch. Carry the
+          // relay's own reason and offer the key as a possibility.
+          throw new Error(
+            `The relay rejected this command: ${text || "unauthorized"}. ` +
+              "If it names the envelope, this device's key is not the motebit's identity key — " +
+              "re-pair with key transfer from the device that holds the identity.",
+          );
+        }
+        if (res.status === 404 || res.status === 503) {
+          // Not delivered is not stopped. Say which one happened — and
+          // carry the relay's own reason, because "not connected" is only
+          // one of them. The relay also refuses when several surfaces
+          // could answer and it cannot tell which is the daemon, and that
+          // refusal names the fix. Overwriting it with "not connected"
+          // was a confident wrong diagnosis that threw away the only
+          // actionable sentence.
+          const reason = MobileApp.extractRelayReason(text);
+          throw new Error(
+            reason !== ""
+              ? `Nothing was delivered (${res.status}), so nothing has been stopped or decided. ${reason}`
+              : `The runtime is not connected, so nothing was delivered (${res.status}). Nothing has been stopped or decided.`,
+          );
+        }
+        if (res.status === 504) {
+          // The opposite case, and the one that reads worst when it falls
+          // through to a raw status line: 504 means the relay DID deliver
+          // and the runtime did not answer in time. A person told only
+          // "504" cannot tell that from "not delivered", and would send a
+          // stop a second time believing the first did not land.
+          throw new Error(
+            "Delivered, but the runtime did not answer in time. It may have stopped — check with /halted before sending it again.",
+          );
+        }
+        throw new Error(`${res.status}: ${text}`);
+      }
+      // Validated, not trusted. `executeCommand` returns null for any
+      // verb it does not know, the daemon serializes that as
+      // `result: null`, and the relay passes it through as a 200. Casting
+      // it meant the caller dereferenced null and the person saw a raw
+      // TypeError instead of being told the runtime did not recognise the
+      // command. That skew is exactly what the relay's compatibility
+      // fallback exists to tolerate, so it is reachable. `RelayClient`
+      // already guards the same case on the desktop path.
+      // An expected-sealed verb answered in plaintext is an error, never a
+      // result; a refusal from the closed set is shown as the refusal this
+      // phone holds the text for, never as text that arrived.
+      const reply = await request.readReply((await res.json()) as unknown);
+      if (reply.kind === "refused") {
+        throw new Error(reply.summary);
+      }
+      const body = reply.result;
+      if (
+        body == null ||
+        typeof body !== "object" ||
+        typeof (body as { summary?: unknown }).summary !== "string"
+      ) {
         throw new Error(
-          `The relay rejected this command: ${text || "unauthorized"}. ` +
-            "If it names the envelope, this device's key is not the motebit's identity key — " +
-            "re-pair with key transfer from the device that holds the identity.",
+          `The runtime did not recognise "${command}" — it answered without a result. This phone may be newer than the runtime; update it (npm i -g motebit@latest) and try again.`,
         );
       }
-      if (res.status === 404 || res.status === 503) {
-        // Not delivered is not stopped. Say which one happened — and
-        // carry the relay's own reason, because "not connected" is only
-        // one of them. The relay also refuses when several surfaces
-        // could answer and it cannot tell which is the daemon, and that
-        // refusal names the fix. Overwriting it with "not connected"
-        // was a confident wrong diagnosis that threw away the only
-        // actionable sentence.
-        const reason = MobileApp.extractRelayReason(text);
-        throw new Error(
-          reason !== ""
-            ? `Nothing was delivered (${res.status}), so nothing has been stopped or decided. ${reason}`
-            : `The runtime is not connected, so nothing was delivered (${res.status}). Nothing has been stopped or decided.`,
-        );
-      }
-      if (res.status === 504) {
-        // The opposite case, and the one that reads worst when it falls
-        // through to a raw status line: 504 means the relay DID deliver
-        // and the runtime did not answer in time. A person told only
-        // "504" cannot tell that from "not delivered", and would send a
-        // stop a second time believing the first did not land.
-        throw new Error(
-          "Delivered, but the runtime did not answer in time. It may have stopped — check with /halted before sending it again.",
-        );
-      }
-      throw new Error(`${res.status}: ${text}`);
+      return body as CommandResult;
+    } finally {
+      // Zero the command-frame key on every path, an undelivered command included.
+      request.dispose();
     }
-    // Validated, not trusted. `executeCommand` returns null for any
-    // verb it does not know, the daemon serializes that as
-    // `result: null`, and the relay passes it through as a 200. Casting
-    // it meant the caller dereferenced null and the person saw a raw
-    // TypeError instead of being told the runtime did not recognise the
-    // command. That skew is exactly what the relay's compatibility
-    // fallback exists to tolerate, so it is reachable. `RelayClient`
-    // already guards the same case on the desktop path.
-    // An expected-sealed verb answered in plaintext is an error, never a
-    // result; a refusal from the closed set is shown as the refusal this
-    // phone holds the text for, never as text that arrived.
-    const reply = await request.readReply((await res.json()) as unknown);
-    if (reply.kind === "refused") {
-      throw new Error(reply.summary);
-    }
-    const body = reply.result;
-    if (
-      body == null ||
-      typeof body !== "object" ||
-      typeof (body as { summary?: unknown }).summary !== "string"
-    ) {
-      throw new Error(
-        `The runtime did not recognise "${command}" — it answered without a result. This phone may be newer than the runtime; update it (npm i -g motebit@latest) and try again.`,
-      );
-    }
-    return body as CommandResult;
   }
 
   subscribe(fn: (state: MotebitState) => void): () => void {
