@@ -23,7 +23,7 @@
  *     that shape: the nearest enclosing declaration wins, a parameter / loop
  *     variable / `let` of that name makes it unresolvable (never an unrelated
  *     same-name object elsewhere), and an import resolves only into the module
- *     it names; a mutation of the const's `outbound` makes it unknown.
+ *     it names; a mutation of the const's `outbound` (from any module) makes it unknown.
  * Anything else fails unless on {@link DYNAMIC_ALLOWLIST} with a reason.
  *
  * An ALIAS SITE — a `register` / `registerRelayBound` / `replace` member
@@ -37,7 +37,8 @@
  * definition's own module, the handler argument (inline closure or call, its
  * argument closures included), and one hop — the named handler / factory it
  * names or calls, resolved like a definition — and that function's module.
- * It flags `invoke(`, `fetch(` / `fetchPublic(`, `callTool(`, `new
+ * It flags `invoke(` (also under a renamed import, and as a member call
+ * `x.invoke(` — label `.invoke(`), `fetch(` / `fetchPublic(`, `callTool(`, `new
  * WebSocket/EventSource/XMLHttpRequest/Client(`, `http(s).request/get(`, and
  * imports of child_process / net / tls / dgram / http(s) / undici / the
  * Anthropic and OpenAI SDKs / the MCP client. A hit requires `outbound: true`
@@ -45,7 +46,12 @@
  * CONSTRUCT) — allowlisting `invoke(` never exempts `fetch(`. It is a
  * TRIPWIRE, not proof. Named misses: an indirect `invoke` command name, MCP
  * handlers reached through `adapter.executeTool`, closures injected across
- * packages, transitive imports, indirect globals, daemon `--tools` / user code.
+ * packages, transitive imports, indirect globals, daemon `--tools` / user code,
+ * a handler from a property-call factory (`helpers.mk()`: its argument
+ * closures are scanned, its body is not), and a definition mutated through a
+ * local alias or a re-export. Mutation of a definition const is detected in
+ * its own module, in every module importing it by name, and through a
+ * namespace member (`ns.def.outbound = …`, conservatively by name).
  *
  *   tsx scripts/check-tool-outbound.ts
  */
@@ -404,8 +410,16 @@ function analyze(fileMap: ReadonlyMap<string, string>, cfg: Config): Analysis {
     return found.length === 1 ? found[0]! : { kind: "unresolved" };
   };
 
-  /** `name.outbound = …`, `name["outbound"] = …`, `Object.assign(name, …)` anywhere in the module. */
-  const mutated = (mod: Module, name: string): boolean => {
+  /**
+   * `name.outbound = …`, `name["outbound"] = …`, `Object.assign(name, …)`
+   * anywhere in the module (any member of `name`, conservatively). With
+   * `viaMember`, also `<x>.name.… = …` / `Object.assign(<x>.name, …)` — a
+   * namespace import (`ns.def.outbound = true`) reaching the declaration.
+   */
+  const mutated = (mod: Module, name: string, viaMember = false): boolean => {
+    const names = (e: ts.Expression): boolean =>
+      (ts.isIdentifier(e) && e.text === name) ||
+      (viaMember && ts.isPropertyAccessExpression(e) && e.name.text === name);
     let hit = false;
     const visit = (n: ts.Node): void => {
       if (
@@ -416,8 +430,7 @@ function analyze(fileMap: ReadonlyMap<string, string>, cfg: Config): Analysis {
         const l = n.left;
         if (
           (ts.isPropertyAccessExpression(l) || ts.isElementAccessExpression(l)) &&
-          ts.isIdentifier(l.expression) &&
-          l.expression.text === name
+          names(l.expression)
         ) {
           hit = true;
         }
@@ -426,8 +439,7 @@ function analyze(fileMap: ReadonlyMap<string, string>, cfg: Config): Analysis {
         ts.isCallExpression(n) &&
         n.expression.getText(mod.sf) === "Object.assign" &&
         n.arguments[0] != null &&
-        ts.isIdentifier(n.arguments[0]) &&
-        n.arguments[0].text === name
+        names(n.arguments[0])
       ) {
         hit = true;
       }
@@ -435,6 +447,25 @@ function analyze(fileMap: ReadonlyMap<string, string>, cfg: Config): Analysis {
     };
     visit(mod.sf);
     return hit;
+  };
+
+  /**
+   * A mutation of the declaration `declName` of module `defFile` from ANY
+   * module: the defining module itself, every module that imports it by name
+   * (under its local alias), and — conservatively, without resolving the
+   * namespace — any `<x>.declName.… =` member write in another module.
+   */
+  const mutatedAnywhere = (defFile: string, declName: string): boolean => {
+    if (mutated(modules.get(defFile)!, declName)) return true;
+    for (const m of modules.values()) {
+      if (m.rel === defFile) continue;
+      if (mutated(m, declName, true)) return true;
+      for (const [local, imp] of m.imports) {
+        if (imp.name !== declName) continue;
+        if (moduleTargets(m.rel, imp.spec).includes(defFile) && mutated(m, local)) return true;
+      }
+    }
+    return false;
   };
 
   const out: Analysis = {
@@ -552,8 +583,11 @@ function analyze(fileMap: ReadonlyMap<string, string>, cfg: Config): Analysis {
               if (r.kind !== "object") value = "unresolved";
               else {
                 defFile = r.file;
-                const defMod = modules.get(r.file)!;
-                value = mutated(defMod, arg0.text) ? "overridden" : outboundOf(r.node);
+                // The declared name: the import's imported name when the
+                // definition lives in another module, else the local name.
+                const declName =
+                  r.file === mod.rel ? arg0.text : (mod.imports.get(arg0.text)?.name ?? arg0.text);
+                value = mutatedAnywhere(r.file, declName) ? "overridden" : outboundOf(r.node);
               }
             } else value = "unresolved";
 
@@ -633,6 +667,18 @@ const CONSTRUCTORS = new Set(["WebSocket", "EventSource", "XMLHttpRequest", "Cli
 /** Network-shaped constructs under `node`, as short labels. */
 function networkHits(sf: ts.SourceFile, node: ts.Node): string[] {
   const hits = new Set<string>();
+  // A renamed import of a flagged callee (`import { invoke as tauriInvoke }`)
+  // is the same construct under another local name: label it by the
+  // imported name, so the allowlist key does not change with the rename.
+  const renamed = new Map<string, string>();
+  for (const st of sf.statements) {
+    const nb = ts.isImportDeclaration(st) ? st.importClause?.namedBindings : undefined;
+    if (nb == null || !ts.isNamedImports(nb)) continue;
+    for (const el of nb.elements) {
+      const imported = (el.propertyName ?? el.name).text;
+      if (CALLEES.has(imported) && el.name.text !== imported) renamed.set(el.name.text, imported);
+    }
+  }
   const visit = (n: ts.Node): void => {
     if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
       if (n.importClause?.isTypeOnly !== true && NETWORK_MODULE.test(n.moduleSpecifier.text)) {
@@ -651,10 +697,14 @@ function networkHits(sf: ts.SourceFile, node: ts.Node): string[] {
         hits.add(`import("${arg0.text}")`);
       } else if (ts.isIdentifier(callee) && CALLEES.has(callee.text)) {
         hits.add(`${callee.text}(`);
+      } else if (ts.isIdentifier(callee) && renamed.has(callee.text)) {
+        hits.add(`${renamed.get(callee.text)!}(`);
       } else if (ts.isPropertyAccessExpression(callee)) {
         const name = callee.name.text;
         const recv = callee.expression.getText(sf);
-        if (name === "fetch" || name === "callTool") hits.add(`.${name}(`);
+        // A member call (`x.invoke(`, `this.invoke(`, `tauri.invoke(`) is
+        // the same IPC/network construct as the bare call.
+        if (name === "fetch" || name === "callTool" || name === "invoke") hits.add(`.${name}(`);
         else if ((recv === "http" || recv === "https") && (name === "request" || name === "get")) {
           hits.add(`${recv}.${name}(`);
         }
@@ -731,6 +781,47 @@ const SELF_TESTS: ReadonlyArray<{
       a.tripHits.length === 1 &&
       a.tripHits[0]!.hits.includes("fetch(") &&
       !a.tripHits[0]!.hits.includes("invoke("),
+  },
+  // A member call is the same construct as the bare call, whatever the receiver.
+  ...["x", "this", "deps", "tauri"].map((recv) => ({
+    name: `tripwire: a member call ${recv}.invoke( in an outbound: false handler is a hit`,
+    files: {
+      "packages/x/src/a.ts": `reg.register({ name: "t", description: "d", inputSchema: {}, outbound: false }, async function () { await ${recv}.invoke("cmd"); return { ok: true }; });`,
+    },
+    expect: (a: Analysis) => a.tripHits.length === 1 && a.tripHits[0]!.hits.includes(".invoke("),
+  })),
+  {
+    name: "tripwire: a renamed import (invoke as tauriInvoke) is labelled invoke(",
+    files: {
+      "apps/d/src/a.ts": `import { invoke as tauriInvoke } from "@tauri-apps/api/core";\nreg.register({ name: "t", description: "d", inputSchema: {}, outbound: false }, async () => { await tauriInvoke("cmd"); return { ok: true }; });`,
+    },
+    expect: (a) => a.tripHits.length === 1 && a.tripHits[0]!.hits.includes("invoke("),
+  },
+  {
+    name: "cross-module: an importing module that mutates the definition's outbound overrides it",
+    files: {
+      "packages/x/src/defs.ts": `export const def = { name: "t", description: "d", inputSchema: {}, outbound: false };`,
+      "packages/x/src/flip.ts": `import { def as d } from "./defs.js";\nd.outbound = true;`,
+      "packages/x/src/reg.ts": `import { def } from "./defs.js";\nreg.register(def, async () => ({ ok: true }));`,
+    },
+    expect: (a) => a.missing.length === 1 && a.declaredFalse === 0,
+  },
+  {
+    name: "cross-module: a namespace-import mutation (ns.def.outbound = …) overrides it",
+    files: {
+      "packages/x/src/defs.ts": `export const def = { name: "t", description: "d", inputSchema: {}, outbound: false };`,
+      "packages/x/src/flip.ts": `import * as ns from "./defs.js";\nns.def.outbound = true;`,
+      "packages/x/src/reg.ts": `import { def } from "./defs.js";\nreg.register(def, async () => ({ ok: true }));`,
+    },
+    expect: (a) => a.missing.length === 1 && a.declaredFalse === 0,
+  },
+  {
+    name: "cross-module: a registration under a renamed import still sees the declaration's mutation",
+    files: {
+      "packages/x/src/defs.ts": `export const def = { name: "t", description: "d", inputSchema: {}, outbound: false };\ndef.outbound = true;`,
+      "packages/x/src/reg.ts": `import { def as d } from "./defs.js";\nreg.register(d, async () => ({ ok: true }));`,
+    },
+    expect: (a) => a.missing.length === 1 && a.declaredFalse === 0,
   },
 ];
 
@@ -865,7 +956,7 @@ export function checkToolOutbound(): { failures: string[]; summary: string } {
     `check-tool-outbound: ${SELF_TESTS.length} self-test(s) passed; ${a.files} source file(s) scanned; ${a.sites} tool registration site(s) in ${a.siteFiles} file(s): ${a.declaredTrue} declare outbound: true, ${a.declaredFalse} declare outbound: false, ${a.dynamic} dynamic (allowlisted with reasons); ${a.aliases} registry-method alias(es), all allowlisted. ` +
     `Tripwire examined ${a.tripScanned} outbound: false registration(s), ${a.tripAllowed} allowlisted (file, argument, construct) hit(s). ` +
     `Aperture: the definition's own module, the handler argument (inline closure or call), and one hop — the named handler/factory and its module. ` +
-    `Named misses: an indirect invoke command name, MCP handlers via adapter.executeTool, cross-package injected closures, transitive imports, indirect globals, daemon --tools / user code. A tripwire, not proof.`;
+    `Named misses: an indirect invoke command name, MCP handlers via adapter.executeTool, cross-package injected closures, transitive imports, indirect globals, daemon --tools / user code, a handler built by a property-call factory (\`helpers.mk()\` — only its argument closures are scanned, not the factory body), \`invoke\` handed through a local variable or parameter of another name (\`const f = invoke\`), and a definition mutated through a local alias or a re-export (direct, named-import and namespace-member mutations are detected). A tripwire, not proof.`;
   return { failures, summary };
 }
 

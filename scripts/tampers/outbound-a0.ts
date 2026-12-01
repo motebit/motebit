@@ -591,12 +591,74 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: GATE_SRC,
-        from: '          (ts.isPropertyAccessExpression(p) &&\n            p.expression === n &&\n            ["bind", "call", "apply"].includes(p.name.text)) ||\n',
-        to: "",
+        // Keep the disjunct (and its narrowing of `p`) so the file still
+        // type-checks; only the method list stops matching.
+        from: '            ["bind", "call", "apply"].includes(p.name.text)) ||\n',
+        to: '            ["__none__"].includes(p.name.text)) ||\n',
       },
     ],
     command: GATE,
     redMarker: ".bind alias of register is an alias site",
+  },
+  {
+    name: "gate self-test: a member call x.invoke( is no longer a tripwire hit",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: 'if (name === "fetch" || name === "callTool" || name === "invoke") hits.add(`.${name}(`);',
+        to: 'if (name === "fetch" || name === "callTool") hits.add(`.${name}(`);',
+      },
+    ],
+    command: GATE,
+    redMarker: "tripwire: a member call tauri.invoke(",
+  },
+  {
+    name: "gate self-test: a renamed import of invoke is no longer a tripwire hit",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: "if (CALLEES.has(imported) && el.name.text !== imported) renamed.set(el.name.text, imported);",
+        to: "if (CALLEES.has(imported) && el.name.text !== imported && Date.now() < 0) renamed.set(el.name.text, imported);",
+      },
+    ],
+    command: GATE,
+    redMarker: "a renamed import (invoke as tauriInvoke)",
+  },
+  {
+    name: "gate self-test: a renamed-import mutation in another module no longer overrides",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: "if (moduleTargets(m.rel, imp.spec).includes(defFile) && mutated(m, local)) return true;",
+        to: "if (moduleTargets(m.rel, imp.spec).includes(defFile) && mutated(m, local) && Date.now() < 0) return true;",
+      },
+    ],
+    command: GATE,
+    redMarker: "cross-module: an importing module that mutates",
+  },
+  {
+    name: "gate self-test: a namespace-member mutation no longer overrides",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: "(viaMember && ts.isPropertyAccessExpression(e) && e.name.text === name);",
+        to: "(viaMember && ts.isPropertyAccessExpression(e) && e.name.text === name && Date.now() < 0);",
+      },
+    ],
+    command: GATE,
+    redMarker: "cross-module: a namespace-import mutation",
+  },
+  {
+    name: "gate self-test: mutation looked up under the local (renamed) import name",
+    edits: [
+      {
+        file: GATE_SRC,
+        from: "value = mutatedAnywhere(r.file, declName)",
+        to: "value = mutatedAnywhere(r.file, arg0.text)",
+      },
+    ],
+    command: GATE,
+    redMarker: "cross-module: a registration under a renamed import",
   },
   {
     name: "gate self-test: a spread after outbound no longer overrides it",
