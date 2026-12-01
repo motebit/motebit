@@ -13,6 +13,7 @@ export interface WriteFileConfig {
 
 /** @internal */
 export const writeFileDefinition: ToolDefinition = {
+  outbound: false,
   name: "write_file",
   // Owner interior (writes this machine's filesystem): never served to another
   // principal, never offered to a foreign principal's turn (#880).

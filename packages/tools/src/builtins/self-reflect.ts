@@ -2,6 +2,7 @@ import type { ToolDefinition, ToolHandler } from "@motebit/sdk";
 
 /** @internal */
 export const selfReflectDefinition: ToolDefinition = {
+  outbound: false,
   name: "self_reflect",
   // Owner interior (reads and reflects on the owner's interior): never served to another
   // principal, never offered to a foreign principal's turn (#880).

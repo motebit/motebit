@@ -376,7 +376,17 @@ export async function resolveAttachedAct(
             "requires human approval — the attached read/act surface carries no approval channel; approve via a chat-connected surface",
         };
       }
-      return runtime.getToolRegistry().execute(name, args);
+      // Whose call this is rides the frame (the serving frontend's
+      // `servedPrincipal`): only an explicit `principal: "owner"` executes as
+      // the owner — absent or anything else is FOREIGN (fail closed), so a
+      // refusal the registry's hooks return to it is content-free (#943).
+      return runtime
+        .getToolRegistry()
+        .execute(
+          name,
+          args,
+          runtime.servedToolCall(params["principal"] === "owner" ? "owner" : "other"),
+        );
     }
     case "memory_store": {
       const content = reqString(kind, params, "content");

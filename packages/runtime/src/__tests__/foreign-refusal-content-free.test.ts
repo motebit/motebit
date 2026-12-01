@@ -146,15 +146,16 @@ describe("#943 — a foreign principal's refusal is content-free", () => {
       async () => ({ ok: true, data: "sent" }),
     );
     // The registry the runtime hands a FOREIGN turn's loop (#943 round 9).
-    const foreignErr = await foreignTurnTools(r)
-      .execute("zz943_outbound", {})
-      .catch((e: unknown) => e);
-    expect(foreignErr).toBeInstanceOf(ForeignTurnRefusedError);
-    expect((foreignErr as Error).message).toBe(FOREIGN_REFUSAL_MESSAGE);
+    // A0: the refusal is the registry hook's, RETURNED (never thrown) —
+    // content-free for the foreign call.
+    const foreignRes = await foreignTurnTools(r).execute("zz943_outbound", {});
+    expect(foreignRes).toEqual({ ok: false, error: FOREIGN_REFUSAL_MESSAGE });
+    expect(JSON.stringify(foreignRes)).not.toMatch(TIER_WORDS);
     // The owner's own call through the same shared registry stays descriptive.
     const loopTools = (r as unknown as { loopDeps: { tools: ToolRegistry } }).loopDeps.tools;
-    const ownerErr = await loopTools.execute("zz943_outbound", {}).catch((e: unknown) => e);
-    expect(ownerErr).toBeInstanceOf(SovereignTierRequiredError);
+    const ownerRes = await loopTools.execute("zz943_outbound", {});
+    expect(ownerRes.ok).toBe(false);
+    expect(ownerRes.error).toMatch(/secret/);
   });
 
   it("the owner's own turn keeps the descriptive error (no regression)", async () => {

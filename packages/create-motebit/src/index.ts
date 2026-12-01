@@ -493,6 +493,9 @@ const tools: ToolEntry[] = [
     definition: {
       name: "fetch_url",
       description: "Fetch a URL and return its text content.",
+      // Sends bytes off this device: refused while the session is medical,
+      // financial or secret. Declare outbound on every tool you add.
+      outbound: true,
       inputSchema: {
         type: "object",
         properties: {
@@ -521,6 +524,7 @@ const tools: ToolEntry[] = [
     definition: {
       name: "echo",
       description: "Echo the input text back. Useful for verifying the agent loop works.",
+      outbound: false,
       inputSchema: {
         type: "object",
         properties: {

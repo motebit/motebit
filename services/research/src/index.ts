@@ -34,6 +34,7 @@ function log(msg: string): void {
 // --- Tool definition ---
 
 const researchDefinition: ToolDefinition = {
+  outbound: true,
   name: "research",
   description:
     "Investigate a question via motebit web-search + read-url, return a synthesized report with a cryptographic citation chain (delegation_receipts)",

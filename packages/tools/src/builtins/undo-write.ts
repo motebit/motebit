@@ -6,6 +6,7 @@ import { backupExisting } from "./write-file.js";
 
 /** @internal */
 export const undoWriteDefinition: ToolDefinition = {
+  outbound: false,
   name: "undo_write",
   // Owner interior (rewrites this machine's files from local backups): never served to another
   // principal, never offered to a foreign principal's turn (#880).

@@ -1312,10 +1312,10 @@ export async function handleServe(config: CliConfig): Promise<void> {
 
     listTools: () => runtime.getToolRegistry().list(),
     filterTools: (tools) => runtime.policy.filterTools(tools),
-    // The caller in every policy question, and `motebit_query` as a foreign
-    // turn (#880) — serve-deps.ts, locked by serve-deps.test.ts.
+    // The caller in every policy question, execution under the request's
+    // served principal (A0), and `motebit_query` as a foreign turn (#880) —
+    // serve-deps.ts, locked by serve-deps.test.ts.
     ...servePrincipalDeps(runtime),
-    executeTool: (name, args) => runtime.getToolRegistry().execute(name, args),
 
     getState: () => runtime.getState() as unknown as Record<string, unknown>,
 

@@ -278,6 +278,7 @@ export function registerComputerTool(
   // stamping" — landed as v1.1 of the virtual_browser arc.
   const computerDefinitionForDesktop = {
     ...computerDefinition,
+    outbound: true,
     embodimentMode: "desktop_drive",
   };
   registry.register(

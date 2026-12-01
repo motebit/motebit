@@ -1073,19 +1073,23 @@ export interface ToolDefinition {
    * cross-motebit delegation). Independent of `riskHint` (which
    * captures local risk: file overwrite, irreversible side effect).
    *
-   * Consumed by the runtime's sensitivity-routing gate: an outbound
-   * tool refuses to execute when session sensitivity is
-   * medical/financial/secret AND the configured provider is not
-   * sovereign — the same fail-closed contract that gates AI provider
-   * calls (CLAUDE.md privacy doctrine: "Medical/financial/secret never
-   * reach external AI"; the principle generalizes to any outbound
-   * surface). Default `false`/absent ≡ local — matches the
-   * pre-existing builtin set (read_file, recall_memories, current_time).
+   * Consumed by the runtime's outbound-sensitivity refusal: a tool whose
+   * `outbound` is not `false` refuses to execute while the effective
+   * session sensitivity is medical/financial/secret, WHATEVER the
+   * provider (on-device inference does not make a network tool
+   * private). Only an explicit `false` declares a tool local; ABSENT
+   * counts as outbound (fail closed), so an undeclared tool is refused
+   * while elevated. The field stays optional for compatibility; making
+   * it required is a deferred major. `false` is a claim the runtime
+   * trusts — it is not verified.
    *
-   * Tools added through `@motebit/mcp-client` always set this to
-   * `true` (MCP tools execute against a remote server by definition).
-   * See `check-tool-modes` for the cost-tier sibling and
-   * `check-sensitivity-routing` for the outbound enforcement gate.
+   * External tools — owner-connected and MCP tools, stdio included —
+   * are forced to `true` by the runtime registry when they are
+   * registered (`registerExternalTools`), whatever the definition
+   * carries: a surface that rebuilds an MCP definition and drops the
+   * field, or a source that declares `false`, is still outbound. See
+   * `check-tool-outbound` (explicit declaration at every in-repo
+   * registration) and `check-sensitivity-routing` (the enforcement).
    */
   outbound?: boolean;
   /**

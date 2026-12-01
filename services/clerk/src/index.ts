@@ -37,6 +37,7 @@ function log(msg: string): void {
 }
 
 const executeDefinition: ToolDefinition = {
+  outbound: true,
   name: "execute_delegation",
   description:
     "Execute a paid sub-delegation to a worker under the Clerk's signed standing grant, within its self-imposed spend ceiling. Returns a signed receipt; an over-ceiling or out-of-scope spend is refused with a signed denial (no payment). Enforcement is the runtime's granted-spend AND (verify ∧ scope ∧ meter), not this tool.",

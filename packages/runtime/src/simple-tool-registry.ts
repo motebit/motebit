@@ -26,6 +26,16 @@ export type CallAwareToolHandler = (
   call: ToolCall,
 ) => Promise<ToolResult>;
 
+/**
+ * The outbound-sensitivity guard (increment A0): given a tool's definition
+ * and THIS call, returns the runtime-marked refusal when the call must not
+ * run (`outbound-sensitivity.ts`), or null. Never throws.
+ */
+export type SensitivityToolGuard = (
+  definition: ToolDefinition,
+  call: ToolCall,
+) => ToolResult | null;
+
 export class SimpleToolRegistry implements ToolRegistry {
   // ECMAScript-private: the handlers are reachable only through `execute`,
   // never by reading the map (`registry["tools"]` is undefined at runtime).
@@ -40,6 +50,12 @@ export class SimpleToolRegistry implements ToolRegistry {
    * in-memory registry (tests, services' own fixed tools).
    */
   #moneyGuard: MoneyCapabilityGuard | null = null;
+  /**
+   * The outbound-sensitivity guard (installed once, by the runtime that owns
+   * this registry). Runs BEFORE the money guard, so a refused money call
+   * consumes no capability.
+   */
+  #sensitivityGuard: SensitivityToolGuard | null = null;
   /**
    * #943: where a hire's receipt goes. The ONE place a tool result's carried
    * `delegation_receipt` is taken off and recorded — for the destination the
@@ -66,6 +82,15 @@ export class SimpleToolRegistry implements ToolRegistry {
   installMoneyGuard(guard: MoneyCapabilityGuard): void {
     if (this.#moneyGuard != null) throw new Error("money guard already installed");
     this.#moneyGuard = guard;
+  }
+
+  /**
+   * Install the outbound-sensitivity guard. Once only — a second install
+   * throws, so code holding the registry can neither remove nor replace it.
+   */
+  installSensitivityGuard(guard: SensitivityToolGuard): void {
+    if (this.#sensitivityGuard != null) throw new Error("sensitivity guard already installed");
+    this.#sensitivityGuard = guard;
   }
 
   register(tool: ToolDefinition, handler: ToolHandler): void {
@@ -130,6 +155,11 @@ export class SimpleToolRegistry implements ToolRegistry {
   ): Promise<ToolResult> {
     const entry = this.#tools.get(name);
     if (!entry) return { ok: false, error: `Unknown tool: ${name}` };
+    // The outbound-sensitivity check, before anything else can act on the
+    // call (the money guard's consume included): however this method was
+    // reached, an outbound tool does not run while the session is elevated.
+    const refused = this.#sensitivityGuard?.(entry.definition, call) ?? null;
+    if (refused != null) return refused;
     // The runtime capability check: however this method was reached (alias,
     // wrapper, structural interface, bind/call/apply, callback, a registry
     // that merged this one), a money tool's handler runs only under a

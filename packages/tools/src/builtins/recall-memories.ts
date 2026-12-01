@@ -33,6 +33,7 @@ export interface RecallMemoriesResult {
 
 /** @internal */
 export const recallMemoriesDefinition: ToolDefinition = {
+  outbound: false,
   name: "recall_memories",
   // Owner interior (reads the owner's memory graph; remote callers get the capped motebit_recall): never served to another
   // principal, never offered to a foreign principal's turn (#880).

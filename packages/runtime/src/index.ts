@@ -257,6 +257,8 @@ export type { McpServerConfig } from "./runtime-config.js";
 // `SimpleToolRegistry` lives in `./simple-tool-registry.js`. Re-exported so
 // runtime consumers (desktop MCP manager, tests) keep a single import site.
 export { SimpleToolRegistry } from "./simple-tool-registry.js";
+export type { SensitivityToolGuard } from "./simple-tool-registry.js";
+export { isOutboundSensitivityRefusal, outboundRefusedAt } from "./outbound-sensitivity.js";
 
 // === Platform Adapter Interfaces ===
 // Canonical definitions live in @motebit/sdk. Re-exported here for backward compatibility.

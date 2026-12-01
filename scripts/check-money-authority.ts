@@ -388,9 +388,9 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
     },
     {
       file: "packages/runtime/src/motebit-runtime.ts",
-      container: "MotebitRuntime.wrapToolRegistryForSensitivity > execute",
+      container: "MotebitRuntime.wrapToolRegistryForLoop > execute",
       sites: 1,
-      why: "sensitivity wrapper around the loop's registry — adds a fail-closed outbound check, forwards otherwise",
+      why: "the loop's registry wrapper — mints the money capability for a call the loop's gate decided, forwards otherwise (the outbound refusal is the registry's own hook)",
     },
     {
       file: "packages/runtime/src/motebit-runtime.ts",
@@ -420,11 +420,11 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
       why: "McpServerAdapter executeTool dep — reached only after handleToolCall's validateTool decision",
     },
     {
-      file: "apps/cli/src/daemon.ts",
-      container: "handleServe > executeTool",
+      file: "apps/cli/src/serve-deps.ts",
+      container: "servePrincipalDeps > executeTool",
       sites: 1,
-      line: /executeTool: \(name, args\) => runtime\.getToolRegistry\(\)\.execute\(name, args\)/,
-      why: "McpServerAdapter executeTool dep — reached only after handleToolCall's validateTool decision",
+      line: /runtime\.getToolRegistry\(\)\.execute\(name, args, call\)/,
+      why: "McpServerAdapter executeTool dep for `motebit serve` (daemon.ts spreads servePrincipalDeps) — reached only after handleToolCall's validateTool decision, under the request's served principal (A0)",
     },
     ...["read-url", "summarize", "web-search"].map((svc) => ({
       file: `services/${svc}/src/index.ts`,

@@ -95,6 +95,32 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
+
+import { checkToolOutbound } from "./check-tool-outbound.js";
+
+/**
+ * Every class method of `MotebitRuntime` by name (any modifier, any
+ * parameter shape) — the AST, so a `{` in a parameter type cannot cut a body
+ * short the way the line heuristic in `sliceMethods` can.
+ */
+function methodSlicesAst(src: string): MethodSlice[] {
+  const sf = ts.createSourceFile("motebit-runtime.ts", src, ts.ScriptTarget.Latest, true);
+  const out: MethodSlice[] = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isMethodDeclaration(n) && n.body != null && ts.isIdentifier(n.name)) {
+      out.push({
+        name: n.name.text,
+        startLine: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1,
+        endLine: sf.getLineAndCharacterOfPosition(n.getEnd()).line + 1,
+        body: n.body.getText(sf),
+      });
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return out;
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
@@ -300,43 +326,114 @@ function checkSurfaceAffordances(): string[] {
   return violations;
 }
 
+const stripComments = (s: string): string =>
+  s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+
+const REGISTRY = resolve(ROOT, "packages/runtime/src/simple-tool-registry.ts");
+const OUTBOUND_RULE = resolve(ROOT, "packages/runtime/src/outbound-sensitivity.ts");
+
 /**
- * Tool-call-boundary check. Verifies that the runtime wraps the tool
- * registry through `wrapToolRegistryForSensitivity` when populating
- * `loopDeps.tools`. The wrapper is what enforces the sensitivity gate
- * at outbound tool dispatch (web_search, read_url,
- * delegate_to_agent, MCP tools — any tool tagged `outbound: true`).
+ * Tool-call-boundary check (outbound-sensitivity containment, A0). The
+ * outbound-while-elevated refusal is a REGISTRY HOOK, not a loop wrapper —
+ * a wrapper on `loopDeps.tools` alone left `invokeLocalTool`,
+ * `executeToolGated`, the approval resume, the attached surface and every
+ * serve path calling the raw registry. Asserted:
  *
- * Without the wrap, ai-core invokes the underlying registry directly
- * and the gate silently no-ops. Same drift shape as the AI-call gate
- * above: a refactor that "simplifies" by removing the wrap re-opens
- * the privacy hole.
- *
- * Pattern enforced: the assignment to `tools:` in loopDeps must
- * either be `undefined` OR routed through `wrapToolRegistryForSensitivity`.
- * Anything else (raw assignment of `this.scopedToolRegistry`, a new
- * registry without the wrap) is flagged.
+ *   1. the runtime installs the hook (`installSensitivityGuard`) BEFORE the
+ *      money guard (`installMoneyGuard`);
+ *   2. the registry's `execute` evaluates the hook BEFORE the money guard's
+ *      consume, so a refused money call spends no capability;
+ *   3. the predicate carries NO provider term — neither the runtime's
+ *      `outboundToolRefusal` nor the rule `outboundRefusedAt` mentions
+ *      `providerIsSovereign` / `_providerMode` (the model's location and the
+ *      tool's destination are independent boundaries);
+ *   4. `executeToolGated` evaluates it BEFORE `moneyMeter`, and the loop's
+ *      meter (`meterForLoop`) refuses a refused tool before metering;
+ *   5. `registerOwnerConnectedTool` forces `outbound: true`.
  */
-function checkToolWrapPresent(src: string): string | null {
-  // The wrap method must be defined on the runtime class.
-  if (!/\bwrapToolRegistryForSensitivity\s*\(/g.test(src)) {
-    return "missing `wrapToolRegistryForSensitivity` method on MotebitRuntime — the runtime must own a registry wrapper that gates outbound tools on session sensitivity";
+function checkOutboundHook(src: string, slices: MethodSlice[]): string[] {
+  const v: string[] = [];
+  const code = stripComments(src);
+  const hookAt = code.indexOf("installSensitivityGuard(");
+  const moneyAt = code.indexOf("installMoneyGuard(");
+  if (hookAt === -1) {
+    v.push(
+      "MotebitRuntime never calls `this.toolRegistry.installSensitivityGuard(...)` — the outbound-while-elevated refusal is not installed on the registry, so every non-loop path runs outbound tools at Medical+. Install it in the constructor, before `installMoneyGuard`.",
+    );
+  } else if (moneyAt !== -1 && hookAt > moneyAt) {
+    v.push(
+      "`installSensitivityGuard` is installed AFTER `installMoneyGuard` in packages/runtime/src/motebit-runtime.ts — install the sensitivity hook first.",
+    );
   }
-  // The loopDeps `tools:` assignment must route through the wrapper.
-  // Locate the `this.loopDeps = { ... }` block (the outermost `{...}`
-  // following the assignment) and confirm its `tools:` line references
-  // the wrapper. Multi-line ternaries are common; matching from
-  // `tools:` to the next top-level comma would miss the wrapper call
-  // when it sits inside the ternary body. Simpler + correct: match the
-  // entire block and verify both keywords coexist within it.
-  const blockMatch = src.match(/this\.loopDeps\s*=\s*\{([\s\S]*?)\n\s{6}\};/);
-  if (blockMatch) {
-    const block = blockMatch[1] ?? "";
-    if (block.includes("tools:") && !block.includes("wrapToolRegistryForSensitivity")) {
-      return "loopDeps assignment defines `tools:` but doesn't route through `wrapToolRegistryForSensitivity` — outbound tool dispatch would skip the sensitivity gate";
+
+  const reg = existsSync(REGISTRY) ? stripComments(readFileSync(REGISTRY, "utf-8")) : "";
+  const execAt = reg.indexOf("async execute(");
+  const execBody = execAt === -1 ? "" : reg.slice(execAt);
+  const sensAt = execBody.indexOf("#sensitivityGuard");
+  const consumeAt = execBody.indexOf(".consume(");
+  if (sensAt === -1 || consumeAt === -1 || sensAt > consumeAt) {
+    v.push(
+      "packages/runtime/src/simple-tool-registry.ts `execute` must evaluate `#sensitivityGuard` BEFORE the money guard's `consume(` — a refused outbound money call must consume no capability.",
+    );
+  }
+
+  const providerTerm = /providerIsSovereign|_providerMode|getProviderMode/;
+  const refusal = slices.find((s) => s.name === "outboundToolRefusal");
+  if (!refusal) {
+    v.push(
+      "MotebitRuntime is missing `outboundToolRefusal` — the hook the registry runs and `executeToolGated` checks.",
+    );
+  } else {
+    const b = stripComments(refusal.body);
+    if (!/outboundRefusedAt\s*\(/.test(b)) {
+      v.push(
+        `outboundToolRefusal (lines ${refusal.startLine}–${refusal.endLine}) must decide through \`outboundRefusedAt\` (packages/runtime/src/outbound-sensitivity.ts).`,
+      );
+    }
+    if (providerTerm.test(b)) {
+      v.push(
+        `outboundToolRefusal (lines ${refusal.startLine}–${refusal.endLine}) carries a provider term — the outbound refusal applies WHATEVER the provider. Remove the \`providerIsSovereign\` carve-out; it belongs only on the AI-call boundary.`,
+      );
     }
   }
-  return null;
+  const rule = existsSync(OUTBOUND_RULE) ? stripComments(readFileSync(OUTBOUND_RULE, "utf-8")) : "";
+  const ruleAt = rule.indexOf("export function outboundRefusedAt");
+  const ruleBody = ruleAt === -1 ? "" : rule.slice(ruleAt, rule.indexOf("\n}\n", ruleAt));
+  if (ruleAt === -1 || /provider/i.test(ruleBody) || !/outbound\s*!==\s*false/.test(ruleBody)) {
+    v.push(
+      "packages/runtime/src/outbound-sensitivity.ts `outboundRefusedAt` must be exactly `effective ≥ Medical && def.outbound !== false` — no provider term, and an absent `outbound` counts as outbound.",
+    );
+  }
+
+  const gated = slices.find((s) => s.name === "executeToolGated");
+  if (gated) {
+    const b = stripComments(gated.body);
+    const r = b.indexOf("outboundToolRefusal(");
+    const m = b.indexOf("moneyMeter(");
+    if (r === -1 || (m !== -1 && r > m)) {
+      v.push(
+        `executeToolGated (lines ${gated.startLine}–${gated.endLine}) must call \`this.outboundToolRefusal(...)\` BEFORE \`this.moneyMeter(...)\` — a refused R4 outbound tool must spend no ceiling and no nonce.`,
+      );
+    }
+  }
+  const meter = slices.find((s) => s.name === "meterForLoop");
+  if (meter) {
+    const b = stripComments(meter.body);
+    const r = b.indexOf("outboundRefusedAt(");
+    const m = b.indexOf("this.moneyMeter(");
+    if (r === -1 || (m !== -1 && r > m)) {
+      v.push(
+        `meterForLoop (lines ${meter.startLine}–${meter.endLine}) must refuse an outbound-refused tool (\`outboundRefusedAt\`) BEFORE \`this.moneyMeter(...)\`.`,
+      );
+    }
+  }
+  const owner = slices.find((s) => s.name === "registerOwnerConnectedTool");
+  if (!owner || !/outbound:\s*true/.test(stripComments(owner.body))) {
+    v.push(
+      "registerOwnerConnectedTool must force `outbound: true` on every owner-connected / external (MCP) tool, whatever the definition carries.",
+    );
+  }
+  return v;
 }
 
 /**
@@ -459,9 +556,14 @@ function main(): void {
     const v = checkMethod(slice);
     if (v != null) violations.push(v);
   }
-  // Tool-call boundary check (independent of the per-method AI-call check).
-  const toolWrapViolation = checkToolWrapPresent(src);
-  if (toolWrapViolation != null) violations.push(toolWrapViolation);
+  // Tool-call boundary check (independent of the per-method AI-call check):
+  // the outbound-while-elevated refusal is the registry's installed hook.
+  violations.push(...checkOutboundHook(src, methodSlicesAst(src)));
+
+  // Every in-repo tool registration declares `outbound` explicitly, and the
+  // `outbound: false` handlers pass the network tripwire (A0).
+  const outbound = checkToolOutbound();
+  for (const f of outbound.failures) violations.push(f.trim());
 
   // Surface affordance check — every user-facing surface with chat/
   // slash dispatch MUST expose `/sensitivity`. Without this, the
@@ -478,7 +580,7 @@ function main(): void {
 
   if (violations.length === 0) {
     console.log(
-      `✓ check-sensitivity-routing: AI-call entries (runTurn / runTurnStreaming / direct provider.generate) gate on \`assertSensitivityPermitsAiCall\`, the tool registry is wrapped via \`wrapToolRegistryForSensitivity\`, every registered surface (${SURFACE_AFFORDANCES.map((s) => s.surface).join(", ")}) exposes \`/sensitivity\` routed through the canonical runtime setter, and every surface routes recall_memories / list_events through \`recallMemoriesForTool\` / \`queryEventsForTool\` (held to the tool send tier).\n`,
+      `✓ check-sensitivity-routing: AI-call entries (runTurn / runTurnStreaming / direct provider.generate) gate on \`assertSensitivityPermitsAiCall\`, the tool registry carries the outbound-sensitivity hook (installed before the money guard, no provider term; executeToolGated and the loop meter refuse before metering; external tools forced outbound), every registered surface (${SURFACE_AFFORDANCES.map((s) => s.surface).join(", ")}) exposes \`/sensitivity\` routed through the canonical runtime setter, and every surface routes recall_memories / list_events through \`recallMemoriesForTool\` / \`queryEventsForTool\` (held to the tool send tier). ${outbound.summary}\n`,
     );
     return;
   }
@@ -489,7 +591,7 @@ function main(): void {
     console.error(`  ${v}\n`);
   }
   console.error(
-    'Per CLAUDE.md privacy doctrine ("Medical/financial/secret never reach external AI"), the gate has three load-bearing pieces:\n  1. Every runtime AI-call entry MUST call `this.assertSensitivityPermitsAiCall()` before invoking runTurn / runTurnStreaming OR a direct `provider.generate*` call. Housekeeping completions (title generation, summarization, classification) feed user-authored text straight to the provider, so they take the same gate as a turn.\n  2. The runtime\'s tool registry MUST be wrapped through `wrapToolRegistryForSensitivity` so outbound tools (web_search, read_url, delegate_to_agent, MCP) fail-close on high-sensitivity sessions.\n  3. Every user-facing surface with chat/slash dispatch MUST expose `/sensitivity` routed through `runtime.setSessionSensitivity` / `getSessionSensitivity` — without this affordance, the gate is enforced in code but unreachable from any user action.\n  4. The explicit `recall_memories` / `search_conversations` / `list_events` tools MUST route through `runtime.recallMemoriesForTool` / `searchConversations` / `queryEventsForTool`, which hold results to the tool send tier (`interiorToolSendTier`: external ⇒ context-safe tiers only). A hand-rolled `memory.recallRelevant` closure omits `sensitivityFilter` and would return medical/financial/secret memories toward an external provider.\n\nAll four together close the doctrine end-to-end: enforcement at the boundary (turn calls, tool dispatch, AND explicit recall) + a path for users to actually trip the gate.\n',
+    'Per CLAUDE.md privacy doctrine ("Medical/financial/secret never reach external AI"), the gate has three load-bearing pieces:\n  1. Every runtime AI-call entry MUST call `this.assertSensitivityPermitsAiCall()` before invoking runTurn / runTurnStreaming OR a direct `provider.generate*` call. Housekeeping completions (title generation, summarization, classification) feed user-authored text straight to the provider, so they take the same gate as a turn.\n  2. The runtime\x27s tool registry MUST carry the outbound-sensitivity hook (`installSensitivityGuard`, before `installMoneyGuard`, predicate `outboundRefusedAt` with no provider term) so a tool not declared `outbound: false` is refused at Medical+ on EVERY path, and every in-repo registration MUST declare `outbound` explicitly (scripts/check-tool-outbound.ts).\n  3. Every user-facing surface with chat/slash dispatch MUST expose `/sensitivity` routed through `runtime.setSessionSensitivity` / `getSessionSensitivity` — without this affordance, the gate is enforced in code but unreachable from any user action.\n  4. The explicit `recall_memories` / `search_conversations` / `list_events` tools MUST route through `runtime.recallMemoriesForTool` / `searchConversations` / `queryEventsForTool`, which hold results to the tool send tier (`interiorToolSendTier`: external ⇒ context-safe tiers only). A hand-rolled `memory.recallRelevant` closure omits `sensitivityFilter` and would return medical/financial/secret memories toward an external provider.\n\nAll four together close the doctrine end-to-end: enforcement at the boundary (turn calls, tool dispatch, AND explicit recall) + a path for users to actually trip the gate.\n',
   );
   process.exit(1);
 }

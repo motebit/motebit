@@ -182,9 +182,15 @@ describe("attachedServePrincipalDeps (#880 item 3)", () => {
       "policy_validate",
       { name: "t", args: { a: 1 }, caller: { motebit_id: "peer-1", trust_level: "verified" } },
     ]);
+    // No served principal given ⇒ "other" (fail closed, A0).
     expect(client.acts[0]).toEqual([
       "tool_execute",
-      { name: "t", args: { a: 1 }, caller: { motebit_id: "peer-1", trust_level: "verified" } },
+      {
+        name: "t",
+        args: { a: 1 },
+        caller: { motebit_id: "peer-1", trust_level: "verified" },
+        principal: "other",
+      },
     ]);
   });
 

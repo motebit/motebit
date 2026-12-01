@@ -37,6 +37,7 @@ function log(msg: string): void {
 // --- Tool definition ---
 
 const reviewPrDefinition: ToolDefinition = {
+  outbound: true,
   name: "review_pr",
   description: "Review a GitHub pull request and provide structured code feedback",
   inputSchema: {

@@ -89,6 +89,13 @@ export interface PolicyConfig {
   approvalQuorum?: ApprovalQuorum;
 }
 
+/**
+ * The ledger reason of a call the runtime refused after the gate allowed it,
+ * because the tool is outbound and the session is elevated (≥ Medical). See
+ * `PolicyGate.recordResult`'s `"denied"` outcome.
+ */
+export const OUTBOUND_REFUSED_LEDGER_REASON = "outbound_refused_while_elevated";
+
 export const DEFAULT_POLICY: PolicyConfig = {
   operatorMode: false,
 };
@@ -681,16 +688,47 @@ export class PolicyGate {
    * open. Restart recovery scopes by `run_id`, which those paths do not
    * set, so they cannot cause a spurious hold — but the ledger invariant is
    * not yet enforced by a gate. See docs/drift-defenses.md.
+   *
+   * `ok: "denied"` records a call the RUNTIME refused after the gate allowed
+   * it (the outbound-while-elevated refusal): the call did not run, so the
+   * row closes as a denial — the decision rewritten to
+   * `allowed: false` with reason {@link OUTBOUND_REFUSED_LEDGER_REASON} and a
+   * result of `ok: false` — never as a tool failure, and never left open
+   * (an open allowed row would read as "prepared; effect unknown").
    */
   recordResult(
     ctx: Pick<TurnContext, "turnId" | "runId">,
     decision: PolicyDecision,
     tool: string,
     args: Record<string, unknown>,
-    ok: boolean,
+    ok: boolean | "denied",
     durationMs: number,
   ): void {
     if (decision.callId == null) return;
+    if (ok === "denied") {
+      // Sinks' `complete` keeps the decision as recorded and writes only the
+      // result, so the denial is first appended as the call's decision under
+      // the same `callId` (keyed sinks replace the row, unkeyed ones append —
+      // the `recordApprovalSatisfied` pattern), then closed.
+      const deniedDecision: PolicyDecision = {
+        ...decision,
+        allowed: false,
+        requiresApproval: false,
+        reason: OUTBOUND_REFUSED_LEDGER_REASON,
+      };
+      this.audit.logDecision(ctx.turnId, decision.callId, tool, args, deniedDecision, ctx.runId);
+      this.audit.logResult(
+        ctx.turnId,
+        decision.callId,
+        tool,
+        args,
+        deniedDecision,
+        false,
+        durationMs,
+        ctx.runId,
+      );
+      return;
+    }
     this.audit.logResult(
       ctx.turnId,
       decision.callId,

@@ -15,6 +15,7 @@ import type { ToolDefinition, ToolHandler } from "@motebit/sdk";
 
 /** @internal */
 export const currentTimeDefinition: ToolDefinition = {
+  outbound: false,
   name: "current_time",
   mode: "api",
   description:

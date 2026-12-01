@@ -35,6 +35,9 @@ const PROBE: ToolDefinition = {
   description: "Read a value",
   inputSchema: { type: "object", properties: {} },
   riskHint: { risk: RiskLevel.R0_READ },
+  // A local read (A0: an undeclared tool counts as outbound and is refused
+  // while elevated).
+  outbound: false,
 };
 
 interface Sent {

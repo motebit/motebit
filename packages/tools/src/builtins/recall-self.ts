@@ -17,6 +17,7 @@ import type { ToolDefinition, ToolHandler } from "@motebit/sdk";
 
 /** @internal */
 export const recallSelfDefinition: ToolDefinition = {
+  outbound: false,
   name: "recall_self",
   // Owner interior (the interior tier of the owner's answer engine): never served to another
   // principal, never offered to a foreign principal's turn (#880).

@@ -201,6 +201,8 @@ export class McpManager {
         name: mcpTool.name,
         description: `[${config.name}] ${mcpTool.description ?? mcpTool.name}`,
         inputSchema: mcpTool.inputSchema ?? { type: "object", properties: {} },
+        // An MCP tool executes on another process or server: always outbound (A0).
+        outbound: true,
         ...(config.trusted === true ? {} : { requiresApproval: true as const }),
       };
       tempRegistry.register(def, (args: Record<string, unknown>) =>

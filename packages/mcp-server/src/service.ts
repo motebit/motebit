@@ -38,7 +38,8 @@ import type { TokenAudience } from "@motebit/sdk";
 /** Minimal tool registry interface. */
 export interface ServiceToolRegistry {
   list(): ToolDefinition[];
-  execute(name: string, args: Record<string, unknown>): Promise<ToolResult>;
+  /** `call` is the opaque call context `ServiceRuntime.servedToolCall` returned. */
+  execute(name: string, args: Record<string, unknown>, call?: unknown): Promise<ToolResult>;
 }
 
 /** Minimal policy gate interface. */
@@ -97,6 +98,13 @@ export interface ServiceEventStore {
 /** The runtime-shaped object we wire from. */
 export interface ServiceRuntime {
   getToolRegistry(): ServiceToolRegistry;
+  /**
+   * The call context a served request executes under
+   * (`MotebitRuntime.servedToolCall`): the owner's call for `"owner"`, a
+   * FOREIGN call otherwise. Opaque here — passed straight to the registry's
+   * `execute`, so the runtime's refusals to a non-owner are content-free.
+   */
+  servedToolCall(principal: ServedPrincipal): unknown;
   policy: ServicePolicyGate;
   getState(): unknown;
   memory: ServiceMemoryGraph;
@@ -221,7 +229,7 @@ export function wireServerDeps(
       }
       return runtime.policy.validate(tool, args, ctx);
     },
-    executeTool: async (name, args) => {
+    executeTool: async (name, args, _caller, principal) => {
       const def = runtime
         .getToolRegistry()
         .list()
@@ -229,7 +237,10 @@ export function wireServerDeps(
       if (def != null && !isServableTool(def)) {
         return { ok: false, error: `Tool "${name}" is not served.` };
       }
-      return runtime.getToolRegistry().execute(name, args);
+      // Whose call this is (#943, A0): the owner only for the stdio host; an
+      // absent principal is another principal (fail closed).
+      const served: ServedPrincipal = principal === "owner" ? "owner" : "other";
+      return runtime.getToolRegistry().execute(name, args, runtime.servedToolCall(served));
     },
 
     getState: () => runtime.getState() as Record<string, unknown>,

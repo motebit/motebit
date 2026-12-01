@@ -14,6 +14,7 @@ import type { InvokeFn } from "./tauri-storage.js";
 // === read_file ===
 
 export const tauriReadFileDefinition: ToolDefinition = {
+  outbound: false,
   name: "read_file",
   // Owner interior (reads this machine's filesystem): never served to another principal,
   // never offered to a foreign principal's turn (#880).
@@ -53,6 +54,7 @@ export function createTauriReadFileHandler(invoke: InvokeFn): ToolHandler {
 // === write_file ===
 
 export const tauriWriteFileDefinition: ToolDefinition = {
+  outbound: false,
   name: "write_file",
   // Owner interior (writes this machine's filesystem): never served to another principal,
   // never offered to a foreign principal's turn (#880).
@@ -103,6 +105,7 @@ interface ShellExecResult {
 }
 
 export const tauriShellExecDefinition: ToolDefinition = {
+  outbound: true,
   name: "shell_exec",
   // Owner interior (executes commands on this machine): never served to another principal,
   // never offered to a foreign principal's turn (#880).

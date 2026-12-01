@@ -819,6 +819,7 @@ export function registerWebComputerTool(
   // an action fired.
   const computerDefinitionForCloud = {
     ...computerDefinition,
+    outbound: true,
     embodimentMode: "virtual_browser",
     slabProjection: "none" as const,
   };
@@ -835,6 +836,7 @@ export function registerWebComputerTool(
   // the surface having to know.
   const requestControlDefinitionForCloud = {
     ...requestControlDefinition,
+    outbound: false,
     embodimentMode: "virtual_browser",
   };
   registry.register(
@@ -861,6 +863,7 @@ export function registerWebComputerTool(
   // v1.1 of the virtual_browser arc.
   const readPageDefinitionForCloud = {
     ...readPageDefinition,
+    outbound: true,
     embodimentMode: "virtual_browser",
   };
   const readPageDispatcher = {
