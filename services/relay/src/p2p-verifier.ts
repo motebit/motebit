@@ -23,6 +23,7 @@ import {
 } from "@motebit/wallet-solana";
 import { createLogger } from "./logger.js";
 import { verificationKeyFor } from "./identity-keys.js";
+import { settlementAddressHonoured } from "./settlement-destination.js";
 import { superviseInterval, type LoopSupervisor } from "./loop-supervisor.js";
 
 const logger = createLogger({ service: "relay", module: "p2p-verifier" });
@@ -136,7 +137,7 @@ export function startP2pVerifierLoop(
                     COALESCE(c.corrected_motebit_id, s.motebit_id) AS motebit_id,
                     s.delegator_id, s.p2p_worker_leg, s.p2p_worker_address, s.p2p_tx_hash,
                     s.amount_settled, s.platform_fee,
-                    a.settlement_address, a.public_key
+                    a.settlement_address, a.settlement_address_by_holder, a.public_key
              FROM relay_settlements s
              LEFT JOIN relay_settlement_payee_corrections c
                ON c.settlement_id = s.settlement_id
@@ -200,6 +201,8 @@ interface PendingP2pRow {
   platform_fee: number;
   /** The payee's CURRENT registry `settlement_address` — read only for rows with no admitted address. */
   settlement_address: string | null;
+  /** Whether the identity key wrote `settlement_address` (migration v63). */
+  settlement_address_by_holder?: number | null;
   /** The payee's registry `public_key` (main's read; the holder key wins — `verificationKeyFor`). */
   public_key: string | null;
 }
@@ -296,6 +299,23 @@ function handleVerificationResult(
   result: TxVerificationResult,
   treasuryAddress: string,
 ): void {
+  // Device-authority containment (M3, settlement-destination.ts): the
+  // fallback to the payee's CURRENT registry address (a row with no admitted
+  // address) counts only when that address is one this relay would itself
+  // pay — the holder's derived address or a holder-written one. A
+  // device-written address is treated as absent, so a payment to it is never
+  // marked as paying the worker.
+  row = {
+    ...row,
+    settlement_address: settlementAddressHonoured(
+      db,
+      row.motebit_id,
+      row.settlement_address,
+      row.settlement_address_by_holder,
+    )
+      ? row.settlement_address
+      : null,
+  };
   switch (result.status) {
     case "confirmed": {
       const expectFeeLeg = row.platform_fee > 0;

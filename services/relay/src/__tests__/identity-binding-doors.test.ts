@@ -26,7 +26,7 @@ import {
 } from "@motebit/crypto";
 import type { KeyPair } from "@motebit/crypto";
 import type { SyncRelay } from "../index.js";
-import { AUTH_HEADER, createTestRelay } from "./test-helpers.js";
+import { AUTH_HEADER, createTestRelay, holdIdentityKey } from "./test-helpers.js";
 
 const stripeCalls: Array<{ id: string; args: unknown }> = [];
 vi.mock("stripe", () => {
@@ -73,6 +73,9 @@ async function ident(device: string): Promise<Ident> {
     }),
   });
   expect(reg.status).toBeLessThan(300);
+  // The device key is the identity key (key-class.ts: the ID routes —
+  // subscription cancel/resubscribe, depart — accept only the holder).
+  holdIdentityKey(relay, id, bytesToHex(kp.publicKey));
   const tok = async (aud: string) =>
     (await mintAudienceToken({ mid: id, did: device, aud }, kp.privateKey)).token;
   return { id, kp, tok };

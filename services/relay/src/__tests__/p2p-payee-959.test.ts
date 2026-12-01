@@ -39,6 +39,7 @@ import {
   p2pTreasuryAddress,
   jsonAuthWithIdempotency,
   JSON_AUTH,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import { toMicro } from "../accounts.js";
 import { startP2pVerifierLoop } from "../p2p-verifier.js";
@@ -84,6 +85,7 @@ async function register(agent: Agent, addr: string, caps: string[]): Promise<voi
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   expect(res.status).toBeLessThan(300);
 }
 

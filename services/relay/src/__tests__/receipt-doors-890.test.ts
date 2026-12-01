@@ -70,6 +70,7 @@ import {
   API_TOKEN,
   walletOf,
   buildP2pPaymentProof,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import {
   isRoutedExecutor,
@@ -904,6 +905,7 @@ describe("#890 r6 (A) every hand-off records its executor — a pinned paid task
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(w.relay);
     await w.relay.app.request(`/api/v1/agents/${w.W.id}/listing`, {
       method: "POST",
       headers: JSON_AUTH,
@@ -1096,6 +1098,7 @@ async function registerPinned(w: World): Promise<string> {
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(w.relay);
   await w.relay.app.request(`/api/v1/agents/${w.W.id}/listing`, {
     method: "POST",
     headers: JSON_AUTH,

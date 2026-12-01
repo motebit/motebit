@@ -54,7 +54,8 @@
 import type { DatabaseDriver, PreparedStatement } from "@motebit/persistence";
 import { hexToBytes } from "@motebit/encryption";
 import { deriveSolanaAddress } from "@motebit/wallet-solana";
-import { proveSovereignFirstKey, provenGuardianOf } from "./identity-keys.js";
+import { hasPairingProvenance, proveSovereignFirstKey, provenGuardianOf } from "./identity-keys.js";
+import { settlementAddressHonoured } from "./settlement-destination.js";
 
 /** Legacy-id holder sources that are evidence the relay recorded by proof (D2). */
 const LEGACY_EVIDENCE_SOURCES: ReadonlySet<string> = new Set([
@@ -193,6 +194,102 @@ export interface IdentityAuthorityCensus {
   q5_keyless_with_device_rows: IdList;
   /** Q6 — peers with no evidence of the v2 (relay-federation@1.5) protocol. */
   q6_v1_peers: IdList & { by_state: Record<string, number> };
+  /** Q7 — device-authority containment pre-deploy gate (design rev 4.2 §4). */
+  q7_holderless_authority: Q7;
+}
+
+/** One holder-less identity Q7 selects, with the columns §4 names. */
+export interface Q7Row {
+  motebit_id: string;
+  /** Sovereign-shaped (the id is the commitment shape) or a legacy id. */
+  shape: "sovereign" | "legacy";
+  /** Why it was selected (any of the six §4 selectors). */
+  selected_by: Array<
+    | "balance"
+    | "listing"
+    | "proxy_fee_30d"
+    | "priced_submit_30d"
+    | "locked_allocation_as_worker"
+    | "active_subscription"
+  >;
+  /** Q5 membership: keyless with a keyed device row. */
+  q5_member: boolean;
+  /** Q1 rows: device keys ≠ the identity's current key. */
+  q1_rows: number;
+  /** On the operator's first-party list. */
+  first_party: boolean;
+}
+
+export interface Q7 {
+  /** Identities with no `identity_keys` row selected by §4's selectors. */
+  holderless: { count: number; rows: Q7Row[] };
+  /** Workers whose `settlement_address` fails the §2 test (lose inbound P2P). */
+  unbound_settlement_workers: { count: number; ids: string[] };
+  /** Sovereign-shaped holder-less ids with a keyed device row ≠ the genesis key. */
+  p1_shaped: {
+    /** Every such row is pairing-provenanced: the relaxation fills them. */
+    paired_only: { count: number; ids: string[] };
+    /** At least one unpaired row: the relaxation does not fill them. */
+    with_unpaired_row: { count: number; ids: string[] };
+  };
+  /** Sovereign ids whose FIRST keyed device row is not the genesis key (squat footprint). */
+  first_row_not_genesis: { count: number; ids: string[] };
+  /** Holders recorded by the v42 transplant (`backfill:registry`), trusted as ID. */
+  backfill_registry_holders: number;
+  /** The operator's first-party ids still holder-less — the pass condition. */
+  first_party_holderless: string[];
+  /**
+   * Whether the operator's first-party list (`MOTEBIT_FIRST_PARTY_IDENTITIES`)
+   * names any id. An empty list cannot show that no first-party id is
+   * holder-less, so it FAILS the gate rather than passing vacuously.
+   */
+  first_party_list_configured: boolean;
+  /** Deploy proceeds only when the list is configured and no listed id remains holder-less. */
+  pass: boolean;
+  /** Why `pass` is false, when it is. */
+  failure: "first-party list not configured" | "first-party ids holder-less" | null;
+}
+
+/**
+ * Q7's selection, as SQL (one statement, so the operator can read exactly what
+ * counts): identities with NO `identity_keys` row that hold a balance, a
+ * listing, a proxy `fee` row in the last 30 days, a priced submission in the
+ * last 30 days (an allocation they funded or a P2P proof they submitted), a
+ * `locked` allocation as WORKER (the task's executor route), or an active
+ * Stripe subscription. `?` is the 30-day cutoff (ms), bound three times.
+ * Tables a relay may lack are probed first; see `q7SelectionSql`.
+ */
+export function q7SelectionSql(has: (table: string) => boolean): string {
+  const arms: string[] = [];
+  if (has("relay_accounts"))
+    arms.push("SELECT motebit_id, 'balance' AS why FROM relay_accounts WHERE balance > 0");
+  if (has("relay_service_listings"))
+    arms.push("SELECT motebit_id, 'listing' AS why FROM relay_service_listings");
+  if (has("relay_transactions"))
+    arms.push(
+      "SELECT motebit_id, 'proxy_fee_30d' AS why FROM relay_transactions WHERE type = 'fee' AND created_at >= :since",
+    );
+  if (has("relay_allocations"))
+    arms.push(
+      "SELECT motebit_id, 'priced_submit_30d' AS why FROM relay_allocations WHERE created_at >= :since",
+    );
+  if (has("relay_p2p_proof_claims"))
+    arms.push(
+      "SELECT submitted_by AS motebit_id, 'priced_submit_30d' AS why FROM relay_p2p_proof_claims WHERE claimed_at >= :since",
+    );
+  if (has("relay_allocations") && has("relay_task_routes"))
+    arms.push(
+      "SELECT r.executor_id AS motebit_id, 'locked_allocation_as_worker' AS why FROM relay_allocations a JOIN relay_task_routes r ON r.task_id = a.task_id AND r.via_peer = '' WHERE a.status = 'locked'",
+    );
+  if (has("relay_subscriptions"))
+    arms.push(
+      "SELECT motebit_id, 'active_subscription' AS why FROM relay_subscriptions WHERE status = 'active'",
+    );
+  if (arms.length === 0) return "SELECT NULL AS motebit_id, NULL AS why WHERE 0";
+  return `SELECT s.motebit_id, s.why FROM (${arms.join(" UNION ")}) s
+    WHERE s.motebit_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM identity_keys k WHERE k.motebit_id = s.motebit_id)
+    ORDER BY s.motebit_id, s.why`;
 }
 
 interface MoneyRow {
@@ -443,7 +540,7 @@ function bucketQ1(
  */
 export async function measureIdentityAuthority(
   rw: DatabaseDriver,
-  opts: { limit?: number; now?: number } = {},
+  opts: { limit?: number; now?: number; firstPartyIds?: readonly string[] } = {},
 ): Promise<IdentityAuthorityCensus> {
   const db = readOnlyHandle(rw);
   const now = opts.now ?? Date.now();
@@ -675,9 +772,102 @@ export async function measureIdentityAuthority(
   const byState: Record<string, number> = {};
   for (const p of v1Peers) byState[p.state] = (byState[p.state] ?? 0) + 1;
 
+  // ── Q7 ── device-authority containment's pre-deploy gate (design rev 4.2
+  // §4). Selection: `q7SelectionSql`. Columns per id: shape, Q5 membership,
+  // Q1 rows, first-party. Also counted, selection aside: workers whose
+  // settlement_address fails the §2 test, P1-shaped ids (split by whether the
+  // pairing-provenance relaxation fills them), sovereign ids whose first
+  // keyed row is not the genesis key, and the `backfill:registry` holders.
+  const firstParty = new Set(opts.firstPartyIds ?? []);
+  const since30d = now - 30 * 24 * 60 * 60 * 1000;
+  const q5Set = new Set(q5.map((e) => e.id));
+  const q1ById = new Map<string, number>();
+  for (const r of q1) q1ById.set(r.motebit_id, (q1ById.get(r.motebit_id) ?? 0) + 1);
+  const selected = new Map<string, Q7Row["selected_by"]>();
+  for (const r of db
+    .prepare(q7SelectionSql((t) => hasTable(db, t)))
+    .all({ since: since30d }) as Array<{ motebit_id: string; why: Q7Row["selected_by"][number] }>) {
+    const list = selected.get(r.motebit_id) ?? [];
+    if (!list.includes(r.why)) list.push(r.why);
+    selected.set(r.motebit_id, list);
+  }
+  const q7Rows: Q7Row[] = [...selected.entries()].map(([id, why]) => ({
+    motebit_id: id,
+    shape: SOVEREIGN_SHAPE(id) ? "sovereign" : "legacy",
+    selected_by: why,
+    q5_member: q5Set.has(id),
+    q1_rows: q1ById.get(id) ?? 0,
+    first_party: firstParty.has(id),
+  }));
+
+  const byHolderCol = hasColumn(db, "agent_registry", "settlement_address_by_holder");
+  const unbound: string[] = [];
+  for (const r of db
+    .prepare(
+      `SELECT motebit_id, settlement_address, ${byHolderCol ? "settlement_address_by_holder" : "0 AS settlement_address_by_holder"} AS by_holder FROM agent_registry WHERE settlement_address IS NOT NULL AND settlement_address != '' ORDER BY motebit_id`,
+    )
+    .all() as Array<{ motebit_id: string; settlement_address: string; by_holder: number }>) {
+    if (!settlementAddressHonoured(db, r.motebit_id, r.settlement_address, r.by_holder))
+      unbound.push(r.motebit_id);
+  }
+
+  const pairedOnly: string[] = [];
+  const withUnpaired: string[] = [];
+  const firstRowNotGenesis: string[] = [];
+  const deviceIds = (
+    db.prepare("SELECT DISTINCT motebit_id FROM devices ORDER BY 1").all() as Array<{
+      motebit_id: string;
+    }>
+  ).map((r) => r.motebit_id);
+  for (const id of deviceIds) {
+    if (!SOVEREIGN_SHAPE(id)) continue;
+    const rows = db
+      .prepare(
+        "SELECT device_id, public_key FROM devices WHERE motebit_id = ? AND public_key IS NOT NULL AND public_key != '' ORDER BY registered_at, device_id",
+      )
+      .all(id) as Array<{ device_id: string; public_key: string }>;
+    if (rows.length === 0) continue;
+    const genesis: boolean[] = [];
+    for (const r of rows) genesis.push(await keys.commitsTo(id, r.public_key));
+    if (!genesis[0]) firstRowNotGenesis.push(id);
+    const holderless =
+      keys.holder(id).key === null &&
+      db.prepare("SELECT 1 FROM relay_key_successions WHERE motebit_id = ? LIMIT 1").get(id) ===
+        undefined;
+    if (!holderless || !genesis.some(Boolean)) continue;
+    const others = rows.filter((_, i) => !genesis[i]);
+    if (others.length === 0) continue;
+    if (others.every((r) => hasPairingProvenance(db, id, r.device_id, r.public_key)))
+      pairedOnly.push(id);
+    else withUnpaired.push(id);
+  }
+  const backfillHolders = (
+    db
+      .prepare("SELECT COUNT(*) AS n FROM identity_keys WHERE source = 'backfill:registry'")
+      .get() as { n: number }
+  ).n;
+  const firstPartyHolderless = [...firstParty].filter((id) => keys.holder(id).key === null).sort();
+  const listIds = (ids: string[]) => ({ count: ids.length, ids: cap(ids) });
+
   return {
     measured_at: now,
     limit,
+    q7_holderless_authority: {
+      holderless: { count: q7Rows.length, rows: cap(q7Rows) },
+      unbound_settlement_workers: listIds(unbound),
+      p1_shaped: { paired_only: listIds(pairedOnly), with_unpaired_row: listIds(withUnpaired) },
+      first_row_not_genesis: listIds(firstRowNotGenesis),
+      backfill_registry_holders: backfillHolders,
+      first_party_holderless: firstPartyHolderless,
+      first_party_list_configured: firstParty.size > 0,
+      pass: firstParty.size > 0 && firstPartyHolderless.length === 0,
+      failure:
+        firstParty.size === 0
+          ? "first-party list not configured"
+          : firstPartyHolderless.length > 0
+            ? "first-party ids holder-less"
+            : null,
+    },
     q1_planted_device_rows: {
       count: q1.length,
       count_no_current_key: q1NoKey,

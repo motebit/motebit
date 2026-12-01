@@ -23,6 +23,7 @@ import {
   JSON_AUTH,
   jsonAuthWithIdempotency,
   seedBalance,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 
 const WORKER_ADDR = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgHkv";
@@ -43,6 +44,7 @@ async function registerListedWorker(
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   if (unitCost > 0) {
     await relay.app.request(`/api/v1/agents/${motebitId}/listing`, {
       method: "POST",

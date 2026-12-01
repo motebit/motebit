@@ -49,6 +49,7 @@ import {
   createAgent,
   createTestRelay,
   jsonAuthWithIdempotency,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import { sendIfOpen, sendToEach } from "../ws-send.js";
 import { createFederationCallbacks } from "../federation-callbacks.js";
@@ -439,6 +440,7 @@ describe("task dispatch — Phase 0 pinned paid dispatch", () => {
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(s.relay);
     await s.relay.app.request(`/api/v1/agents/${worker}/listing`, {
       method: "POST",
       headers: JSON_AUTH,

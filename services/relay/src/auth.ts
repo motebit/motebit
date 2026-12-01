@@ -2,6 +2,12 @@ import { verifySignedToken, hexToBytes } from "@motebit/encryption";
 import { IdentityManager } from "@motebit/core-identity";
 import type { TokenAudience } from "@motebit/protocol";
 import { createLogger } from "./logger.js";
+import {
+  achievedKeyClass,
+  IDENTITY_KEY_REQUIRED,
+  NO_IDENTITY_KEY_ON_FILE,
+  type KeyClass,
+} from "./key-class.js";
 
 const logger = createLogger({ service: "auth" });
 
@@ -109,17 +115,29 @@ export type VerifiedKeySource = "device" | "agent_registry";
  *  the closed registry in `@motebit/protocol` is the canonical vocabulary,
  *  and the line-based `check-audience-canonical` gate cannot see positional
  *  args in multi-line calls. Structural beats lint here.
+ *
+ *  `keyClass` is REQUIRED (device-authority containment, key-class.ts): the
+ *  class of key the route demands. `"identity"` accepts the token only when
+ *  the key it verified under IS the identity's holder (case-folded) — a
+ *  device row's own key, or a registry-fallback key that is not the holder,
+ *  is refused `identity_key_required`, and an identity with no holder
+ *  `no_identity_key_on_file` (both via `onReject`). `"device"` is today's
+ *  rule. `holderKeyLookup` reads the holder (`identity_keys`); without it an
+ *  identity-class check fails closed. `onVerified` also receives the class
+ *  the token ACHIEVED, so a DEV route's handler can still ask it.
  */
 export async function verifySignedTokenForDevice(
   token: string,
   motebitId: string,
   identityManager: IdentityManager,
   expectedAudience: TokenAudience,
+  keyClass: KeyClass,
   blacklistCheck?: (jti: string, motebitId: string) => boolean,
   agentRevokedCheck?: (motebitId: string) => boolean,
   agentKeyLookup?: (motebitId: string) => string | null,
   onReject?: (reason: string) => void,
-  onVerified?: (publicKey: string, source: VerifiedKeySource) => void,
+  onVerified?: (publicKey: string, source: VerifiedKeySource, achieved: KeyClass) => void,
+  holderKeyLookup?: (motebitId: string) => string | null,
 ): Promise<boolean> {
   // Rejection legibility (#460): every `return false` names its reason via
   // the optional callback so the enforcement site can LOG why — witnessed
@@ -182,12 +200,23 @@ export async function verifySignedTokenForDevice(
     return false;
   }
 
+  // The key class the token ACHIEVED: the holder's key, compared
+  // case-folded (a legacy uppercase holder spelling still matches its own
+  // lowercased token key). A registry-fallback key counts only when it IS
+  // the holder. An identity-class route refuses anything else.
+  const holder = holderKeyLookup ? holderKeyLookup(motebitId) : null;
+  const achieved = achievedKeyClass(pubKeyHex, holder);
+  if (keyClass === "identity" && achieved !== "identity") {
+    onReject?.(holder === null ? NO_IDENTITY_KEY_ON_FILE : IDENTITY_KEY_REQUIRED);
+    return false;
+  }
+
   // The key that verified — from the SAME row read above, never looked up
   // again. A caller that attributes anything to "the key this token
   // verified under" (the machine roster's own bucket and `bound_under`)
   // must get it here: a later re-read of the device row can return a
   // different key, because rotation rewrites device rows (and closes what
   // the old key admitted only afterwards, through a handshake — #767).
-  onVerified?.(pubKeyHex.toLowerCase(), source);
+  onVerified?.(pubKeyHex.toLowerCase(), source, achieved);
   return true;
 }

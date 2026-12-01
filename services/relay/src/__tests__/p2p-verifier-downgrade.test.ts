@@ -75,8 +75,12 @@ function registerAgent(
   db.prepare(
     `INSERT OR REPLACE INTO agent_registry
        (motebit_id, public_key, endpoint_url, capabilities, registered_at,
-        last_heartbeat, expires_at, settlement_address, settlement_modes)
-     VALUES (?, ?, 'http://localhost:9999/mcp', 'web_search', ?, ?, ?, ?, ?)`,
+        last_heartbeat, expires_at, settlement_address, settlement_modes,
+        settlement_address_by_holder)
+     VALUES (?, ?, 'http://localhost:9999/mcp', 'web_search', ?, ?, ?, ?, ?, 1)`,
+    // The worker's identity key wrote this address (device-authority
+    // containment M3: the verifier's registry fallback honours only a
+    // holder-written or derived address).
   ).run(id, publicKey, now, now, now + 3_600_000, addr, modes);
 }
 

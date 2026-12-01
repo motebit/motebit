@@ -41,6 +41,7 @@ import {
   parseBoolEnv,
   parseIntEnv,
   parseFloatEnv,
+  parseFirstPartyIdentitiesEnv,
   FEDERATION_MAX_PEERS_BOUNDS,
   RECONCILIATION_INTERVAL_BOUNDS,
   type EnvSource,
@@ -113,6 +114,9 @@ export function buildRelayConfigFromEnv(
     apiToken: authPosture.kind === "token" ? authPosture.token : undefined,
     authPosture,
     corsOrigin: env.MOTEBIT_CORS_ORIGIN,
+    // The operator's first-party identity list (E-op allowance scope, census
+    // Q7's first-party match). Parsed strictly: it scopes an identity-key write.
+    firstPartyIdentities: parseFirstPartyIdentitiesEnv("MOTEBIT_FIRST_PARTY_IDENTITIES", env),
     // Opt-out boolean (device auth): safe default ON — an operator disables it
     // explicitly. A shadowing literal here would silently drop device-token
     // verification, so it is a registered security boundary.

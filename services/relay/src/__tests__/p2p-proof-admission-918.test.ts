@@ -35,6 +35,7 @@ import {
   JSON_AUTH,
   type FakePaymentChain,
   INSECURE_DEV_POSTURE,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import { toMicro } from "../accounts.js";
 import { mayDiscloseAdmittedTask } from "../tasks.js";
@@ -125,6 +126,7 @@ async function pricedWorker(): Promise<{
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   await relay.app.request(`/api/v1/agents/${worker.motebitId}/listing`, {
     method: "POST",
     headers: JSON_AUTH,

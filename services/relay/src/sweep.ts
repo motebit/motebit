@@ -24,6 +24,7 @@ import { sqliteAccountStoreFor } from "./account-store-sqlite.js";
 import { enqueuePendingWithdrawal } from "./batch-withdrawals.js";
 import { createLogger } from "./logger.js";
 import { superviseInterval, type LoopSupervisor } from "./loop-supervisor.js";
+import { settlementAddressHonoured } from "./settlement-destination.js";
 
 const logger = createLogger({ service: "relay", module: "sweep" });
 
@@ -53,6 +54,7 @@ interface SweepableAgent {
   balance: number;
   settlement_address: string;
   sweep_threshold: number;
+  settlement_address_by_holder: number | null;
 }
 
 /**
@@ -87,7 +89,8 @@ export function startSweepLoop(
         // - Not revoked
         const candidates = db
           .prepare(
-            `SELECT a.motebit_id, r.balance, a.settlement_address, a.sweep_threshold
+            `SELECT a.motebit_id, r.balance, a.settlement_address, a.sweep_threshold,
+                    a.settlement_address_by_holder
              FROM agent_registry a
              JOIN relay_accounts r ON r.motebit_id = a.motebit_id
              WHERE a.sweep_threshold IS NOT NULL
@@ -103,6 +106,21 @@ export function startSweepLoop(
         let totalAmount = 0;
 
         for (const agent of candidates) {
+          // Device-authority containment (M3): pay only an address the
+          // identity's holder derives or wrote. A device-written address is
+          // skipped until the owner re-saves it from a seed device
+          // (settlement-destination.ts).
+          if (
+            !settlementAddressHonoured(
+              db,
+              agent.motebit_id,
+              agent.settlement_address,
+              agent.settlement_address_by_holder,
+            )
+          ) {
+            logger.warn("sweep.skipped_unbound_destination", { motebitId: agent.motebit_id });
+            continue;
+          }
           try {
             // Compute available balance. The sweep moves funds OUT as cash, so
             // it honours both withdrawal holds — dispute-window escrow and the

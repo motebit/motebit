@@ -30,6 +30,7 @@ import {
   generateKeypair,
   mintAudienceToken,
 } from "@motebit/encryption";
+import { deriveSolanaAddress } from "@motebit/wallet-solana";
 import { signedBootstrapBody } from "../relay-registration.js";
 import {
   CURRENT_ELIGIBILITY_KEYS,
@@ -39,6 +40,7 @@ import {
 
 const MASTER = "test-token";
 const AUTH = { "Content-Type": "application/json", Authorization: `Bearer ${MASTER}` };
+/** An address used only where no relay reads it (the older-shape fixture). */
 const WORKER_ADDR = "11111111111111111111111111111112";
 
 /** An x402 facilitator that is never reachable, in-process: no socket is opened. */
@@ -83,10 +85,18 @@ afterEach(async () => {
   globalThis.fetch = realFetch;
 });
 
-/** Register a worker with a settlement address and a priced `web_search` listing. */
-async function pricedWorker(unitCost: number): Promise<string> {
+/**
+ * Register a worker with a settlement address and a priced `web_search`
+ * listing. The address is the worker's own identity-derived wallet — what a
+ * real worker advertises. The relay serves a registered address in this
+ * answer only when it is the worker's derived address or written by its
+ * identity key (device-authority containment, M3); an arbitrary address
+ * written by the operator is not served.
+ */
+async function pricedWorker(unitCost: number): Promise<{ workerId: string; address: string }> {
   const workerId = crypto.randomUUID();
   const kp = await generateKeypair();
+  const address = deriveSolanaAddress(kp.publicKey);
   const registered = await relay.app.request("/api/v1/agents/register", {
     method: "POST",
     headers: AUTH,
@@ -95,7 +105,7 @@ async function pricedWorker(unitCost: number): Promise<string> {
       endpoint_url: "http://localhost:9999/mcp",
       capabilities: ["web_search"],
       public_key: bytesToHex(kp.publicKey),
-      settlement_address: WORKER_ADDR,
+      settlement_address: address,
     }),
   });
   expect(registered.status, await registered.clone().text()).toBe(200);
@@ -108,7 +118,7 @@ async function pricedWorker(unitCost: number): Promise<string> {
     }),
   });
   expect(listed.status, await listed.clone().text()).toBe(200);
-  return workerId;
+  return { workerId, address };
 }
 
 /**
@@ -141,7 +151,7 @@ async function delegatorToken(): Promise<string> {
 
 describe("the p2p-eligibility fixture matches the real relay handler", () => {
   it("the current shape equals what the handler answers an IDENTIFIED caller (the paying client), field for field", async () => {
-    const workerId = await pricedWorker(0.25);
+    const { workerId, address } = await pricedWorker(0.25);
     const token = await delegatorToken();
     // The client's own request: its signed token, and the query it builds for
     // a session that opted into paying new agents.
@@ -153,7 +163,7 @@ describe("the p2p-eligibility fixture matches the real relay handler", () => {
     const real = (await res.json()) as Record<string, unknown>;
 
     const fixture = currentEligibilityAnswer({
-      settlementAddress: WORKER_ADDR,
+      settlementAddress: address,
       expectedAmountMicro: 250_000,
       expectedFeeMicro: 13_158,
     });
@@ -166,7 +176,7 @@ describe("the p2p-eligibility fixture matches the real relay handler", () => {
   });
 
   it("without the cold-start acknowledgment the same identified caller is refused (the request above is the caller-bound path)", async () => {
-    const workerId = await pricedWorker(0.25);
+    const { workerId } = await pricedWorker(0.25);
     const token = await delegatorToken();
     const res = await relay.app.request(
       `/api/v1/agents/${workerId}/p2p-eligibility?capability=web_search`,

@@ -19,7 +19,12 @@ import type { SyncRelay } from "../index.js";
 import { resolveP2pPaymentRequest } from "@motebit/runtime";
 import { generateKeypair, bytesToHex, createSignedToken } from "@motebit/encryption";
 import { deriveSolanaAddress } from "@motebit/wallet-solana";
-import { JSON_AUTH, createTestRelay, createAgent } from "./test-helpers.js";
+import {
+  JSON_AUTH,
+  createTestRelay,
+  createAgent,
+  holderWroteSettlementAddresses,
+} from "./test-helpers.js";
 
 const ORIGIN_URL = "http://origin.m1-legit.test";
 const CUSTODY_ADDR = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgHkv";
@@ -65,6 +70,7 @@ describe("M1 controls: legitimate local P2P hires are unchanged", () => {
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(origin);
     await origin.app.request(`/api/v1/agents/${motebitId}/listing`, {
       method: "POST",
       headers: JSON_AUTH,

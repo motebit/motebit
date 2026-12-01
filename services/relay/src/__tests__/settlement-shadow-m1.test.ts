@@ -23,7 +23,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { SyncRelay } from "../index.js";
 import { resolveP2pPaymentRequest } from "@motebit/runtime";
 import { generateKeypair, bytesToHex, createSignedToken } from "@motebit/encryption";
-import { JSON_AUTH, createTestRelay, createAgent } from "./test-helpers.js";
+import {
+  JSON_AUTH,
+  createTestRelay,
+  createAgent,
+  holderWroteSettlementAddresses,
+} from "./test-helpers.js";
 import { createTaskRouter } from "../task-routing.js";
 
 const ORIGIN_URL = "http://origin.m1.test";
@@ -56,6 +61,7 @@ describe("M1: a federation peer cannot redirect a LOCAL worker's settlement", ()
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(origin);
     await origin.app.request(`/api/v1/agents/${worker.motebitId}/listing`, {
       method: "POST",
       headers: JSON_AUTH,
