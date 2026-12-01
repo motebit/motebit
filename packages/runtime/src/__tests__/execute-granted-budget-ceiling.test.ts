@@ -1,8 +1,8 @@
 /**
  * The granted dry-run quote (`executeGrantedDelegation({ dryRun: true })`)
- * applies the same per-leg check and ceiling compare as the live path's
- * pre-broadcast check, through one shared helper, so the quote and the pay
- * cannot drift.
+ * applies the same per-leg check and ceiling compare as the live path: the
+ * ceiling is passed INTO the shared resolver, which compares it at every
+ * priced exit before the price binds, so the quote and the pay cannot drift.
  *
  * Each test asserts the CODE: on the parent commit the meter already refuses
  * a NaN amount as `unmeterable_action`, so a bare "refused" is green there.
@@ -170,15 +170,24 @@ describe("executeGrantedDelegation dry run — resolved legs under the per-call 
     relay = {};
   });
 
-  it("a listing unit_cost of 'abc' (a NaN leg) ⇒ code budget_exceeded", async () => {
+  it("a unit_cost of 'abc' is unrankable ⇒ code no_routing (never priced)", async () => {
     relay = { unitCost: "abc" };
+    const result = await dryRun(1_000_000);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe("no_routing");
+  });
+
+  it("a pre-flight of worker 5000000 / fee -4000000 under a 1000000 ceiling ⇒ code budget_exceeded", async () => {
+    relay = { preflight: { amount: 5_000_000, fee: -4_000_000 } };
     const result = await dryRun(1_000_000);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.code).toBe("budget_exceeded");
   });
 
-  it("a pre-flight of worker 5000000 / fee -4000000 under a 1000000 ceiling ⇒ code budget_exceeded", async () => {
-    relay = { preflight: { amount: 5_000_000, fee: -4_000_000 } };
+  it("a $2 listing under a 1000000 ceiling ⇒ code budget_exceeded, from the resolver (the ceiling is threaded into it)", async () => {
+    // No pre-flight amounts: the listing path. The dry run has no compare of
+    // its own; only the resolver's, reached through `maxTotalMicro`.
+    relay = { unitCost: 2 };
     const result = await dryRun(1_000_000);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.code).toBe("budget_exceeded");

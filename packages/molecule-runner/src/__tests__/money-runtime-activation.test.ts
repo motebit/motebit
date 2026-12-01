@@ -160,9 +160,9 @@ function stubRelayAndRpcFetch() {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith("/.well-known/motebit.json")) return jsonResponse(SIGNED_RELAY_METADATA);
       if (url.startsWith(SOLANA_RPC)) {
-        // The REAL sovereign rail the builder constructed reaches here on the
-        // payment leg. Refusing it proves the transcript minted BEFORE
-        // broadcast — the reveals-never-authorizes ordering.
+        // The REAL sovereign rail the builder constructed would reach here on
+        // a payment leg; the dry-run quote below never pays, so it is never
+        // asked.
         return new Response("rpc unavailable (test)", { status: 503 });
       }
       if (url.includes("/api/v1/agents/discover"))
@@ -207,7 +207,7 @@ describe("defaultCreateMoneyRuntime — transcript producer ACTIVE at the compos
     vi.unstubAllGlobals();
   });
 
-  it("a ranked paid hire through the REAL builder mints a transcript signed by the BUILDER-wired identity keys", async () => {
+  it("a ranked paid quote through the REAL builder mints a transcript signed by the BUILDER-wired identity keys", async () => {
     const identity = await realIdentity();
     const cfg = moneyConfig();
 
@@ -233,20 +233,22 @@ describe("defaultCreateMoneyRuntime — transcript producer ACTIVE at the compos
     const token = await mintTick(grant, identity);
 
     stubRelayAndRpcFetch();
+    // A transcript is minted only for a committed payment, or for a
+    // successful dry-run quote (docs/doctrine/routing-decision-transcript.md,
+    // the signing rule): the quote is the hire's routing decision, signed by
+    // the same keys a live hire's would be — and it moves no money.
     const exec = await runtime.executeGrantedDelegation({
       capability: "research",
       prompt: "activation probe",
       delegation: { token, grant },
-      dryRun: false,
+      dryRun: true,
     });
     runtime.stop?.();
+    expect(exec.ok).toBe(true);
 
-    // The payment leg ran the real rail against the refused RPC — the hire
-    // itself is EXPECTED to fail. The guarantee under test survives that:
-    expect(exec).toBeTypeOf("object");
-
-    // ACTIVATION: the producer minted during selection. Absent builder key
-    // wiring (#357 reintroduced) this array is empty and the test goes red.
+    // ACTIVATION: the producer minted for the quote's ranked selection.
+    // Absent builder key wiring (#357 reintroduced) this array is empty and
+    // the test goes red.
     const transcripts = runtime.getRecentRoutingTranscripts();
     expect(transcripts).toHaveLength(1);
     const t = transcripts[0]!;

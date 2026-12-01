@@ -19,7 +19,11 @@ import {
   PaidIntentLedger,
   createInMemoryStorage,
   selectAndRunDelegation,
+  resolveAndSubmitP2pDelegation,
+  createMoneyMeter,
 } from "../index";
+import { InMemoryGrantSpendStore } from "@motebit/policy";
+import { wrapP2pPaymentWithMeter } from "../money-meter.js";
 import { FOREIGN_CALL } from "./helpers/foreign-call";
 import {
   SIGNING_PINNED_HEX,
@@ -380,5 +384,65 @@ describe("inside another principal's task, the owner's prior payment is not disc
     const own = await runToolHandler(runtime.getToolRegistry(), "delegate_to_agent", args);
     expect(own.error).toContain("owner-task-7");
     expect(pay).not.toHaveBeenCalled();
+  });
+});
+
+describe("the grant meter is the only reservation (F1)", () => {
+  it("two concurrent grant-authorized hires, each under the window ceiling but over it together: exactly one broadcasts, the other is money_meter_denied cumulative_exceeded", async () => {
+    // Driven through the meter-wrapped builder and the resolver directly:
+    // one runtime would refuse the second concurrent call ("Already
+    // processing") and mask the race. Each hire is $0.25 + its fee leg
+    // (263_158 micro); the window allows 400_000 — one, not both.
+    stub(new Set(["task-1", "task-2"]));
+    const meter = createMoneyMeter(new InMemoryGrantSpendStore());
+    // Distinct, ASCENDING tick nonces in the order the meter is consulted, so
+    // the replay guard can never be what denies the second hire.
+    let nextNonce = 1_000;
+    const nonces: number[] = [];
+    const activeGrant = () => {
+      const nonce = nextNonce++;
+      nonces.push(nonce);
+      return {
+        grant_id: "grant-window-1",
+        verified_at: 1,
+        token_issued_at: nonce,
+        spend_ceiling: {
+          schema: "motebit.spend-ceiling.v1" as const,
+          cumulative_limit_micro: 400_000,
+          window_ms: 3_600_000,
+        },
+      };
+    };
+    const broadcasts: string[] = [];
+    const raw = async (req: { workerAddress: string }): Promise<P2pPaymentProof> => {
+      broadcasts.push(req.workerAddress);
+      return mkProof();
+    };
+    const builder = wrapP2pPaymentWithMeter(raw, activeGrant, meter);
+    const one = (cap: string) =>
+      resolveAndSubmitP2pDelegation({
+        motebitId: ME,
+        syncUrl: RELAY,
+        authToken: async () => "t",
+        prompt: "research X",
+        capability: cap,
+        relayPublicKeyHex: SIGNING_PINNED_HEX,
+        buildP2pPayment: builder,
+        acknowledgeNoHistoryRisk: true,
+        logger: { warn: () => {} },
+      });
+    vi.useFakeTimers();
+    const both = Promise.all([one("web_search"), one("summarize")]);
+    await advanceAfterRealAsync(10_000);
+    const results = await both;
+
+    expect(nonces).toHaveLength(2);
+    expect(nonces[1]!).toBeGreaterThan(nonces[0]!);
+    expect(broadcasts).toHaveLength(1);
+    const denied = results.filter((r) => !r.ok && r.error.code === "money_meter_denied");
+    expect(denied).toHaveLength(1);
+    const d = denied[0]!;
+    // Fixture integrity: the denial is the window, never the replay guard.
+    if (!d.ok) expect(d.error.denial).toBe("cumulative_exceeded");
   });
 });
