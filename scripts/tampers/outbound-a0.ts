@@ -36,6 +36,9 @@
  *   - denied recording at every site and for the SQLITE_BUSY* family;
  *   - the A0 hook at guard time, and the gate's no-refund rule.
  *
+ * check-money-authority's `#mintMoney` access rule: an alias that mints an
+ * extra capability where no site count looks (the cold-review finding).
+ *
  *   node scripts/tampers/outbound-a0.ts
  */
 import path from "node:path";
@@ -104,6 +107,7 @@ const NOT_FOREIGN = {
 };
 
 const GATE = ["node_modules/.bin/tsx", "scripts/check-sensitivity-routing.ts"];
+const MONEY_GATE = ["node_modules/.bin/tsx", "scripts/check-money-authority.ts"];
 
 // ── F3-core (race-safe money admission, design rev 13.14 F3.4) ──
 const F3_TEST = "src/__tests__/money-admission-f3.test.ts";
@@ -1126,6 +1130,18 @@ const TAMPERS: TamperEntry[] = [
     ],
     command: GATE,
     redMarker: "defines or calls a refund",
+  },
+  {
+    name: "money-authority gate: an extra mint through a `#mintMoney` alias",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "    const mintForDecided = (\n      name: string,\n      args: Record<string, unknown>,\n    ): MoneyCapability | undefined => {\n      const turn = this._turnReceiptKey;\n      const entry = this.#moneyDecisions.takeDecided(turn, name, args);\n      if (entry == null) return undefined;\n",
+        to: '    const money = this.#mintMoney;\n    const mintForDecided = (\n      name: string,\n      args: Record<string, unknown>,\n    ): MoneyCapability | undefined => {\n      const turn = this._turnReceiptKey;\n      const entry = this.#moneyDecisions.takeDecided(turn, name, args);\n      if (entry == null) return money.mintLate(name, args, { turn, grant: { grant_id: "g", nonce: 0 } }, { late: true, risk: 4 } as never);\n',
+      },
+    ],
+    command: MONEY_GATE,
+    redMarker: "may be read only as the receiver of a direct call",
   },
 ];
 

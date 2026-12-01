@@ -597,6 +597,110 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
   );
 }
 
+// === 6a. `#mintMoney` is read only as a direct call receiver ============
+// The mint-site counts below are only complete if every mint is spelled
+// `this.#mintMoney.<method>(…)`. An alias (`const m = this.#mintMoney`), an
+// argument (`f(this.#mintMoney)`), a destructure, a computed access
+// (`this.#mintMoney["mintLate"]`), a detached method (`.mintLate.call(…)`,
+// `.bind`) or a non-`this` receiver would mint where no count looks. So the
+// rule is syntactic and total (TypeScript AST over the whole file): every
+// `#mintMoney` occurrence is either the one constructor write
+// (`this.#mintMoney = …`), the field declaration, or the receiver of a direct
+// call `this.#mintMoney.<identifier>(…)`. The per-method call counts come
+// from the same walk, so a line break inside a mint cannot hide it either.
+const MINT_MONEY_FIELD = "#mintMoney";
+interface MintMoneyAccess {
+  violations: string[];
+  calls: Map<string, number>;
+  writes: number;
+}
+function mintMoneyAccess(fileName: string, source: string): MintMoneyAccess {
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
+  const out: MintMoneyAccess = { violations: [], calls: new Map(), writes: 0 };
+  const where = (n: ts.Node): string => {
+    const { line } = sf.getLineAndCharacterOfPosition(n.getStart(sf));
+    return `${fileName}:${line + 1}  ${n.parent.getText(sf).split("\n")[0]!.trim()}`;
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isPrivateIdentifier(node) && node.text === MINT_MONEY_FIELD) {
+      const parent = node.parent;
+      if (ts.isPropertyDeclaration(parent) && parent.name === node) {
+        // the field declaration itself
+      } else if (
+        ts.isPropertyAccessExpression(parent) &&
+        parent.name === node &&
+        parent.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        const use = parent.parent;
+        if (
+          ts.isBinaryExpression(use) &&
+          use.left === parent &&
+          use.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        ) {
+          out.writes++;
+        } else if (
+          ts.isPropertyAccessExpression(use) &&
+          use.expression === parent &&
+          ts.isIdentifier(use.name) &&
+          ts.isCallExpression(use.parent) &&
+          use.parent.expression === use
+        ) {
+          out.calls.set(use.name.text, (out.calls.get(use.name.text) ?? 0) + 1);
+        } else {
+          out.violations.push(where(parent));
+        }
+      } else {
+        out.violations.push(where(node));
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
+}
+// Self-test: each planted form must be reported; the clean form must not.
+const MINT_MONEY_SELFTEST: Record<string, string> = {
+  alias:
+    "class R {\n  readonly #mintMoney = m;\n  f() {\n    const money = this.#mintMoney;\n    return money.mintLate(1);\n  }\n}\n",
+  argument:
+    "class R {\n  readonly #mintMoney = m;\n  f() {\n    return g(this.#mintMoney);\n  }\n}\n",
+  destructure:
+    "class R {\n  readonly #mintMoney = m;\n  f() {\n    const { mintLate } = this.#mintMoney;\n    return mintLate(1);\n  }\n}\n",
+  computed:
+    'class R {\n  readonly #mintMoney = m;\n  f() {\n    return this.#mintMoney["mintLate"](1);\n  }\n}\n',
+  detached:
+    "class R {\n  readonly #mintMoney = m;\n  f() {\n    return this.#mintMoney.mintLate.call(null, 1);\n  }\n}\n",
+  other_receiver:
+    "class R {\n  readonly #mintMoney = m;\n  f(o: R) {\n    return o.#mintMoney.mintLate(1);\n  }\n}\n",
+};
+const MINT_MONEY_SELFTEST_CLEAN =
+  "class R {\n  readonly #mintMoney: M;\n  constructor() {\n    this.#mintMoney = m;\n  }\n  f() {\n    return this.#mintMoney\n      .mintLate(1);\n  }\n}\n";
+{
+  const missed = Object.entries(MINT_MONEY_SELFTEST)
+    .filter(([form, src]) => mintMoneyAccess(`${form}.ts`, src).violations.length === 0)
+    .map(([form]) => form);
+  const clean = mintMoneyAccess("clean.ts", MINT_MONEY_SELFTEST_CLEAN);
+  if (
+    missed.length > 0 ||
+    clean.violations.length > 0 ||
+    clean.writes !== 1 ||
+    clean.calls.get("mintLate") !== 1
+  ) {
+    fail(
+      "assertion 6a self-test: the `#mintMoney` access rule " +
+        (missed.length > 0 ? `no longer reports these planted forms: ${missed.join(", ")}` : "") +
+        (clean.violations.length > 0 || clean.writes !== 1 || clean.calls.get("mintLate") !== 1
+          ? " misreads the clean form (a direct call across a line break and one constructor write)"
+          : "") +
+        ". Fix mintMoneyAccess in scripts/check-money-authority.ts until every MINT_MONEY_SELFTEST form is reported.",
+    );
+  } else {
+    console.log(
+      `check-money-authority: #mintMoney access rule self-test ${Object.keys(MINT_MONEY_SELFTEST).length}/${Object.keys(MINT_MONEY_SELFTEST).length} planted forms reported (alias, argument, destructure, computed, detached, other receiver); clean form passes.`,
+    );
+  }
+}
+
 // === 6. The R4 handler is unreachable without the runtime capability =====
 // A static scan cannot see every route to `execute` (structural typing; see
 // assertion 5's aperture). The enforcement is a RUNTIME object: the runtime's
@@ -623,7 +727,22 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
   const runtime = readFile("packages/runtime/src/motebit-runtime.ts") ?? "";
   const verifier = readFile("packages/runtime/src/grant-verifier.ts") ?? "";
   const capability = readFile("packages/runtime/src/money-capability.ts") ?? "";
+  const access = mintMoneyAccess("packages/runtime/src/motebit-runtime.ts", runtime);
+  const astMints = (m: string): number => access.calls.get(m) ?? 0;
   const checks: Array<[boolean, string]> = [
+    [
+      access.violations.length === 0 && access.writes === 1,
+      `\`#mintMoney\` may be read only as the receiver of a direct call \`this.#mintMoney.<method>(…)\` and written once in the constructor — an alias, argument, destructure, computed or detached access mints where no site count looks. Found ${access.writes} write(s) and ${access.violations.length} other access(es):\n${access.violations.map((v) => `  - ${v}`).join("\n")}\nFix: call \`this.#mintMoney.<method>(…)\` directly at the gate-decided site`,
+    ],
+    [
+      astMints("mintMetered") === 2 &&
+        astMints("mintLate") === 2 &&
+        astMints("mintHumanApproved") === 1 &&
+        [...access.calls.keys()].every((m) =>
+          ["mintMetered", "mintLate", "mintHumanApproved", "isLive"].includes(m),
+        ),
+      `the AST count of \`this.#mintMoney.<method>(…)\` calls must be 2 mintMetered, 2 late, 1 human-approved (plus \`isLive\` reads) — found ${JSON.stringify(Object.fromEntries(access.calls))}`,
+    ],
     [
       /readonly #tools = new Map/.test(registry) && !/private tools\b/.test(registry),
       "SimpleToolRegistry's handler map must be ECMAScript-private (`readonly #tools`) — a TS `private` map is readable by bracket access, handing out the money handler",
@@ -704,7 +823,8 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
       "check-money-authority: runtime capability — 4 files checked (simple-tool-registry, " +
         "motebit-runtime, grant-verifier, money-capability): #tools private, capability consumed " +
         "before the handler, guard install-once, kind-at-mint (2 metered-with-ticket, 2 late, " +
-        "1 human-approved site; ticketless metered refused), produced-grant + delegator pinning.",
+        "1 human-approved site; ticketless metered refused; `#mintMoney` read only as a direct " +
+        "call receiver, by AST), produced-grant + delegator pinning.",
     );
   }
 }

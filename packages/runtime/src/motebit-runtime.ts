@@ -5783,13 +5783,15 @@ export class MotebitRuntime {
           ? this.#mintMoney.mintMetered(name, args, scope, entry.decided, entry.ticket)
           : undefined;
     };
-    const money = this.#mintMoney;
+    // `execute` is an arrow so `this` stays the runtime: the minter is read
+    // only as `this.#mintMoney.<method>(…)`, never aliased (the
+    // check-money-authority access rule).
     return {
       list: () => inner.list(),
       register: (tool, handler) => inner.register(tool, handler),
       replace: inner.replace?.bind(inner),
       unregister: inner.unregister?.bind(inner),
-      async execute(name: string, args: Record<string, unknown>, call?: ToolCall) {
+      execute: async (name: string, args: Record<string, unknown>, call?: ToolCall) => {
         // #943: the call context is forwarded — with the money capability
         // for a money call the loop's gate allowed under a produced grant
         // and phase 1 prepared (never otherwise: no record, no capability).
@@ -5808,7 +5810,7 @@ export class MotebitRuntime {
         // committed, and the refusal is recorded DENIED, with its own text.
         if (
           capability != null &&
-          money.isLive(capability) &&
+          this.#mintMoney.isLive(capability) &&
           !isOutboundSensitivityRefusal(result) &&
           !isMoneyAdmissionRefusal(result)
         ) {
@@ -7272,10 +7274,11 @@ export class MotebitRuntime {
     const principal = TurnPrincipal.of(options.caller.principal === "foreign");
     // The outbound-sensitivity refusal (A0), BEFORE the meter and the money
     // capability: a refused R4 outbound call spends no ceiling and no nonce.
-    // The same hook the registry runs; recorded DENIED in the ledger. (A
-    // tier that rises during the meter's await is refused later by the
-    // registry hook, after the charge — an open defect against criterion 5;
-    // see the TODO at the meter call.)
+    // The same hook the registry runs; recorded DENIED in the ledger. Nothing
+    // is charged before the money guard (F3): phase 1 below only prepares,
+    // and the registry's guard commits the ticket after every refuser has run
+    // — so a tier that rises during the prepare's await is refused by the
+    // registry hook with the authority still unspent (criterion 5).
     const refusedOutbound = this.outboundToolRefusal(toolDef, {
       destination: OWNER_ACT,
       principal,
