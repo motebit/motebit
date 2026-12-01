@@ -29,7 +29,7 @@ Memories emerge from conversation but aren't transcripts — they're distilled f
 - **Hebbian co-retrieval**: memories that appear together form Related edges; strengthened by repeated co-retrieval
 - **Episodic-to-semantic synthesis**: short-lived episodic memories (3-day half-life) consolidate into long-term facts
 - **Sensitivity levels**: None (indefinite retention), Personal (1 year), Medical/Financial (90 days), Secret (30 days)
-- **Deletion certificates**: cryptographic proof that sensitive memories were removed
+- **Deletion certificates**: a signed record that the delete operation ran on a memory, at a time, under the retention policy; not proof that every copy of the content is gone
 - **Injection defense**: ContentSanitizer scans candidates; injection-flagged get confidence capped to 0.3 (fast decay). Context boundary wrapping with escape prevention
 
 ## Intelligence

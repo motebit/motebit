@@ -624,8 +624,8 @@ export class SqliteEventStore implements EventStoreAdapter {
   async truncateBeforeHorizon(motebitId: string, horizonTs: number): Promise<number> {
     // `append_only_horizon` whole-prefix truncation per
     // docs/doctrine/retention-policy.md §"Decision 4". Strict less-than
-    // — entries at exactly `horizonTs` survive (the cert claims
-    // unrecoverability of entries BEFORE the horizon).
+    // — entries at exactly `horizonTs` survive (the cert records the
+    // truncation of entries BEFORE the horizon, not physical erasure).
     const info = this.db
       .prepare("DELETE FROM events WHERE motebit_id = ? AND timestamp < ?")
       .run(motebitId, horizonTs);
@@ -860,7 +860,7 @@ export class SqliteMemoryStorage implements MemoryStorageAdapter {
 
   async eraseNode(nodeId: string): Promise<void> {
     // Atomic: erase the node row and every edge referencing it.
-    // mutable_pruning cert (decision 7) attests bytes-unrecoverable.
+    // mutable_pruning cert (decision 7) attests this erase ran, not physical erasure.
     this.db.transaction(() => {
       this.db
         .prepare(`DELETE FROM memory_edges WHERE source_id = ? OR target_id = ?`)
@@ -4238,11 +4238,17 @@ class BetterSqliteDriver implements DatabaseDriver {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private inner: any;
 
-  constructor(dbPath: string) {
-    const require = createRequire(import.meta.url);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const Database = require("better-sqlite3");
+  /** `Database` is the better-sqlite3 constructor that already passed the load probe. */
+  constructor(Database: BetterSqlite3Constructor, dbPath: string) {
     this.inner = new Database(dbPath);
+    // Read once so a file that is not a database (SQLITE_NOTADB) fails in
+    // the open phase, not later inside the schema — closing the handle.
+    try {
+      this.inner.prepare("SELECT count(*) FROM sqlite_master").get();
+    } catch (err: unknown) {
+      this.inner.close();
+      throw err;
+    }
   }
 
   exec(sql: string): void {
@@ -4272,26 +4278,129 @@ class BetterSqliteDriver implements DatabaseDriver {
 }
 /* eslint-enable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return */
 
-/**
- * Sync convenience factory — uses better-sqlite3.
- * Throws if better-sqlite3 is not installed.
- */
-export function createMotebitDatabase(dbPath: string): MotebitDatabase {
-  const driver = new BetterSqliteDriver(dbPath);
-  return createMotebitDatabaseFromDriver(driver);
+/** better-sqlite3 is an optionalDependency, loaded lazily so a missing module is catchable. */
+function defaultLoadBetterSqlite3(): unknown {
+  const require = createRequire(import.meta.url);
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require("better-sqlite3");
+}
+
+export interface OpenMotebitDatabaseOptions {
+  /**
+   * Returns the better-sqlite3 `Database` constructor. Default: `require("better-sqlite3")`.
+   * A seam for tests that simulate a module-load failure or observe the handle.
+   */
+  loadBetterSqlite3?: () => unknown;
 }
 
 /**
- * Async factory with fallback.
- * Tries better-sqlite3 first; if unavailable, falls back to sql.js (WASM).
+ * Sync factory — better-sqlite3 only, never a fallback.
+ *
+ * Throws `DatabaseOpenError`:
+ *   - `native_unavailable` when better-sqlite3 cannot be loaded;
+ *   - `open_failed` when it loads but cannot open `dbPath`;
+ *   - `schema_failed` when the schema, a migration, or a store's statement
+ *     fails against the opened file. The handle is closed first, so a
+ *     refused open never leaves the file held.
  */
-export async function openMotebitDatabase(dbPath: string): Promise<MotebitDatabase> {
+export function createMotebitDatabase(
+  dbPath: string,
+  options: OpenMotebitDatabaseOptions = {},
+): MotebitDatabase {
+  // Phase 1 — LOAD. Only an error here means "better-sqlite3 cannot be
+  // loaded": the addon loads lazily inside the constructor, so the probe
+  // constructs an anonymous in-memory database.
+  const Database = loadBetterSqlite3Probed(dbPath, options.loadBetterSqlite3);
+
+  // Phase 2 — OPEN the file.
+  let driver: BetterSqliteDriver;
   try {
-    return createMotebitDatabase(dbPath);
-  } catch {
-    // better-sqlite3 not available — fall back to sql.js
-    const { SqlJsDriver } = await import("./sqljs-driver.js");
-    const driver = await SqlJsDriver.open(dbPath);
+    driver = new BetterSqliteDriver(Database, dbPath);
+  } catch (err: unknown) {
+    throw new DatabaseOpenError("open_failed", dbPath, err);
+  }
+
+  // Phase 3 — SCHEMA (pragmas, initSchema, migrations, store statements).
+  try {
     return createMotebitDatabaseFromDriver(driver);
+  } catch (err: unknown) {
+    const repair = knownRepair(driver);
+    try {
+      driver.close();
+    } catch {
+      // The schema error is the one to report; a close failure adds nothing.
+    }
+    throw new DatabaseOpenError("schema_failed", dbPath, err, repair ? { repair } : {});
   }
 }
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type BetterSqlite3Constructor = new (path: string) => any;
+
+function loadBetterSqlite3Probed(
+  dbPath: string,
+  load: () => unknown = defaultLoadBetterSqlite3,
+): BetterSqlite3Constructor {
+  try {
+    const Database = load() as BetterSqlite3Constructor;
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+    const probe = new Database(":memory:");
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access
+    probe.close();
+    return Database;
+  } catch (err: unknown) {
+    throw new DatabaseOpenError("native_unavailable", dbPath, err);
+  }
+}
+
+/**
+ * The exact manual repair for a known schema shape, or undefined. Read-only.
+ * S3 (a desktop build created the file first): the CLI's migration that adds
+ * `events.device_id` was skipped by the shared `user_version`.
+ */
+function knownRepair(driver: DatabaseDriver): string | undefined {
+  try {
+    const cols = driver.prepare("PRAGMA table_info(events)").all() as { name: string }[];
+    if (cols.length > 0 && !cols.some((c) => c.name === "device_id")) {
+      return "ALTER TABLE events ADD COLUMN device_id TEXT";
+    }
+  } catch {
+    // No hint is better than a wrong one.
+  }
+  return undefined;
+}
+
+/**
+ * Async factory. better-sqlite3 always; the sql.js (WASM) fallback ONLY for
+ * `:memory:` and ONLY when better-sqlite3 cannot be loaded at all.
+ *
+ * A file-backed path never falls back: sql.js reads only the main file
+ * (ignoring the `-wal`) and writes the whole file back, which destroys data
+ * other processes committed. Every other failure — an SQLite error, a schema
+ * or prepare failure — is a `DatabaseOpenError`, never a fallback.
+ */
+export async function openMotebitDatabase(
+  dbPath: string,
+  options: OpenMotebitDatabaseOptions = {},
+): Promise<MotebitDatabase> {
+  try {
+    return createMotebitDatabase(dbPath, options);
+  } catch (err: unknown) {
+    if (
+      err instanceof DatabaseOpenError &&
+      err.kind === "native_unavailable" &&
+      dbPath === ":memory:"
+    ) {
+      const { SqlJsDriver } = await import("./sqljs-driver.js");
+      const driver = await SqlJsDriver.open(dbPath);
+      return createMotebitDatabaseFromDriver(driver);
+    }
+    throw err;
+  }
+}
+
+// The typed open refusal. Imported here, at the end, so the schema's line
+// numbers (cited by the identity-authority census) stay where they were.
+import { DatabaseOpenError } from "./driver.js";
+export { DatabaseOpenError, sqliteBackupCommand, sqliteRunCommand } from "./driver.js";
+export type { DatabaseOpenErrorKind, DatabaseOpenErrorDetail } from "./driver.js";

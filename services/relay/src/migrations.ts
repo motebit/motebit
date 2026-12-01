@@ -2834,4 +2834,35 @@ export const relayMigrations: Migration[] = [
       );
     },
   },
+  {
+    version: 62,
+    name: "pairing_key_transfer_retention",
+    up: (db) => {
+      // `pairing_sessions.key_transfer_payload` is the identity SEED encrypted
+      // to a claiming device's X25519 key. Until this change nothing cleared it
+      // (only a succession did), and the unauthenticated status route served
+      // it for any pairing id with no expiry check. The routes now refuse
+      // after `expires_at` and the task-cleanup loop clears expired and denied
+      // sessions; this clears the history the same way. Every session
+      // approved before this deploy is past its five-minute window, so
+      // "expired" covers the approved (finished) ones; a session still inside
+      // its window is left to the sweep. Copies already taken — Litestream
+      // replicas, backups, logs — are not recalled by this.
+      const has = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pairing_sessions'")
+        .get();
+      if (has === undefined) return;
+      // Cleared by ALLOWLIST: only the public `identity_pubkey_check` stays
+      // (the identity-authority census reads it to recognise a paired
+      // device's key); the encrypted seed and every other field go. A row
+      // with no check, or one that is not JSON, becomes NULL.
+      const cleared = `CASE WHEN json_valid(key_transfer_payload) AND json_type(key_transfer_payload, '$.identity_pubkey_check') = 'text'
+        THEN json_object('identity_pubkey_check', json_extract(key_transfer_payload, '$.identity_pubkey_check'))
+        ELSE NULL END`;
+      db.prepare(
+        `UPDATE pairing_sessions SET key_transfer_payload = ${cleared}
+         WHERE key_transfer_payload IS NOT NULL AND (expires_at < ? OR status = 'denied')`,
+      ).run(Date.now());
+    },
+  },
 ];

@@ -127,7 +127,7 @@ export class InMemoryEventStore implements EventStoreAdapter {
 
   truncateBeforeHorizon(motebitId: string, horizonTs: number): Promise<number> {
     // Whole-prefix truncation per `append_only_horizon` semantics.
-    // Entries with `timestamp < horizonTs` are unrecoverable after
+    // Entries with `timestamp < horizonTs` are no longer served after
     // this returns; the seenIds replay-defense set DOES NOT clear, so
     // resurfacing a truncated event_id still fails the dedup check.
     const before = this.events.length;

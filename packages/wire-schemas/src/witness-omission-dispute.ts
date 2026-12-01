@@ -173,7 +173,7 @@ const HorizonWitnessRequestBodySchema = z
     horizon_ts: z
       .number()
       .describe(
-        "Unix milliseconds. Entries with `timestamp < horizon_ts` will be unrecoverable once the cert is finalized. Witnesses attest they accept the horizon at this value.",
+        "Unix milliseconds. Entries with `timestamp < horizon_ts` will be truncated from the log and no longer served once the cert is finalized (the cert records the truncation, not physical erasure of the bytes). Witnesses attest they accept the horizon at this value.",
       ),
     issued_at: z
       .number()

@@ -119,8 +119,8 @@ const TAMPERS: TamperEntry[] = [
       },
       {
         file: PRIVACY,
-        from: "    // Erase the memory node row (decision 7: erase, not soft tombstone).\n",
-        to: "    await this.redactEventContent(nodeId);\n    // Erase the memory node row (decision 7: erase, not soft tombstone).\n",
+        from: "    // Erase the memory (row removal, not tombstone) per decision 7.\n",
+        to: "    await this.redactEventContent(nodeId);\n    // Erase the memory (row removal, not tombstone) per decision 7.\n",
       },
     ],
     pkg: "@motebit/privacy-layer",

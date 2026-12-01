@@ -280,7 +280,7 @@ export class DeleteManager {
       this.signer.privateKey,
     );
 
-    // Erase the memory node row (decision 7: erase, not soft tombstone).
+    // Erase the memory (row removal, not tombstone) per decision 7.
     // Logical removal: physical erasure of the store's old bytes is not claimed.
     await this.memoryGraph.deleteMemory(nodeId);
 

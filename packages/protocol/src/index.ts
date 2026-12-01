@@ -3287,7 +3287,8 @@ export interface EventStoreAdapter {
    * `truncateBeforeHorizon` is the storage operation behind an
    * `append_only_horizon` deletion certificate per
    * docs/doctrine/retention-policy.md §"Decision 4". Whole-prefix
-   * truncation only — entries before `horizonTs` are unrecoverable.
+   * truncation only — entries before `horizonTs` are no longer served
+   * (the cert records the truncation, not physical erasure of the bytes).
    *
    * Optional in phase 4a (local-only horizon advance ships first).
    * Phase 4b tightens to required once federation co-witness lands and
