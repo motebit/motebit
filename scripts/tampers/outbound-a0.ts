@@ -38,8 +38,9 @@
  *
  * check-money-authority's `#mintMoney` access rule: an alias that mints an
  * extra capability where no site count looks (the cold-review finding); the
- * factory result bound to a constructor local that mints uncounted; and a
- * mint moved into a new method with the per-kind count unchanged (each kind
+ * factory result bound to a constructor local that mints uncounted; the same
+ * local bound through a chained assignment; a dynamic import of the
+ * money-capability module; and a mint moved into a new method with the per-kind count unchanged (each kind
  * is bound to its enclosing scope).
  *
  *   node scripts/tampers/outbound-a0.ts
@@ -1165,6 +1166,39 @@ const TAMPERS: TamperEntry[] = [
     ],
     command: MONEY_GATE,
     redMarker: "factory result must be the right-hand side of `this.#mintMoney = …`",
+  },
+  {
+    name: "money-authority gate: the factory write chained into a constructor local that mints uncounted",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "    this.#mintMoney = createMoneyCapabilityAuthority({\n",
+        to: "    const money = this.#mintMoney = createMoneyCapabilityAuthority({\n",
+      },
+      {
+        file: RUNTIME_SRC,
+        from: "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n",
+        to:
+          "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+          '    (this as any).leakMint = (n: string, a: Record<string, unknown>) => money.mintLate(n, a, { turn: null, grant: { grant_id: "g", nonce: 0 } } as never, { late: true, risk: 4 } as never);\n',
+      },
+    ],
+    command: MONEY_GATE,
+    redMarker: "the write must be the whole statement `this.#mintMoney = …;`",
+  },
+  {
+    name: "money-authority gate: the factory reached through a dynamic import of its module",
+    edits: [
+      {
+        file: RUNTIME_SRC,
+        from: "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n",
+        to:
+          "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+          '    void import("./money-capability.js").then((m) => { (this as any).leakAuthority = (m as any)["create" + "MoneyCapabilityAuthority"]({} as never); });\n',
+      },
+    ],
+    command: MONEY_GATE,
+    redMarker: "dynamic import() of the money-capability module",
   },
   {
     name: "money-authority gate: a mintLate moved into a new method (count unchanged)",

@@ -599,14 +599,29 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
 
 // === 6a. `#mintMoney`: one binding, direct-call reads, sites bound by AST ==
 // The mint-site counts are complete only if every mint is spelled
-// `this.#mintMoney.<method>(…)` at a known site. Aperture: ONE file,
-// `packages/runtime/src/motebit-runtime.ts`, and nothing outside it can reach
-// the minter because `#mintMoney` is ECMAScript-private. Within that file the
-// rule is syntactic and total (TypeScript AST over the whole file):
-//   - the factory `createMoneyCapabilityAuthority` is referenced only by its
-//     (unrenamed) import and ONE call, and that call is the right-hand side of
-//     the single write `this.#mintMoney = …`, in the constructor — the
-//     authority is never bound to a local (a local would mint uncounted);
+// `this.#mintMoney.<method>(…)` at a known site.
+//
+// What this is: a STATIC regression defence against accidental drift in ONE
+// file, `packages/runtime/src/motebit-runtime.ts` (code outside it cannot name
+// `#mintMoney`, which is ECMAScript-private). It is NOT a proof against
+// deliberately obfuscated code in that file: a type-erased `this` cast
+// (`(this as any)`, a `self` alias), `eval`/`Function`, reflection, or a
+// computed string are outside what a syntax walk can decide. The ENFORCING
+// boundary is the runtime guard — `consume` refuses any capability the
+// authority did not mint, and the union trigger refuses any money call that
+// carries no valid capability — covered by the runtime tests and the tampers in
+// scripts/tampers/outbound-a0.ts. What the walk checks (TypeScript AST over the
+// whole file):
+//   - the identifier `createMoneyCapabilityAuthority` appears only in its
+//     unrenamed named import and in ONE call, and that call is the right-hand
+//     side of an assignment to `this.#mintMoney` inside the constructor;
+//   - `this.#mintMoney` is written exactly once, and that write is the whole
+//     expression of an expression statement directly in the constructor body
+//     (so a chained `x = this.#mintMoney = …` or a nested write is reported);
+//   - no string literal equals `createMoneyCapabilityAuthority`, the
+//     money-capability module is not imported as a namespace or default, and
+//     there is no dynamic `import()`/`require()` of it (nor one with a
+//     non-literal specifier);
 //   - every other `#mintMoney` occurrence is the field declaration or the
 //     receiver of a direct call `this.#mintMoney.<identifier>(…)` — an alias,
 //     argument, destructure, computed or detached access, or a non-`this`
@@ -621,6 +636,7 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
 // A line break inside a mint cannot hide it: the counts come from the walk.
 const MINT_MONEY_FIELD = "#mintMoney";
 const MINT_MONEY_FACTORY = "createMoneyCapabilityAuthority";
+const MONEY_CAPABILITY_MODULE = /(^|\/)money-capability(\.[cm]?[jt]s)?$/;
 const MINT_MONEY_RECEIVERS = ["mintMetered", "mintLate", "mintHumanApproved", "isLive"];
 type MintSites = Record<string, string[]>;
 /** The gate-decided mint sites in motebit-runtime.ts, by enclosing scope chain. */
@@ -708,7 +724,24 @@ function mintMoneyAccess(fileName: string, source: string): MintMoneyAccess {
           use.operatorToken.kind === ts.SyntaxKind.EqualsToken
         ) {
           out.writes++;
-          if (!inCtor(use)) out.violations.push(where(parent, "written outside the constructor"));
+          // The write is a statement of its own, directly in the constructor
+          // body: `const m = this.#mintMoney = …` or `m = this.#mintMoney = …`
+          // would alias the minter through the assignment's value.
+          const stmt = use.parent;
+          if (!(
+            ts.isExpressionStatement(stmt) &&
+            stmt.expression === use &&
+            ts.isBlock(stmt.parent) &&
+            ts.isConstructorDeclaration(stmt.parent.parent) &&
+            inCtor(use)
+          )) {
+            out.violations.push(
+              where(
+                parent,
+                "the write must be the whole statement `this.#mintMoney = …;` directly in the constructor body",
+              ),
+            );
+          }
         } else if (
           ts.isPropertyAccessExpression(use) &&
           use.expression === parent &&
@@ -753,6 +786,41 @@ function mintMoneyAccess(fileName: string, source: string): MintMoneyAccess {
         }
       } else {
         out.violations.push(where(node, "factory referenced other than its one bound call"));
+      }
+    }
+    // Other spellings of the factory: its name as a string (element access on
+    // a namespace or any object), a namespace or default import of its module,
+    // and a dynamic `import()` of its module (or one whose specifier is not a
+    // string literal, which this static walk cannot resolve).
+    if (
+      (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+      node.text === MINT_MONEY_FACTORY
+    ) {
+      out.violations.push(where(node, "factory named by a string"));
+    }
+    if (
+      ts.isImportDeclaration(node) &&
+      ts.isStringLiteral(node.moduleSpecifier) &&
+      MONEY_CAPABILITY_MODULE.test(node.moduleSpecifier.text) &&
+      node.importClause != null &&
+      (node.importClause.name != null ||
+        (node.importClause.namedBindings != null &&
+          ts.isNamespaceImport(node.importClause.namedBindings)))
+    ) {
+      out.violations.push(
+        where(node.moduleSpecifier, "namespace or default import of the money-capability module"),
+      );
+    }
+    if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === "require"))
+    ) {
+      const spec = node.arguments[0];
+      if (spec == null || !ts.isStringLiteralLike(spec)) {
+        out.violations.push(where(node, "dynamic import() with a non-literal specifier"));
+      } else if (MONEY_CAPABILITY_MODULE.test(spec.text)) {
+        out.violations.push(where(node, "dynamic import() of the money-capability module"));
       }
     }
     const guardRead =
@@ -821,8 +889,8 @@ const MM_CTOR =
   "    this.#mintMoney = createMoneyCapabilityAuthority({});\n" +
   "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n";
 const MM_F = "    return this.#mintMoney\n      .mintLate(1);\n";
-const mmClass = (extra: string, ctor = MM_CTOR, f = MM_F): string =>
-  `import { createMoneyCapabilityAuthority } from "./money-capability.js";\n` +
+const mmClass = (extra: string, ctor = MM_CTOR, f = MM_F, head = ""): string =>
+  `import { createMoneyCapabilityAuthority } from "./money-capability.js";\n${head}` +
   `class MotebitRuntime {\n  readonly #mintMoney: M;\n  constructor() {\n${ctor}  }\n  f() {\n${f}  }\n${extra}}\n`;
 const MINT_MONEY_SELFTEST_SITES: MintSites = { mintLate: ["MotebitRuntime.f"] };
 const MINT_MONEY_SELFTEST: Record<string, string> = {
@@ -847,7 +915,51 @@ const MINT_MONEY_SELFTEST: Record<string, string> = {
   renamed_factory: mmClass(
     "  g() {\n    const f = createMoneyCapabilityAuthority;\n    return f;\n  }\n",
   ),
+  // the factory call assigned to a local first (pins `isThisMintMoney(assign.left)`)
+  ctor_assigned_local: mmClass(
+    "",
+    "    let m: M;\n" +
+      "    m = createMoneyCapabilityAuthority({});\n" +
+      "    this.#mintMoney = m;\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n",
+  ),
+  chained_const_alias: mmClass(
+    "",
+    "    const money = this.#mintMoney = createMoneyCapabilityAuthority({});\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+      "    (this as any).leak = () => money.mintLate(2);\n",
+  ),
+  chained_assign_alias: mmClass(
+    "",
+    "    let money: M;\n" +
+      "    money = this.#mintMoney = createMoneyCapabilityAuthority({});\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+      "    (this as any).leak = () => money.mintLate(2);\n",
+  ),
+  nested_write: mmClass(
+    "",
+    "    if (ok) {\n      this.#mintMoney = createMoneyCapabilityAuthority({});\n    }\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n",
+  ),
+  ns_import_element: mmClass(
+    '  g() {\n    return mc["createMoneyCapabilityAuthority"]({}).mintLate(2);\n  }\n',
+    MM_CTOR,
+    MM_F,
+    'import * as mc from "./money-capability.js";\n',
+  ),
+  ns_import_only: mmClass("", MM_CTOR, MM_F, 'import * as mc from "./money-capability.js";\n'),
+  dynamic_import: mmClass(
+    '  async g() {\n    const m = await import("./money-capability.js");\n    return m;\n  }\n',
+  ),
+  factory_string: mmClass(
+    '  g(o: Record<string, () => unknown>) {\n    return o["createMoneyCapabilityAuthority"]();\n  }\n',
+  ),
   guard_elsewhere: mmClass("  g(r: R) {\n    r.installMoneyGuard(this.#mintMoney.guard);\n  }\n"),
+  // the ONE install, moved out of the constructor (pins `inCtor(install)`)
+  guard_install_outside_ctor: mmClass(
+    "  g() {\n    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n  }\n",
+    "    this.#mintMoney = createMoneyCapabilityAuthority({});\n",
+  ),
   guard_destructure: mmClass("  g(a: A) {\n    const { guard } = a;\n    return guard;\n  }\n"),
   moved_site: mmClass(
     "  g() {\n    return this.#mintMoney.mintLate(1);\n  }\n",
@@ -911,7 +1023,7 @@ const MINT_MONEY_SELFTEST_CLEAN = mmClass("  g() {\n    return this.#mintMoney.i
   const checks: Array<[boolean, string]> = [
     [
       accessProblems.length === 0,
-      `\`#mintMoney\` must be bound once, straight from the factory (\`this.#mintMoney = ${MINT_MONEY_FACTORY}(…)\` in the constructor, never a local), read only as the receiver of a direct call \`this.#mintMoney.<method>(…)\` (plus the one \`this.toolRegistry.installMoneyGuard(this.#mintMoney.guard)\`), and mint only at the sites in MINT_SITES (2 mintMetered, 2 mintLate, 1 mintHumanApproved, each bound to its enclosing scope). Found:\n${accessProblems.map((v) => `  - ${v}`).join("\n")}\nFix: call \`this.#mintMoney.<method>(…)\` directly at a gate-decided site; a new site is a reviewed change to MINT_SITES`,
+      `\`#mintMoney\` must be bound once, straight from the factory (the single statement \`this.#mintMoney = ${MINT_MONEY_FACTORY}(…);\` directly in the constructor body; no namespace/default/dynamic import of the module, no string naming the factory), read only as the receiver of a direct call \`this.#mintMoney.<method>(…)\` (plus the one \`this.toolRegistry.installMoneyGuard(this.#mintMoney.guard)\`), and mint only at the sites in MINT_SITES (2 mintMetered, 2 mintLate, 1 mintHumanApproved, each bound to its enclosing scope). Found:\n${accessProblems.map((v) => `  - ${v}`).join("\n")}\nFix: call \`this.#mintMoney.<method>(…)\` directly at a gate-decided site; a new site is a reviewed change to MINT_SITES`,
     ],
     [
       /readonly #tools = new Map/.test(registry) && !/private tools\b/.test(registry),
