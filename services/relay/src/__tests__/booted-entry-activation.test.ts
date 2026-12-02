@@ -93,5 +93,17 @@ for (const tier of [SOURCE_TIER, DIST_TIER]) {
       expect(discover!.skipped).toBe(false);
       expect(discover!.strict).toBe(true);
     });
+
+    // STOPGAP (2026-11-30, until authenticated pairing ships): seed-transfer
+    // pairing is suspended. The booted entry — server.ts's own composition —
+    // must refuse it, so a shadow at the entry (`pairingSuspended: false`
+    // between builder and createSyncRelay) goes red here. No auth: the
+    // refusal precedes it.
+    it("seed-transfer pairing is suspended: a no-auth POST /pairing/initiate answers 503 PAIRING_SUSPENDED", async () => {
+      const res = await fetch(`${booted!.baseUrl}/pairing/initiate`, { method: "POST" });
+      expect(res.status).toBe(503);
+      const body = (await res.json()) as { code?: string };
+      expect(body.code).toBe("PAIRING_SUSPENDED");
+    });
   });
 }

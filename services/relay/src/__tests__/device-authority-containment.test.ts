@@ -68,7 +68,7 @@ const REFUSALS = new Set(["identity_key_required", "no_identity_key_on_file"]);
 const NOT_DERIVED = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgHkv";
 
 beforeEach(async () => {
-  relay = await createTestRelay();
+  relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
 });
 afterEach(async () => {
   await relay.close();

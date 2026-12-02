@@ -179,7 +179,7 @@ describe("pairing key-transfer retention", () => {
   let relay: SyncRelay;
 
   beforeEach(async () => {
-    relay = await createTestRelay();
+    relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
   });
 
   afterEach(async () => {
@@ -456,7 +456,7 @@ describe("pairing key-transfer retention through the task-cleanup loop", () => {
     vi.useFakeTimers({
       toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "Date"],
     });
-    relay = await createTestRelay();
+    relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
   });
 
   afterEach(async () => {

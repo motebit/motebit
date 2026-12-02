@@ -99,6 +99,28 @@ export class GuardianRecoverySuspendedError extends RelayError {
 }
 
 /**
+ * STOPGAP (2026-11-30, until authenticated pairing ships): seed-transfer
+ * pairing is suspended on this relay (`pairing.ts`, config `pairingSuspended`).
+ * `/pairing/initiate` and `/pairing/:id/approve` refuse; enrolled devices and
+ * every other route are unaffected. The client refusal (`@motebit/sync-engine`
+ * `PairingClient`) is the boundary; this is the operational half. Same
+ * guidance as the client's `PAIRING_SUSPENDED_MESSAGE`.
+ */
+export class PairingSuspendedError extends RelayError {
+  constructor(options?: ErrorOptions) {
+    super(
+      "PAIRING_SUSPENDED",
+      "Device pairing is suspended: it sends this identity's key through the relay in a way a compromised relay could intercept. " +
+        "To bring up a new device, restore your identity there from your recovery seed in the CLI, desktop, or mobile app (not the web app). " +
+        "Restoring the identity does not restore memories or responsibilities.",
+      503,
+      options,
+    );
+    this.name = "PairingSuspendedError";
+  }
+}
+
+/**
  * A guardian set for an identity whose guardian could never carry provenance
  * — a legacy (non-sovereign) id with no held key, which no request can prove
  * (D2; `guardianEvidencePossible`). Refused at `/agents/register` rather than

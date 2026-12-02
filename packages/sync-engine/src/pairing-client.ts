@@ -7,6 +7,52 @@
  */
 import { sanitizeRelayText } from "./relay-text.js";
 
+/**
+ * STOPGAP (2026-11-30, until authenticated pairing ships): seed-transfer
+ * pairing is SUSPENDED in this client.
+ *
+ * Approving a pairing encrypts the identity SEED to an X25519 key the relay
+ * supplies (`claiming_x25519_pubkey` on the session). Nothing checks that key
+ * out of band, so a compromised relay can put its own key there and decrypt
+ * the seed. A relay-side refusal is no boundary against that relay, so the
+ * refusal lives here, in the one client every surface (web, desktop, mobile)
+ * pairs through:
+ *
+ *  - `initiate` and `approve` throw {@link PairingSuspendedError} before any
+ *    request is sent, so no key transfer leaves the device;
+ *  - `getSession` drops `claiming_x25519_pubkey` from what the relay returns,
+ *    so a surface's approve flow (which builds a key transfer only when that
+ *    key is present) never builds the ciphertext at all.
+ *
+ * Device B's side (claim, poll, update-key, the succession read) and deny are
+ * unchanged: none of them sends the seed.
+ *
+ * RE-ENABLE CONDITION: an authenticated pairing design (the claiming key bound
+ * out of band, so the relay cannot substitute it) has merged and passed a cold
+ * adversarial review. Flip this to `true` in that PR and revert this stopgap's
+ * test edits (titles prefixed `[pairing suspended]`). Typed `boolean` so the
+ * guarded code stays type-checked and lint sees no constant condition.
+ */
+export const SEED_TRANSFER_PAIRING_ENABLED: boolean = false;
+
+/** The stable code a suspended-pairing refusal carries. */
+export const PAIRING_SUSPENDED = "PAIRING_SUSPENDED";
+
+/** What the owner is told, on every surface that shows the error. */
+export const PAIRING_SUSPENDED_MESSAGE =
+  "Device pairing is suspended: it sends this identity's key through the relay in a way a compromised relay could intercept. " +
+  "To bring up a new device, restore your identity there from your recovery seed in the CLI, desktop, or mobile app (not the web app). " +
+  "Restoring the identity does not restore memories or responsibilities.";
+
+/** Thrown by `initiate` and `approve` while pairing is suspended; nothing was sent. */
+export class PairingSuspendedError extends Error {
+  readonly code = PAIRING_SUSPENDED;
+  constructor() {
+    super(PAIRING_SUSPENDED_MESSAGE);
+    this.name = "PairingSuspendedError";
+  }
+}
+
 export interface PairingClientConfig {
   relayUrl: string;
 }
@@ -41,10 +87,13 @@ export class PairingClient {
 
   /**
    * Device A: initiate a pairing session. Returns a pairing code to display.
+   * Suspended (`SEED_TRANSFER_PAIRING_ENABLED`): throws `PairingSuspendedError`
+   * and sends nothing.
    */
   async initiate(
     authToken: string,
   ): Promise<{ pairingId: string; pairingCode: string; expiresAt: number }> {
+    if (!SEED_TRANSFER_PAIRING_ENABLED) throw new PairingSuspendedError();
     const res = await fetch(`${this.relayUrl}/pairing/initiate`, {
       method: "POST",
       headers: {
@@ -112,11 +161,15 @@ export class PairingClient {
       );
     }
     const data = (await res.json()) as Record<string, unknown>;
+    // Suspended: the relay-supplied key a seed would be encrypted to is dropped.
+    if (!SEED_TRANSFER_PAIRING_ENABLED) delete data.claiming_x25519_pubkey;
     return data as unknown as PairingSession;
   }
 
   /**
    * Device A: approve a claimed pairing session, registering Device B.
+   * Suspended (`SEED_TRANSFER_PAIRING_ENABLED`): throws `PairingSuspendedError`
+   * and sends nothing, with a key transfer or without one.
    */
   async approve(
     pairingId: string,
@@ -124,6 +177,7 @@ export class PairingClient {
     /** Encrypted identity key transfer payload (Device A → Device B). */
     keyTransfer?: import("@motebit/protocol").KeyTransferPayload,
   ): Promise<{ deviceId: string; motebitId: string }> {
+    if (!SEED_TRANSFER_PAIRING_ENABLED) throw new PairingSuspendedError();
     const headers: Record<string, string> = { Authorization: `Bearer ${authToken}` };
     let body: string | undefined;
     if (keyTransfer) {
