@@ -1,5 +1,25 @@
 # @motebit/sdk Changelog
 
+## 2.12.0
+
+### Minor Changes
+
+- f0230df: A paid-result record names the relay that owes its result.
+
+  `PaidIntentRecord` gains an optional `relay_url?: string` — the relay the paying call was bound to. Additive: a record written before it has none and is read from whichever relay is bound, as before. Stores that persist records should keep the field when it is present.
+
+### Patch Changes
+
+- 66b07a1: Doc correction: the JSDoc on `truncateBeforeHorizon` (protocol) and `eraseNode` (sdk) no longer says a deletion certificate makes bytes unrecoverable. A certificate attests that the deletion operation ran; it does not claim physical erasure. No API or behaviour change.
+- Updated dependencies [dfc09cc]
+- Updated dependencies [66b07a1]
+- Updated dependencies [a9ecc98]
+- Updated dependencies [a676f33]
+- Updated dependencies [9c9081e]
+- Updated dependencies [343559f]
+- Updated dependencies [e9fa97a]
+  - @motebit/protocol@3.21.0
+
 ## 2.11.0
 
 ### Minor Changes
