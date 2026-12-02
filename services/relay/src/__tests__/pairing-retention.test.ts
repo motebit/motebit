@@ -32,7 +32,7 @@ import {
   decryptKeyTransfer,
 } from "@motebit/encryption";
 import type { KeyTransferPayload } from "@motebit/protocol";
-import { AUTH_HEADER, createTestRelay } from "./test-helpers.js";
+import { AUTH_HEADER, createTestRelay, holdIdentityKey } from "./test-helpers.js";
 import { sweepExpiredKeyTransfers } from "../pairing.js";
 import { relayMigrations } from "../migrations.js";
 import { measureIdentityAuthority } from "../identity-authority-census.js";
@@ -63,6 +63,9 @@ async function deviceA(relay: SyncRelay): Promise<DeviceA> {
     body: JSON.stringify({ motebit_id, device_name: "Laptop", public_key: publicKeyHex }),
   });
   const { device_id } = (await deviceRes.json()) as { device_id: string };
+  // Device A holds the identity key: approving a pairing is an identity act
+  // (device-authority containment, key-class.ts).
+  holdIdentityKey(relay, motebit_id, publicKeyHex);
   // Long-lived so it still verifies after the tests move the clock.
   const token = await createSignedToken(
     {

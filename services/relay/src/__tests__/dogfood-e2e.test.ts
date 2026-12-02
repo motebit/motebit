@@ -37,7 +37,13 @@ import {
 } from "@motebit/encryption";
 import type { KeyPair } from "@motebit/encryption";
 import type { ExecutionReceipt, MotebitId, DeviceId } from "@motebit/sdk";
-import { buildP2pPaymentProof, HONEST_PAYMENT_CHAIN, TEST_RELAY_NETWORK } from "./test-helpers.js";
+import {
+  buildP2pPaymentProof,
+  HONEST_PAYMENT_CHAIN,
+  TEST_RELAY_NETWORK,
+  holderWroteSettlementAddresses,
+  holdIdentityKey,
+} from "./test-helpers.js";
 
 // Arc 3.5: paid A→B delegation settles P2P. B declares this settlement address
 // and A submits a matching payment_proof.
@@ -173,6 +179,9 @@ describe("Dogfood E2E — Two-Motebit Delegation", () => {
     });
 
     expect(res.status).toBe(201);
+    // The CLI's key IS its identity key (a signed bootstrap records it as the
+    // holder; this id is not sovereign-shaped, so the fixture records it).
+    holdIdentityKey(relay, motebitIdA, pubKeyHexA);
     const body = (await res.json()) as {
       motebit_id: string;
       device_id: string;
@@ -198,6 +207,7 @@ describe("Dogfood E2E — Two-Motebit Delegation", () => {
     });
 
     expect(res.status).toBe(201);
+    holdIdentityKey(relay, motebitIdB, pubKeyHexB);
     const body = (await res.json()) as {
       motebit_id: string;
       device_id: string;
@@ -257,11 +267,14 @@ describe("Dogfood E2E — Two-Motebit Delegation", () => {
   });
 
   it("6. Token with wrong device_id is rejected 401", async () => {
-    // Valid key, but wrong device_id (not what relay stored for A)
+    // Wrong device_id (not what relay stored for A), signed by a key the
+    // relay does not hold for A. (A token signed by A's HOLDER key with an
+    // unknown did verifies through the agent-registry fallback, which reads
+    // the holder — main's §5f rule for a filled identity.)
     const wrongDeviceToken = await makeSignedToken(
       motebitIdA,
       "wrong-device-id",
-      keypairA,
+      await generateKeypair(),
       "admin:query",
     );
 
@@ -1013,6 +1026,7 @@ describe("x402 Payment Gate", () => {
     const bodyA = (await resA.json()) as { motebit_id: string; device_id: string };
     motebitIdA = bodyA.motebit_id;
     relayDeviceIdA = bodyA.device_id;
+    holdIdentityKey(relay, motebitIdA, pubKeyHexA);
 
     const resB = await relay.app.request("/api/v1/agents/bootstrap", {
       method: "POST",
@@ -1026,6 +1040,7 @@ describe("x402 Payment Gate", () => {
     const bodyB = (await resB.json()) as { motebit_id: string; device_id: string };
     motebitIdB = bodyB.motebit_id;
     relayDeviceIdB = bodyB.device_id;
+    holdIdentityKey(relay, motebitIdB, pubKeyHexB);
   });
 
   afterAll(async () => {
@@ -1200,6 +1215,7 @@ describe("x402 Payment Gate", () => {
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(relay);
 
     // A submits task at $2.00 price
     const taskRes = await relay.app.request(`/agent/${motebitIdB}/task`, {

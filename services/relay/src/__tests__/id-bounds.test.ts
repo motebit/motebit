@@ -325,6 +325,13 @@ describe("#814 the doors", () => {
     const mid = "m".repeat(MAX_MOTEBIT_ID_LENGTH);
     const did = crypto.randomUUID();
     seedHeld(mid, did, kp);
+    // Approving a pairing is an identity act (key-class.ts): the held id's
+    // key is its identity key.
+    relay.moteDb.db
+      .prepare(
+        "INSERT INTO identity_keys (motebit_id, public_key, source, first_seen, updated_at) VALUES (?, ?, 'operator', ?, ?)",
+      )
+      .run(mid, bytesToHex(kp.publicKey), Date.now(), Date.now());
     expect((await pairTo(mid, did, kp)).status).toBe(200);
   });
 
@@ -333,6 +340,13 @@ describe("#814 the doors", () => {
     const mid = "m".repeat(MAX_MOTEBIT_ID_LENGTH + 1);
     const did = crypto.randomUUID();
     seedHeld(mid, did, kp);
+    // Approving a pairing is an identity act (key-class.ts): the held id's
+    // key is its identity key.
+    relay.moteDb.db
+      .prepare(
+        "INSERT INTO identity_keys (motebit_id, public_key, source, first_seen, updated_at) VALUES (?, ?, 'operator', ?, ?)",
+      )
+      .run(mid, bytesToHex(kp.publicKey), Date.now(), Date.now());
     const res = await pairTo(mid, did, kp);
     expect(res.status).toBe(400);
     const n = relay.moteDb.db

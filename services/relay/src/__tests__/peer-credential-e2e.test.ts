@@ -24,7 +24,13 @@ import {
 } from "@motebit/encryption";
 import type { KeyPair, VerifiableCredential } from "@motebit/encryption";
 import type { MotebitId, DeviceId, ReputationCredentialSubject } from "@motebit/sdk";
-import { buildP2pPaymentProof, HONEST_PAYMENT_CHAIN, TEST_RELAY_NETWORK } from "./test-helpers.js";
+import {
+  buildP2pPaymentProof,
+  HONEST_PAYMENT_CHAIN,
+  TEST_RELAY_NETWORK,
+  holderWroteSettlementAddresses,
+  holdIdentityKey,
+} from "./test-helpers.js";
 
 // Paid direct delegation settles P2P (Arc 3.5). Workers declare this
 // settlement address; delegators submit a matching payment_proof.
@@ -565,6 +571,8 @@ describe("Peer Credential E2E — Cross-Relay Portability", () => {
       }),
     });
     const aliceDevId = ((await bootAlice.json()) as { device_id: string }).device_id;
+    // Alice's priced submissions demand her identity key (key-class.ts).
+    holdIdentityKey(routingRelay, aliceId, bytesToHex(kpAlice.publicKey));
 
     const bootBob = await routingRelay.app.request("/api/v1/agents/bootstrap", {
       method: "POST",
@@ -595,6 +603,8 @@ describe("Peer Credential E2E — Cross-Relay Portability", () => {
       [carolId, kpCarol, carolDevId],
     ] as const) {
       const token = await makeSignedToken(id, devId, kp, "admin:query");
+      // A P2P worker must hold an identity key (device-authority containment).
+      holdIdentityKey(routingRelay, id, bytesToHex(kp.publicKey));
       await routingRelay.app.request("/api/v1/agents/register", {
         method: "POST",
         headers: { ...JSON_HEADERS, ...AUTH_R(token) },
@@ -607,6 +617,7 @@ describe("Peer Credential E2E — Cross-Relay Portability", () => {
           settlement_modes: "relay,p2p",
         }),
       });
+      holderWroteSettlementAddresses(routingRelay);
       // Register service listing
       await routingRelay.app.request(`/api/v1/agents/${id}/listing`, {
         method: "POST",

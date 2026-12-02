@@ -48,6 +48,7 @@ import { createLogger } from "./logger.js";
 import { UNSETTLED_CLAIM_IN_ARCHIVE, UNSETTLED_CLAIM_IN_QUEUE } from "./task-queue.js";
 import { ON_SHELF, ON_SHELF_PREDICATE } from "./registry-delist.js";
 import { identityKey, verificationKeyFor } from "./identity-keys.js";
+import { settlementAddressHonoured } from "./settlement-destination.js";
 import {
   readBoundReputationCredentialsForRouting,
   readBoundTrustCredentialsForRouting,
@@ -465,6 +466,10 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
           },
           description: row.description as string,
           pay_to_address: (row.pay_to_address as string | null) ?? undefined,
+          // Device-authority containment (M3): written by the identity key.
+          ...(row.pay_to_address != null
+            ? { pay_to_address_verified: row.pay_to_by_holder === 1 }
+            : {}),
           regulatory_risk: (row.regulatory_risk as number | null) ?? undefined,
           updated_at: row.updated_at as number,
         },
@@ -919,7 +924,19 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
         // them (additive-optional).
         display_name: extractDisplayName(r.metadata as string | null),
         description: descriptionByAgent.get(id) ?? null,
-        settlement_address: (r.settlement_address as string | null) ?? null,
+        // Device-authority containment (M3, settlement-destination.ts): only
+        // an address this relay would itself pay is served — the holder's
+        // derived address or a holder-written one; a device-written address
+        // (or any address of a holder-less agent) is served as null. Read by
+        // `/api/v1/agents/discover` and `/federation/v1/discover` alike.
+        settlement_address: settlementAddressHonoured(
+          db,
+          id,
+          r.settlement_address as string | null,
+          r.settlement_address_by_holder as number | null,
+        )
+          ? (r.settlement_address as string)
+          : null,
         settlement_modes: (r.settlement_modes as string | null) ?? null,
         last_seen_at: lastSeen,
         freshness: computeFreshness(lastSeen, now),

@@ -49,6 +49,7 @@ import {
 } from "@motebit/wire-schemas";
 import { admitKey, recordIdentityKey, verificationKeyFor } from "./identity-keys.js";
 import { liftRevocation } from "./identity-revocation.js";
+import { requireIdentityClassFor } from "./key-class.js";
 import { refuseInvalidIds } from "./id-bounds.js";
 import type { CloseIdentityConnections, ReconcileKeyConnections } from "./connection-ports.js";
 import {
@@ -856,6 +857,8 @@ export function registerMigrationRoutes(deps: MigrationDeps): void {
   app.post("/api/v1/agents/:motebitId/migrate/depart", async (c) => {
     const motebitId = c.req.param("motebitId");
     const owner = bindMigrationCaller(c, motebitId, "depart");
+    // Departure is terminal at this relay: an identity act (key-class.ts).
+    requireIdentityClassFor(c, db, motebitId, recordAuthEvent);
     const migration = getActiveMigration(db, motebitId);
     if (!migration) {
       throw new HTTPException(404, { message: "No active migration" });

@@ -5,7 +5,6 @@
  */
 
 import type { Hono } from "hono";
-import type { TokenAudience } from "@motebit/protocol";
 import { HTTPException } from "hono/http-exception";
 import { secretEquals } from "./secret-compare.js";
 import { createLogger } from "./logger.js";
@@ -15,6 +14,8 @@ import type { IdentityManager } from "@motebit/core-identity";
 import type { DatabaseDriver } from "@motebit/persistence";
 import type { ReconcileKeyConnections } from "./connection-ports.js";
 import { PairingSuspendedError } from "./errors.js";
+import type { AuthEvent } from "./auth-events.js";
+import { identityClassError, isIdentityClassRefusal, type KeyClass } from "./key-class.js";
 
 /**
  * STOPGAP (2026-11-30, until authenticated pairing ships): approving a pairing
@@ -103,20 +104,15 @@ function generatePairingCode(): string {
 // --- Dependencies ---
 
 export interface PairingDeps {
+  /** Durable auth-event record for an identity-class refusal at approve (key-class.ts). */
+  recordAuthEvent?: (event: AuthEvent) => void;
   db: DatabaseDriver;
 
   app: Hono;
   apiToken: string | undefined;
   identityManager: IdentityManager;
   parseTokenPayloadUnsafe: (token: string) => import("./auth.js").TokenPayload | null;
-  verifySignedTokenForDevice: (
-    token: string,
-    motebitId: string,
-    identityManager: IdentityManager,
-    expectedAudience: TokenAudience,
-    blacklistCheck?: (jti: string, motebitId: string) => boolean,
-    agentRevokedCheck?: (motebitId: string) => boolean,
-  ) => Promise<boolean>;
+  verifySignedTokenForDevice: typeof import("./auth.js").verifySignedTokenForDevice;
   isTokenBlacklisted: (jti: string, motebitId: string) => boolean;
   isAgentRevoked: (motebitId: string) => boolean;
   /**
@@ -174,6 +170,11 @@ export function registerPairingRoutes(deps: PairingDeps): void {
   // --- Pairing: helper to verify device auth and extract motebitId ---
   async function verifyPairingAuth(
     authHeader: string | undefined,
+    // The class of key the route demands (key-class.ts): approving a new
+    // device into the identity is an identity act — only the holder's key
+    // may do it; the other pairing routes take a device token.
+    keyClass: KeyClass,
+    path: string,
   ): Promise<{ motebitId: string; deviceId: string } | null> {
     if (authHeader == null || !authHeader.startsWith("Bearer ")) return null;
     const token = authHeader.slice(7);
@@ -186,15 +187,36 @@ export function registerPairingRoutes(deps: PairingDeps): void {
     const claims = parseTokenPayloadUnsafe(token);
     if (!claims || !claims.mid || !claims.did) return null;
 
+    let refusal: string | undefined;
     const verified = await verifySignedTokenForDevice(
       token,
       claims.mid,
       identityManager,
       "device:auth",
+      keyClass,
       isTokenBlacklisted,
       isAgentRevoked,
+      undefined,
+      (reason) => {
+        refusal = reason;
+      },
     );
-    if (!verified) return null;
+    if (!verified) {
+      if (refusal !== undefined && isIdentityClassRefusal(refusal)) {
+        logger.warn("auth.pairing_token_rejected", { reason: refusal, mid: claims.mid, path });
+        deps.recordAuthEvent?.({
+          kind: "device_token_rejected",
+          method: "POST",
+          path,
+          motebitId: claims.mid,
+          audience: "device:auth",
+          reason: refusal,
+          correlationId: null,
+        });
+        throw identityClassError(refusal);
+      }
+      return null;
+    }
 
     return { motebitId: claims.mid, deviceId: claims.did };
   }
@@ -203,7 +225,7 @@ export function registerPairingRoutes(deps: PairingDeps): void {
   /** @internal */
   app.post("/pairing/initiate", async (c) => {
     refuseIfPairingSuspended(deps);
-    const device = await verifyPairingAuth(c.req.header("authorization"));
+    const device = await verifyPairingAuth(c.req.header("authorization"), "device", c.req.path);
     if (!device) {
       throw new HTTPException(401, { message: "Signed device token required for pairing" });
     }
@@ -285,7 +307,7 @@ export function registerPairingRoutes(deps: PairingDeps): void {
   // --- Pairing: get session (Device A, authenticated) ---
   /** @internal */
   app.get("/pairing/:pairingId", async (c) => {
-    const device = await verifyPairingAuth(c.req.header("authorization"));
+    const device = await verifyPairingAuth(c.req.header("authorization"), "device", c.req.path);
     if (!device) {
       throw new HTTPException(401, { message: "Signed device token required" });
     }
@@ -326,7 +348,7 @@ export function registerPairingRoutes(deps: PairingDeps): void {
   /** @internal */
   app.post("/pairing/:pairingId/approve", async (c) => {
     refuseIfPairingSuspended(deps);
-    const device = await verifyPairingAuth(c.req.header("authorization"));
+    const device = await verifyPairingAuth(c.req.header("authorization"), "identity", c.req.path);
     if (!device) {
       throw new HTTPException(401, { message: "Signed device token required" });
     }
@@ -412,7 +434,7 @@ export function registerPairingRoutes(deps: PairingDeps): void {
   // --- Pairing: deny (Device A, authenticated) ---
   /** @internal */
   app.post("/pairing/:pairingId/deny", async (c) => {
-    const device = await verifyPairingAuth(c.req.header("authorization"));
+    const device = await verifyPairingAuth(c.req.header("authorization"), "device", c.req.path);
     if (!device) {
       throw new HTTPException(401, { message: "Signed device token required" });
     }

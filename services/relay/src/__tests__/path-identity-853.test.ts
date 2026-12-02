@@ -279,6 +279,13 @@ describe("#853 through the relay", () => {
       const mid = "a.b";
       const did = crypto.randomUUID();
       seedHeld(mid, did, kp);
+      // Approving a pairing is an identity act (key-class.ts): the held id's
+      // key is its identity key.
+      relay.moteDb.db
+        .prepare(
+          "INSERT INTO identity_keys (motebit_id, public_key, source, first_seen, updated_at) VALUES (?, ?, 'operator', ?, ?)",
+        )
+        .run(mid, bytesToHex(kp.publicKey), Date.now(), Date.now());
       const { token } = await mintAudienceToken({ mid, did, aud: "device:auth" }, kp.privateKey);
       const auth = { Authorization: `Bearer ${token}` };
       const init = await req("POST", "/pairing/initiate", {}, auth);

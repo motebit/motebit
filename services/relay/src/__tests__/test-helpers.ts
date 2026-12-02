@@ -16,6 +16,7 @@ import { allocateBudget, computeGrossAmount } from "@motebit/market";
 import { TaskQueue } from "../task-queue.js";
 import type { TaskQueueEntry } from "../tasks.js";
 import { recordTaskRoute } from "../task-routing.js";
+import { recordIdentityKey } from "../identity-keys.js";
 import type { P2pPaymentChain } from "../p2p-payer.js";
 import { fakeFacilitatorClient } from "./x402-fake-facilitator.js";
 import { creditAccount, getSpendableBalance, toMicro, fromMicro } from "../accounts.js";
@@ -213,6 +214,7 @@ export async function createTestRelay(overrides?: Partial<SyncRelayConfig>): Pro
 export async function createAgent(
   relay: SyncRelay,
   pubKeyHex: string,
+  opts: { holder?: boolean } = {},
 ): Promise<{ motebitId: string; deviceId: string }> {
   const identityRes = await relay.app.request("/identity", {
     method: "POST",
@@ -227,8 +229,56 @@ export async function createAgent(
     body: JSON.stringify({ motebit_id, device_name: "Test", public_key: pubKeyHex }),
   });
   const { device_id } = (await deviceRes.json()) as { device_id: string };
+  // The agent's key IS its identity key — the seed-holding device every
+  // money/identity flow these tests drive assumes. Since device-authority
+  // containment (key-class.ts) the relay honours that only through the
+  // holder (`identity_keys`), so the fixture records it, the way a real
+  // agent's signed bootstrap / register-self records E-sov. A test of a
+  // HOLDER-LESS identity opts out (`{ holder: false }`).
+  if (opts.holder !== false) {
+    recordIdentityKey(relay.moteDb.db, {
+      motebitId: motebit_id,
+      publicKey: pubKeyHex,
+      source: "operator",
+      now: Date.now(),
+    });
+  }
 
   return { motebitId: motebit_id, deviceId: device_id };
+}
+
+/**
+ * Record `publicKeyHex` as `motebitId`'s identity key (the holder) — the
+ * fixture's stand-in for the E-sov / E-op evidence a real agent's signed
+ * bootstrap or operator registration records. Since device-authority
+ * containment (key-class.ts) the ID routes, priced submission and the P2P
+ * payer accept only the holder's key; a fixture whose device key IS its
+ * identity key says so here.
+ */
+export function holdIdentityKey(relay: SyncRelay, motebitId: string, publicKeyHex: string): void {
+  recordIdentityKey(relay.moteDb.db, {
+    motebitId,
+    publicKey: publicKeyHex,
+    source: "operator",
+    now: Date.now(),
+  });
+}
+
+/**
+ * Mark every registered `settlement_address` as written by its identity key.
+ * Since device-authority containment (M3, settlement-destination.ts) the
+ * sweep, P2P admission and the payer binding pay a registered address only
+ * when it is the holder's derived address or holder-written — and an
+ * operator (master-token) write is neither. Fixtures that register a worker's
+ * payout address through the operator, standing in for the worker's own
+ * seed device, call this after the write.
+ */
+export function holderWroteSettlementAddresses(relay: SyncRelay): void {
+  relay.moteDb.db
+    .prepare(
+      "UPDATE agent_registry SET settlement_address_by_holder = 1 WHERE settlement_address IS NOT NULL",
+    )
+    .run();
 }
 
 // === P2P payment-proof harness ===

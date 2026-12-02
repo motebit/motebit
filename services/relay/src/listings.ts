@@ -10,6 +10,7 @@ import { parsePositiveMicro } from "@motebit/protocol";
 import { graphRankCandidates } from "@motebit/market";
 import type { TaskRouter } from "./task-routing.js";
 import { fromMicro } from "./accounts.js";
+import { CALLER_KEY_CLASS, requireIdentityClassFor } from "./key-class.js";
 
 export interface ListingsDeps {
   app: Hono;
@@ -50,6 +51,9 @@ export function registerListingsRoutes(deps: ListingsDeps): void {
     if (callerMotebitId && callerMotebitId !== motebitId) {
       throw new HTTPException(403, { message: "Cannot modify another agent's listing" });
     }
+    // The listing names where buyers pay (`pay_to_address`): an identity act
+    // (device-authority containment, key-class.ts).
+    requireIdentityClassFor(c, moteDb.db, motebitId);
     const body = await c.req.json<{
       capabilities?: string[];
       pricing?: Array<{ capability: string; unit_cost: number; currency: string; per: string }>;
@@ -96,8 +100,8 @@ export function registerListingsRoutes(deps: ListingsDeps): void {
     moteDb.db
       .prepare(
         `INSERT INTO relay_service_listings
-         (listing_id, motebit_id, capabilities, pricing, sla_max_latency_ms, sla_availability, description, pay_to_address, regulatory_risk, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (listing_id, motebit_id, capabilities, pricing, sla_max_latency_ms, sla_availability, description, pay_to_address, regulatory_risk, updated_at, pay_to_by_holder)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         listingId,
@@ -110,6 +114,9 @@ export function registerListingsRoutes(deps: ListingsDeps): void {
         body.pay_to_address ?? null,
         body.regulatory_risk ?? null,
         now,
+        // Provenance (M3): the identity key wrote this `pay_to_address`.
+        // Served as `pay_to_address_verified`; the operator's write is not.
+        body.pay_to_address != null && c.get(CALLER_KEY_CLASS) === "identity" ? 1 : 0,
       );
 
     return c.json({ listing_id: listingId, updated_at: now }, 200);
@@ -233,6 +240,9 @@ export function registerListingsRoutes(deps: ListingsDeps): void {
           latency_stats: profile?.latency_stats ?? null,
           endpoint_url: profile?.endpoint_url ?? null,
           pay_to_address: profile?.listing?.pay_to_address ?? null,
+          // Device-authority containment (M3): the identity key wrote it.
+          // A sovereign pay-forward adapter must refuse an unverified one.
+          pay_to_address_verified: profile?.listing?.pay_to_address_verified === true,
         };
       }),
     });

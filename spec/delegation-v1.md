@@ -261,6 +261,7 @@ AgentServiceListing {
   }
   description:        string
   pay_to_address:     string      // Optional: the agent's own onchain address (direct payment; not the x402 destination — market-v1 §11.3)
+  pay_to_address_verified: boolean // Optional: the serving relay holds evidence the identity key wrote pay_to_address (market-v1 §11.3)
   regulatory_risk:    number      // Optional: self-declared [0, ∞)
   updated_at:         number      // Unix ms
 }

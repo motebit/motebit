@@ -646,7 +646,9 @@ describe("the receipt heal closes the sockets the moved registry fallback admitt
     const pairedKp = await generateKeypair();
     const ownerPub = hex(ownerKp);
     const pairedPub = hex(pairedKp);
-    const owner = await createAgent(relay, ownerPub);
+    // Holder-less: the receipt heal moves the registry fallback only for an
+    // identity with no identity key on file.
+    const owner = await createAgent(relay, ownerPub, { holder: false });
     await relay.app.request("/api/v1/agents/register", {
       method: "POST",
       headers: JSON_AUTH,

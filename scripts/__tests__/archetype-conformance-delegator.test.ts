@@ -86,7 +86,13 @@ async function pricedWorker(): Promise<{ motebitId: string; dispatched: () => nu
       motebit_id: worker.motebitId,
       endpoint_url: "http://127.0.0.1:18999/mcp",
       capabilities: ["audit_agent"],
-      settlement_address: WORKER_SOLANA_ADDR,
+      // The worker's own identity-derived wallet — what a real molecule
+      // advertises (`mcp-server` `settlementAddress`: "derive from the
+      // service's own identity public key"). Since device-authority
+      // containment (M3) the relay pays, and the payer binding serves, only
+      // a derived or holder-written address; an operator-written arbitrary
+      // one is not the worker's.
+      settlement_address: walletOf(bytesToHex(kp.publicKey)),
       settlement_modes: "relay,p2p",
     }),
   });

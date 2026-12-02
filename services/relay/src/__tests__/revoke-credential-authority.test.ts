@@ -19,7 +19,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { SyncRelay } from "../index.js";
-import { createTestRelay, JSON_AUTH, AUTH_HEADER } from "./test-helpers.js";
+import { createTestRelay, JSON_AUTH, AUTH_HEADER, holdIdentityKey } from "./test-helpers.js";
 // eslint-disable-next-line no-restricted-imports -- these tests need real key material
 import { generateKeypair, bytesToHex, createSignedToken } from "@motebit/encryption";
 import { hexPublicKeyToDidKey } from "@motebit/crypto";
@@ -79,6 +79,7 @@ async function agent(relay: SyncRelay, decoyDevicesFirst = 0): Promise<Agent> {
   });
   expect([200, 201], "arrange: device").toContain(devRes.status);
   const { device_id: deviceId } = (await devRes.json()) as { device_id: string };
+  holdIdentityKey(relay, motebitId, publicKeyHex);
 
   const token = await createSignedToken(
     {

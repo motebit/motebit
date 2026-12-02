@@ -47,6 +47,13 @@ import {
 import { pathIdentity } from "./id-bounds.js";
 import { SYNC_PRESENTER_KEY } from "./identity-binding.js";
 import { masterGateToken } from "./auth-posture.js";
+import {
+  CALLER_KEY_CLASS,
+  identityClassError,
+  isIdentityClassRefusal,
+  requiredKeyClass,
+  type KeyClass,
+} from "./key-class.js";
 
 const logger = createLogger({ service: "middleware" });
 
@@ -237,11 +244,18 @@ export function createDualAuth(deps: MiddlewareDeps) {
       throw new AuthenticationError("AUTH_INVALID_TOKEN", "Invalid token");
     }
     let verifiedKey: string | undefined;
+    let achievedClass: KeyClass | undefined;
+    let refusal: string | undefined;
+    // The class of key this route demands (key-class.ts) — the same table
+    // the agent-route middleware reads, so the two layers agree by
+    // construction; an unresolved (method, path) demands the identity key.
+    const keyClass = requiredKeyClass(c.req.method, c.req.path);
     const valid = await deps.verifySignedTokenForDevice(
       token,
       claims.mid,
       deps.identityManager,
       expectedAudience,
+      keyClass,
       deps.isTokenBlacklisted,
       deps.isAgentRevoked,
       undefined,
@@ -249,6 +263,7 @@ export function createDualAuth(deps: MiddlewareDeps) {
       // server-side trace (witnessed live 2026-07-29 — undiagnosable from
       // the operator seat). Log the structured reason; never the token.
       (reason) => {
+        refusal = reason;
         logger.warn("auth.device_token_rejected", {
           correlationId: c.req.header("x-correlation-id") ?? "none",
           reason,
@@ -268,16 +283,23 @@ export function createDualAuth(deps: MiddlewareDeps) {
       },
       // The key the token verified under, from the verifier's own read: a
       // P2P submission's payer must derive from it (#918, p2p-payer.ts).
-      (publicKey) => {
+      (publicKey, _source, achieved) => {
         verifiedKey = publicKey;
+        achievedClass = achieved;
       },
     );
     if (!valid) {
+      if (refusal !== undefined && isIdentityClassRefusal(refusal)) {
+        throw identityClassError(refusal);
+      }
       throw new AuthenticationError("AUTH_INVALID_TOKEN", "Token verification failed");
     }
 
     c.set("callerMotebitId" as never, claims.mid as never);
     if (verifiedKey != null) c.set(CALLER_VERIFIED_KEY, verifiedKey as never);
+    // The class the token ACHIEVED, for a handler's own check (a priced
+    // task submission demands the identity key, key-class.ts).
+    if (achievedClass != null) c.set(CALLER_KEY_CLASS, achievedClass as never);
     enrichRequestContext({ motebitId: claims.mid });
     await next();
   };
@@ -935,6 +957,7 @@ export function registerMiddleware(deps: MiddlewareDeps): MiddlewareResult {
         motebitId,
         deps.identityManager,
         "sync",
+        "device",
         deps.isTokenBlacklisted,
         deps.isAgentRevoked,
         undefined,

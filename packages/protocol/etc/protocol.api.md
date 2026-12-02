@@ -216,6 +216,7 @@ export interface AgentServiceListing {
     // (undocumented)
     motebit_id: MotebitId;
     pay_to_address?: string;
+    pay_to_address_verified?: boolean;
     // (undocumented)
     pricing: CapabilityPrice[];
     regulatory_risk?: number;
