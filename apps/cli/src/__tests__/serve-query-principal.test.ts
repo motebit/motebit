@@ -86,7 +86,6 @@ async function ownerRuntime() {
     motebitId: "owner-mote-q",
     listTools: () => [],
     filterTools: (t) => t,
-    executeTool: async () => ({ ok: true, data: "ok" }),
     logToolCall: () => {},
     getState: () => ({}),
     getMemories: async () => [],

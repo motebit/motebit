@@ -4100,6 +4100,72 @@ export class SqliteGrantSpendStore implements GrantSpendStore {
     return Promise.resolve(decision);
   }
 
+  /**
+   * `GrantSpendStore.tryConsumeSync` — the registry paths' commit. The same
+   * single `driver.transaction` as {@link tryConsume} (left exactly as it
+   * was: a deferred `BEGIN`; under WAL a transaction whose read snapshot is
+   * stale cannot upgrade to a write and throws `SQLITE_BUSY_SNAPSHOT`,
+   * writing nothing). It re-reads the CURRENT row and re-evaluates with the
+   * given `now`. A conflict is THROWN, never retried here: the runtime's
+   * money guard turns the `SQLITE_BUSY*` family into a marked refusal.
+   */
+  tryConsumeSync(input: {
+    grant_id: string;
+    ceiling: GrantSpendCeiling;
+    action: MoneyAction;
+    nonce: number;
+    now: number;
+  }): BlastRadiusDecision {
+    return this.driver.transaction(() => {
+      const row = this.stmtGet.get(input.grant_id) as
+        | {
+            grant_id: string;
+            window_started_at: number;
+            window_spent_micro: number;
+            window_action_count: number;
+            per_counterparty_json: string;
+            lifetime_spent_micro: number;
+            high_water_nonce: number;
+          }
+        | undefined;
+      const state: GrantSpendState =
+        row === undefined
+          ? freshGrantSpendState(input.grant_id, input.now)
+          : {
+              grant_id: row.grant_id,
+              window_started_at: row.window_started_at,
+              window_spent_micro: row.window_spent_micro,
+              window_action_count: row.window_action_count,
+              per_counterparty_micro: JSON.parse(row.per_counterparty_json) as Record<
+                string,
+                number
+              >,
+              lifetime_spent_micro: row.lifetime_spent_micro,
+              high_water_nonce: row.high_water_nonce,
+            };
+      const evaluated = evaluateBlastRadius(
+        input.ceiling,
+        state,
+        input.action,
+        input.nonce,
+        input.now,
+      );
+      if (evaluated.decision.allowed && evaluated.nextState) {
+        const next = evaluated.nextState;
+        this.stmtPut.run(
+          next.grant_id,
+          next.window_started_at,
+          next.window_spent_micro,
+          next.window_action_count,
+          JSON.stringify(next.per_counterparty_micro),
+          next.lifetime_spent_micro,
+          next.high_water_nonce,
+        );
+      }
+      return evaluated.decision;
+    });
+  }
+
   /** Test/inspection helper — current accumulator for a grant, if any. */
   peek(grantId: string): GrantSpendState | undefined {
     const row = this.stmtGet.get(grantId) as

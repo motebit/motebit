@@ -144,11 +144,19 @@ interface MotebitServerDeps {
    * `validateTool` saw, so a deps implementation that re-validates at
    * execution (an attached frontend's coordinator) evaluates the same
    * principal (#880).
+   *
+   * `principal` is THIS request's served principal (`servedPrincipal(extra,
+   * transport)`): `"owner"` only for the stdio host, `"other"` for every
+   * HTTP caller whatever its credential (a static or pluggable bearer
+   * arrives with `caller` undefined and is still `"other"`). The deps
+   * execute a non-owner call as a FOREIGN call, so the runtime's refusals
+   * to it are content-free (#943). Absent ⇒ treat as `"other"`.
    */
   executeTool(
     name: string,
     args: Record<string, unknown>,
     caller?: CallerIdentity,
+    principal?: ServedPrincipal,
   ): Promise<ToolResult>;
 
   // Resources
@@ -870,7 +878,12 @@ export class McpServerAdapter {
     }
 
     // Execute
-    const result = await this.deps.executeTool(tool.name, args, caller);
+    const result = await this.deps.executeTool(
+      tool.name,
+      args,
+      caller,
+      servedPrincipal(extra, this.transportKind),
+    );
 
     // Audit
     this.deps.logToolCall(tool.name, args, result);

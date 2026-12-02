@@ -89,6 +89,13 @@ export interface PolicyConfig {
   approvalQuorum?: ApprovalQuorum;
 }
 
+/**
+ * The ledger reason of a call the runtime refused after the gate allowed it,
+ * because the tool is outbound and the session is elevated (≥ Medical). See
+ * `PolicyGate.recordResult`'s `"denied"` outcome.
+ */
+export const OUTBOUND_REFUSED_LEDGER_REASON = "outbound_refused_while_elevated";
+
 export const DEFAULT_POLICY: PolicyConfig = {
   operatorMode: false,
 };
@@ -520,6 +527,21 @@ export class PolicyGate {
     const cached = this.profileCache.get(tool.name);
     if (cached) return cached;
 
+    const profile = this.classifyFresh(tool);
+    this.profileCache.set(tool.name, profile);
+    return profile;
+  }
+
+  /**
+   * Classify `tool` from its CURRENT definition, bypassing (and never
+   * writing) the sticky name cache `classify` keeps. Used only by the
+   * runtime's money admission (the definition match and the fresh half of
+   * its trigger), which must see a `replace` that changed a tool's risk;
+   * everywhere else the cached name entry stands (a name once classified as
+   * money stays money). Same rule as `classify`: `classifyTool` plus the
+   * configured `riskOverrides`.
+   */
+  classifyFresh(tool: ToolDefinition): ToolRiskProfile {
     const profile = classifyTool(tool);
 
     // Apply risk overrides — only change risk level, preserve original approval semantics
@@ -529,8 +551,6 @@ export class PolicyGate {
       // Approval is the max of: what the original tool required, what the new risk implies
       profile.requiresApproval = originalApproval || profile.risk >= RiskLevel.R2_WRITE;
     }
-
-    this.profileCache.set(tool.name, profile);
     return profile;
   }
 
@@ -681,16 +701,50 @@ export class PolicyGate {
    * open. Restart recovery scopes by `run_id`, which those paths do not
    * set, so they cannot cause a spurious hold — but the ledger invariant is
    * not yet enforced by a gate. See docs/drift-defenses.md.
+   *
+   * `ok: "denied"` records a call the RUNTIME refused after the gate allowed
+   * it (the outbound-while-elevated refusal): the call did not run, so the
+   * row closes as a denial — the decision rewritten to
+   * `allowed: false` with reason {@link OUTBOUND_REFUSED_LEDGER_REASON} and a
+   * result of `ok: false` — never as a tool failure, and never left open
+   * (an open allowed row would read as "prepared; effect unknown").
+   * `deniedReason` names a different runtime refusal (the AI loop's money
+   * meter denial); absent ⇒ the outbound-while-elevated reason.
    */
   recordResult(
     ctx: Pick<TurnContext, "turnId" | "runId">,
     decision: PolicyDecision,
     tool: string,
     args: Record<string, unknown>,
-    ok: boolean,
+    ok: boolean | "denied",
     durationMs: number,
+    deniedReason?: string,
   ): void {
     if (decision.callId == null) return;
+    if (ok === "denied") {
+      // Sinks' `complete` keeps the decision as recorded and writes only the
+      // result, so the denial is first appended as the call's decision under
+      // the same `callId` (keyed sinks replace the row, unkeyed ones append —
+      // the `recordApprovalSatisfied` pattern), then closed.
+      const deniedDecision: PolicyDecision = {
+        ...decision,
+        allowed: false,
+        requiresApproval: false,
+        reason: deniedReason ?? OUTBOUND_REFUSED_LEDGER_REASON,
+      };
+      this.audit.logDecision(ctx.turnId, decision.callId, tool, args, deniedDecision, ctx.runId);
+      this.audit.logResult(
+        ctx.turnId,
+        decision.callId,
+        tool,
+        args,
+        deniedDecision,
+        false,
+        durationMs,
+        ctx.runId,
+      );
+      return;
+    }
     this.audit.logResult(
       ctx.turnId,
       decision.callId,

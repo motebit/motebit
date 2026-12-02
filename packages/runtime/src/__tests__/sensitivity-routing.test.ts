@@ -232,11 +232,10 @@ describe("MotebitRuntime — provider mode setter", () => {
 
 // ── Outbound tool gate ─────────────────────────────────────────────────
 //
-// The runtime's tool registry is wrapped through
-// `wrapToolRegistryForSensitivity` so outbound tools (those declaring
-// `outbound: true`) fail-close at dispatch when session is high and
-// provider isn't sovereign — same gate semantics as AI calls,
-// applied at the per-tool boundary.
+// The runtime's tool registry carries the outbound-sensitivity hook
+// (A0): a tool not declared `outbound: false` is refused at dispatch
+// while the session is ≥ Medical, WHATEVER the provider. The path-by-path
+// coverage lives in outbound-a0-registry-gate.test.ts.
 
 describe("MotebitRuntime — outbound tool gate", () => {
   function makeRuntimeWithTools(): { runtime: MotebitRuntime; outboundCalls: number } {
@@ -448,11 +447,12 @@ describe("MotebitRuntime — sensitivity gate audit emission", () => {
     expect(events[0]!.payload.provider_mode).toBe("byok");
   });
 
-  it("outbound_tool emission goes through the production wrap path end-to-end", async () => {
-    // Compose the wrap to confirm the wrap calls the predicate with
-    // the right args. We verify by inspecting the audit event after
-    // the wrap's execute() throws. Local (non-outbound) tools must
-    // NOT trigger the gate; outbound tools must.
+  it("outbound_tool emission goes through the production registry hook end-to-end", async () => {
+    // A0: the refusal is the registry's installed hook, so it is exercised
+    // through the runtime registry's own execute. A tool declared
+    // `outbound: false` dispatches at high sensitivity; an outbound tool is
+    // refused (RETURNED, never thrown), its handler never runs, and the
+    // refusal leaves a SensitivityGateFired with entry "outbound_tool".
     let outboundExecuted = 0;
     const baseTools = new (class {
       register(): void {}
@@ -468,6 +468,7 @@ describe("MotebitRuntime — sensitivity gate audit emission", () => {
             name: "read_file",
             description: "local read",
             inputSchema: { type: "object" },
+            outbound: false,
           },
         ];
       }
@@ -482,16 +483,17 @@ describe("MotebitRuntime — sensitivity gate audit emission", () => {
     );
     r.setProviderMode("byok");
     r.setSessionSensitivity(SensitivityLevel.Secret);
-    // Local (non-outbound) tool must dispatch even at high sensitivity.
     const localResult = await r.getToolRegistry().execute("read_file", {});
     expect(localResult.ok).toBe(true);
-    // Outbound dispatch through the runtime's public predicate path —
-    // the wrap calls the same predicate. Tool was NOT executed because
-    // the gate threw first.
-    expect(() => r.assertSensitivityPermitsAiCall("outbound_tool", "web_search")).toThrow();
+    const refused = await r.getToolRegistry().execute("web_search", {});
+    expect(refused.ok).toBe(false);
     expect(outboundExecuted).toBe(0);
     const events = await getGateFiredEvents(r);
-    expect(events.some((e) => e.payload.entry === "outbound_tool")).toBe(true);
+    expect(
+      events.some(
+        (e) => e.payload.entry === "outbound_tool" && e.payload.tool_name === "web_search",
+      ),
+    ).toBe(true);
   });
 
   // ── Sub-axis entries: indirect AI-call continuations ─────────────

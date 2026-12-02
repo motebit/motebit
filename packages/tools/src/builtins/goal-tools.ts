@@ -3,6 +3,7 @@ import { RiskLevel, DataClass, SideEffect } from "@motebit/sdk";
 
 /** @internal */
 export const createSubGoalDefinition: ToolDefinition = {
+  outbound: false,
   name: "create_sub_goal",
   // Owner interior (mutates the owner's goals): never served to another
   // principal, never offered to a foreign principal's turn (#880).
@@ -43,6 +44,7 @@ export const createSubGoalDefinition: ToolDefinition = {
 
 /** @internal */
 export const completeGoalDefinition: ToolDefinition = {
+  outbound: false,
   name: "complete_goal",
   // Owner interior (mutates the owner's goals): never served to another
   // principal, never offered to a foreign principal's turn (#880).
@@ -66,6 +68,7 @@ export const completeGoalDefinition: ToolDefinition = {
 
 /** @internal */
 export const reportProgressDefinition: ToolDefinition = {
+  outbound: false,
   name: "report_progress",
   // Owner interior (writes the owner's goal progress): never served to another
   // principal, never offered to a foreign principal's turn (#880).

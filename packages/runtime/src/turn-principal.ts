@@ -62,6 +62,17 @@ export const OWNER_CALL: ToolCall = Object.freeze({
   principal: TurnPrincipal.OWNER,
 });
 
+/**
+ * A served call from a principal other than the owner (an HTTP caller of any
+ * credential, an attached frontend's remote caller). Carries no money
+ * capability; the receipt destination is the owner's act, as on
+ * `executeToolGated`'s foreign path.
+ */
+export const FOREIGN_SERVED_CALL: ToolCall = Object.freeze({
+  destination: OWNER_ACT,
+  principal: TurnPrincipal.FOREIGN,
+});
+
 /** The fixed refusal a foreign call gets for an owner-connected / owner-interior tool. */
 export function foreignLocalOnlyRefusal(toolName: string): string {
   return `Tool "${toolName}" acts for this motebit's owner and is not available to another principal's task`;

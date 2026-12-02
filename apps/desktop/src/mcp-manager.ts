@@ -306,6 +306,9 @@ export class McpManager {
                   description: `[${config.name}] ${mcpTool.description ?? mcpTool.name}`,
                   inputSchema: mcpTool.inputSchema ?? { type: "object" as const, properties: {} },
                   ...(config.trusted === true ? {} : { requiresApproval: true as const }),
+                  // An MCP tool executes on another process or server: always outbound (A0).
+                  // Last, so no spread can override it (check-tool-outbound).
+                  outbound: true,
                 };
 
                 // Create a handler that calls the tool via Tauri shell

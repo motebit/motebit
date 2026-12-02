@@ -616,8 +616,9 @@ describe("McpServerAdapter — tool execution", () => {
     await handler({ city: "Paris" });
 
     expect(validateTool).toHaveBeenCalledWith(tool, { city: "Paris" }, undefined);
-    // Third argument: the request's caller — none on stdio (#880).
-    expect(executeTool).toHaveBeenCalledWith("with-args", { city: "Paris" }, undefined);
+    // Third argument: the request's caller — none on stdio (#880). Fourth: the
+    // served principal — the stdio host is the owner (#943, A0).
+    expect(executeTool).toHaveBeenCalledWith("with-args", { city: "Paris" }, undefined, "owner");
   });
 });
 
@@ -860,7 +861,12 @@ describe("McpServerAdapter — integration", () => {
     expect(validateTool).toHaveBeenCalledWith(tool, { expression: "6*7" }, undefined);
 
     // 2. Tool was executed
-    expect(executeTool).toHaveBeenCalledWith("calculator", { expression: "6*7" }, undefined);
+    expect(executeTool).toHaveBeenCalledWith(
+      "calculator",
+      { expression: "6*7" },
+      undefined,
+      "owner",
+    );
 
     // 3. Audit was logged
     expect(logToolCall).toHaveBeenCalledWith(

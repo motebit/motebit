@@ -2,6 +2,7 @@ import type { ToolDefinition, ToolHandler } from "@motebit/sdk";
 
 /** @internal */
 export const listEventsDefinition: ToolDefinition = {
+  outbound: false,
   name: "list_events",
   // Owner interior (reads the owner's event log): never served to another
   // principal, never offered to a foreign principal's turn (#880).

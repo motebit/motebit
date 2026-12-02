@@ -30,6 +30,8 @@ import { TurnPrincipal } from "./turn-principal.js";
 import { OWNER_ACT } from "./turn-delegation-receipts.js";
 import type { ToolCall } from "./turn-principal.js";
 import { RELAY_CHANGED_RESULT } from "./relay-binding.js";
+import { isOutboundSensitivityRefusal } from "./outbound-sensitivity.js";
+import { isMoneyAdmissionRefusal, moneyAdmissionLedgerReason } from "./money-capability.js";
 import type { TurnConversation } from "./conversation.js";
 
 // Re-import the helper — it's file-local in index.ts, so we duplicate it here.
@@ -206,8 +208,11 @@ export interface StreamingDeps {
     auditCallId: string | undefined;
     toolName: string;
     args: Record<string, unknown>;
-    ok: boolean;
+    /** The tool's verdict, or `"denied"` when the runtime refused the call (it did not run). */
+    ok: boolean | "denied";
     durationMs: number;
+    /** The ledger reason for a `"denied"` row (absent ⇒ the outbound-while-elevated reason). */
+    deniedReason?: string;
     /**
      * The whole result, so the evidence pointer can be minted here too.
      * A tool that content-addressed its bytes did so whether the call
@@ -1168,6 +1173,12 @@ export class StreamingManager {
           });
           throw err;
         }
+        // The registry's outbound-sensitivity hook refused the approved call
+        // (A0): it did not run — recorded DENIED (ledger, receipt, chunk).
+        // So is the money guard's marked refusal (a money call not admitted,
+        // e.g. a paused non-money call whose tool became R4 before resume).
+        const refusedOutbound =
+          isOutboundSensitivityRefusal(result) || isMoneyAdmissionRefusal(result);
         // Completion row for the decision the gate paused on — recorded
         // the moment execution returns, before sanitization can throw.
         this.deps.recordApprovedToolResult?.({
@@ -1176,7 +1187,8 @@ export class StreamingManager {
           auditCallId: pending.auditCallId,
           toolName: pending.toolName,
           args: pending.args,
-          ok: result.ok,
+          ok: refusedOutbound ? "denied" : result.ok,
+          deniedReason: moneyAdmissionLedgerReason(result),
           durationMs: Date.now() - dispatchedAt,
           result,
         });
@@ -1235,13 +1247,17 @@ export class StreamingManager {
           result: sanitized.data ?? sanitized.error,
           started_at: dispatchedAt,
           completed_at: Date.now(),
-          status: result.ok ? "completed" : "failed",
+          status: refusedOutbound ? "denied" : result.ok ? "completed" : "failed",
         });
         yield {
           type: "tool_status" as const,
           name: pending.toolName,
           status: "done" as const,
-          outcome: result.ok ? ("completed" as const) : ("failed" as const),
+          outcome: refusedOutbound
+            ? ("denied" as const)
+            : result.ok
+              ? ("completed" as const)
+              : ("failed" as const),
           result: sanitized.data ?? sanitized.error,
         };
         this.deps.logToolUsed(pending.toolName, sanitized.data ?? sanitized.error);

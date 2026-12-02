@@ -63,6 +63,7 @@ export interface ShellExecConfig {
 
 /** @internal */
 export const shellExecDefinition: ToolDefinition = {
+  outbound: true,
   name: "shell_exec",
   // Owner interior (executes commands on this machine): never served to another
   // principal, never offered to a foreign principal's turn (#880).

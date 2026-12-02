@@ -191,3 +191,97 @@ export function wrapP2pPaymentWithMeter(
     return build(request, hooks);
   };
 }
+
+// ─── Registry-path money admission: phase 1 (prepare) ───────────────────
+
+import type { GrantSpendCeiling, MoneyAction } from "@motebit/policy";
+import { evaluateBlastRadius, freshGrantSpendState } from "@motebit/policy";
+//
+// Everything above is the COMMITTING meter, used by the late rail seam and
+// `executeGrantedDelegation` exactly as before. The registry paths
+// (`executeToolGated`, the AI loop) do not commit at decision time: a
+// refuser that fires between a commit and the handler (the outbound hook
+// after a tier rise, a model switch, an unregister) would refuse a call whose
+// authority was already spent. They PREPARE here — every check the meter
+// makes, plus a mandatory dry-run of the ceiling, consuming nothing — and
+// the registry's money guard commits the returned ticket with the store's
+// synchronous `tryConsumeSync`, as the last step before the handler
+// (`money-capability.ts`). The commit re-reads and re-evaluates: the
+// dry-run's state is never applied.
+
+/** What phase 1 hands the guard: the facts the commit re-evaluates. Never a computed state. */
+export interface MoneyTicket {
+  readonly grant_id: string;
+  readonly ceiling: GrantSpendCeiling;
+  readonly action: MoneyAction;
+  readonly nonce: number;
+}
+
+export type MoneyPrepareVerdict =
+  { allowed: true; ticket: MoneyTicket } | { allowed: false; denial: string };
+
+export type MoneyPrepare = (
+  verifiedGrant: NonNullable<TurnContext["verifiedGrant"]>,
+  toolName: string,
+  args: Record<string, unknown>,
+) => Promise<MoneyPrepareVerdict>;
+
+/**
+ * Phase 1 of registry-path money admission. Consumes nothing. Denies, with
+ * the meter's vocabulary, every call the meter would deny now, and
+ * `meter_not_atomic` when the store has no synchronous commit (an async-only
+ * store cannot admit money on a registry path — never an async lock, never a
+ * refund).
+ */
+export function createMoneyPrepare(
+  store: GrantSpendStore,
+  options?: {
+    now?: () => number;
+    logger?: { warn(message: string, context?: Record<string, unknown>): void };
+  },
+): MoneyPrepare {
+  const now = options?.now ?? Date.now;
+  let warnedVolatile = false;
+  const decide = (
+    verifiedGrant: Parameters<MoneyPrepare>[0],
+    args: Record<string, unknown>,
+  ): MoneyPrepareVerdict => {
+    if (!warnedVolatile && options?.logger != null && (store as { volatile?: boolean }).volatile) {
+      warnedVolatile = true;
+      options.logger.warn("money_meter.volatile_spend_store", {
+        detail:
+          "grant lifetime ceiling is metered in-memory and re-arms on restart — inject the persistent SqliteGrantSpendStore (@motebit/persistence) for live money",
+      });
+    }
+    let ceiling: ReturnType<typeof spendCeilingFromGrant>;
+    try {
+      ceiling = spendCeilingFromGrant(verifiedGrant);
+    } catch (err) {
+      if (err instanceof InvalidSpendCeilingError) return { allowed: false, denial: err.denial };
+      throw err;
+    }
+    if (ceiling == null) return { allowed: false, denial: "ceiling_absent" };
+    const action = extractMoneyAction(args);
+    if (action == null) return { allowed: false, denial: "unmeterable_action" };
+    const nonce = verifiedGrant.token_issued_at;
+    if (typeof nonce !== "number") return { allowed: false, denial: "nonce_absent" };
+    if (typeof store.tryConsumeSync !== "function") {
+      return { allowed: false, denial: "meter_not_atomic" };
+    }
+    // The mandatory dry-run, against the store's current state. Read-only;
+    // the commit re-reads and re-evaluates, so a change in between can only
+    // refuse, never admit what this would deny.
+    const at = now();
+    const state =
+      store.peek(verifiedGrant.grant_id) ?? freshGrantSpendState(verifiedGrant.grant_id, at);
+    const dry = evaluateBlastRadius(ceiling, state, action, nonce, at);
+    if (!dry.decision.allowed) {
+      return { allowed: false, denial: dry.decision.denial ?? "denied" };
+    }
+    return {
+      allowed: true,
+      ticket: Object.freeze({ grant_id: verifiedGrant.grant_id, ceiling, action, nonce }),
+    };
+  };
+  return (verifiedGrant, _toolName, args) => Promise.resolve(decide(verifiedGrant, args));
+}

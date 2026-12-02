@@ -79,6 +79,7 @@ export type RequestControlFlow = () => Promise<RequestControlOutcome>;
 
 /** @spec motebit/computer-use@1.0 */
 export const requestControlDefinition: ToolDefinition = {
+  outbound: false,
   name: "request_control",
   // Owner interior (negotiates co-browse control with the owner): never served to another
   // principal, never offered to a foreign principal's turn (#880).

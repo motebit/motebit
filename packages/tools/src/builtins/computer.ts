@@ -84,6 +84,7 @@ const MODIFIERS_SCHEMA = {
 
 /** @spec motebit/computer-use@1.0 */
 export const computerDefinition: ToolDefinition = {
+  outbound: true,
   name: "computer",
   // Owner interior (drives the owner's real OS or cloud browser session): never served to another
   // principal, never offered to a foreign principal's turn (#880).

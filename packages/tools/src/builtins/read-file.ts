@@ -6,6 +6,7 @@ import { isPathAllowed } from "./path-sandbox.js";
 
 /** @internal */
 export const readFileDefinition: ToolDefinition = {
+  outbound: false,
   name: "read_file",
   // Owner interior (reads this machine's filesystem): never served to another
   // principal, never offered to a foreign principal's turn (#880).

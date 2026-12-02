@@ -51,11 +51,15 @@ export function attachedServePrincipalDeps(
         args,
         ...attachedCaller(caller),
       })) as PolicyDecision,
-    executeTool: async (name, args, caller) =>
+    // The served principal rides the frame (A0): the coordinator executes
+    // anything but an explicit `"owner"` as a FOREIGN call, so its refusals
+    // to a remote caller are content-free (#943).
+    executeTool: async (name, args, caller, principal) =>
       (await client.act("tool_execute", {
         name,
         args,
         ...attachedCaller(caller),
+        principal: principal === "owner" ? "owner" : "other",
       })) as ToolResult,
     // The AI loop is the coordinator's — one turn over the chat frame. Whose
     // turn it is comes from the request (#943 round 10): a remote caller's
@@ -95,9 +99,17 @@ export function attachedServePrincipalDeps(
  * process's own runtime.
  */
 export function servePrincipalDeps(
-  runtime: Pick<MotebitRuntime, "policy" | "sendMessage">,
-): Pick<MotebitServerDeps, "validateTool" | "sendMessage"> {
+  runtime: Pick<MotebitRuntime, "policy" | "sendMessage" | "getToolRegistry" | "servedToolCall">,
+): Pick<MotebitServerDeps, "validateTool" | "executeTool" | "sendMessage"> {
   return {
+    // Execution under THIS request's served principal (#943, A0): the stdio
+    // host executes as the owner; every other caller (signed token, static
+    // or pluggable bearer — `caller` undefined) executes as a FOREIGN call,
+    // so the runtime's refusals to it are content-free. Absent ⇒ foreign.
+    executeTool: (name, args, _caller, principal) => {
+      const call = runtime.servedToolCall(principal === "owner" ? "owner" : "other");
+      return runtime.getToolRegistry().execute(name, args, call);
+    },
     // The request's verified caller is part of the policy question. Dropping
     // it judged every remote call as the owner's own turn, so no
     // caller-scoped rule — Blocked, Unknown ⇒ approval, a tool's own

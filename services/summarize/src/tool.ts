@@ -7,6 +7,7 @@ import type { ToolDefinition, ToolResult } from "@motebit/sdk";
 import type { McpClientAdapter } from "@motebit/mcp-client";
 
 export const summarizeSearchDefinition: ToolDefinition = {
+  outbound: true,
   name: "summarize_search",
   description: "Search the web via a delegate service, return top 3 results with a summary prefix.",
   inputSchema: {

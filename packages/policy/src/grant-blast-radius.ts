@@ -411,6 +411,23 @@ export interface GrantSpendStore {
     now: number;
   }): Promise<BlastRadiusDecision>;
   /**
+   * The SYNCHRONOUS form of {@link tryConsume}: the same single atomic
+   * read → `evaluateBlastRadius` → write, returning in the same run. It
+   * re-reads the store's CURRENT state and re-evaluates with the `now` it is
+   * given — it never applies a state computed earlier. The runtime's
+   * registry paths commit a money call here, as the last step before its
+   * handler, so no refusal can fire after the commit; a store without it
+   * cannot admit money on those paths (`meter_not_atomic`). May throw a
+   * storage conflict (SQLite `SQLITE_BUSY*`), which the caller refuses.
+   */
+  tryConsumeSync?(input: {
+    grant_id: string;
+    ceiling: GrantSpendCeiling;
+    action: MoneyAction;
+    nonce: number;
+    now: number;
+  }): BlastRadiusDecision;
+  /**
    * Read-only view of a grant's accumulator — the owner-legibility read
    * (#436: spend was recorded but observable NOWHERE before the ceiling
    * denial). Never used for enforcement (enforcement is the atomic
@@ -445,6 +462,27 @@ export class InMemoryGrantSpendStore implements GrantSpendStore {
     );
     if (decision.allowed && nextState) this.states.set(input.grant_id, nextState);
     return Promise.resolve(decision);
+  }
+
+  /** {@link GrantSpendStore.tryConsumeSync}: the same read → evaluate → write, returned in-run. */
+  tryConsumeSync(input: {
+    grant_id: string;
+    ceiling: GrantSpendCeiling;
+    action: MoneyAction;
+    nonce: number;
+    now: number;
+  }): BlastRadiusDecision {
+    const state =
+      this.states.get(input.grant_id) ?? freshGrantSpendState(input.grant_id, input.now);
+    const { decision, nextState } = evaluateBlastRadius(
+      input.ceiling,
+      state,
+      input.action,
+      input.nonce,
+      input.now,
+    );
+    if (decision.allowed && nextState) this.states.set(input.grant_id, nextState);
+    return decision;
   }
 
   /** Test/inspection helper — current accumulator for a grant, if any. */

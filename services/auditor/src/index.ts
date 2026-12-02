@@ -41,6 +41,7 @@ function bytesToHexLocal(bytes: Uint8Array): string {
 }
 
 const auditDefinition: ToolDefinition = {
+  outbound: true,
   name: "audit_agent",
   description:
     "Measure another agent's public verification surface (identity binding, key succession, operator revocation, supplied-receipt spot-checks, bond integrity) and return a signed EvalAttestation whose every measurement is a per-axis verdict",

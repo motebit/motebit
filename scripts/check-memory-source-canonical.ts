@@ -888,13 +888,17 @@ function main(): void {
     !/if \(!foreign\) return gate\(\);\s*\n\s*try \{\s*\n\s*return gate\(\);\s*\n\s*\} catch \{\s*\n\s*throw new ForeignTurnRefusedError\(\);/.test(
       cfBody,
     ) ||
-    !/contentFree\(call\?\.principal\.foreign === true, \(\) => assertGate\(name\)\);/.test(
+    // The outbound-tool refusal (A0) is the registry hook `outboundToolRefusal`:
+    // content-free for any call whose principal is not the nominal owner
+    // (fail closed — an owner-SHAPED object is foreign).
+    !/const foreign = \(call as Partial<ToolCall> \| undefined\)\?\.principal !== TurnPrincipal\.OWNER;/.test(
       runtimeSrc,
     ) ||
+    !/foreign \? FOREIGN_REFUSAL_MESSAGE : ownerOutboundRefusalMessage\(/.test(runtimeSrc) ||
     /ForeignTurnRefusedError|isForeign|_foreign/.test(gateBody)
   ) {
     interiorViolations.push(
-      `packages/runtime/src/motebit-runtime.ts: a foreign principal's refusal must be content-free, decided by the CALL's principal — both turn doors wrap the gate in \`this.contentFreeIfForeign(principal.foreign, () => …)\` (found ${doorWraps}) and refuse busy with \`throw this.busyRefusal(principal)\` (found ${busyDoors}), \`contentFreeIfForeign\` rethrows any refusal as \`ForeignTurnRefusedError\` with no cause, the outbound-tool wrapper uses \`contentFree(call?.principal.foreign === true, …)\`, and the shared \`assertSensitivityPermitsAiCall\` reads no foreign state`,
+      `packages/runtime/src/motebit-runtime.ts: a foreign principal's refusal must be content-free, decided by the CALL's principal — both turn doors wrap the gate in \`this.contentFreeIfForeign(principal.foreign, () => …)\` (found ${doorWraps}) and refuse busy with \`throw this.busyRefusal(principal)\` (found ${busyDoors}), \`contentFreeIfForeign\` rethrows any refusal as \`ForeignTurnRefusedError\` with no cause, the outbound-tool refusal (\`outboundToolRefusal\`) is content-free for every call whose principal is not \`TurnPrincipal.OWNER\`, and the shared \`assertSensitivityPermitsAiCall\` reads no foreign state`,
     );
   }
   // (ii-g) STATE (#943 round 9): a foreign turn's model state updates never
@@ -1486,7 +1490,10 @@ function main(): void {
   const rocBody = bodyOf(runtimeSrc, "private registerOwnerConnectedTool(", "\n  }\n");
   const retBody = bodyOf(runtimeSrc, "registerExternalTools(sourceId: string", "\n  }\n");
   if (
-    !/this\.toolRegistry\.replace\(\{ \.\.\.def, localOnly: true \}, handler\)/.test(rocBody) ||
+    // A0: the same replace also forces `outbound: true`.
+    !/this\.toolRegistry\.replace\(\{ \.\.\.def, localOnly: true, outbound: true \}, handler\)/.test(
+      rocBody,
+    ) ||
     !/has: \(name: string\) => discovered\.has\(name\),/.test(runtimeSrc) ||
     !/this\.registerOwnerConnectedTool\(def,/.test(retBody) ||
     // round 6: a same-named tool already in the registry is MARKED

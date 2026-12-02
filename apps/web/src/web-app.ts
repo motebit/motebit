@@ -2511,6 +2511,9 @@ export class UnbootedWebApp {
         description: `[${config.name}] ${mcpTool.description ?? mcpTool.name}`,
         inputSchema: mcpTool.inputSchema ?? { type: "object", properties: {} },
         ...(config.trusted === true ? {} : { requiresApproval: true as const }),
+        // An MCP tool executes on another process or server: always outbound (A0).
+        // Last, so no spread can override it (check-tool-outbound).
+        outbound: true,
       };
       tempRegistry.register(def, (args: Record<string, unknown>) =>
         adapter.executeTool(mcpTool.name, args),

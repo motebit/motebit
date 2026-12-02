@@ -252,6 +252,7 @@
 # CLI — direct task doors and the grant subcommand.
 # daemon task doors
 /apps/cli/src/daemon.ts @hakimlabs
+/apps/cli/src/serve-deps.ts @hakimlabs
 # cliRuntimeConfig: the money gate (check-money-authority assertion 7) trusts it to carry grantSpendStore through
 /apps/cli/src/sync-configured.ts @hakimlabs
 # issues standing-delegation grants

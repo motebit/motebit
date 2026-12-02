@@ -215,3 +215,64 @@ describe("runTurnStreaming — completion row after execution", () => {
     expect(recordResult).not.toHaveBeenCalled();
   });
 });
+
+describe("runTurnStreaming — a runtime refusal is DENIED, not failed (A0)", () => {
+  /** A refusal the "runtime" marks by identity, like the real registry hook. */
+  function refusalWorld() {
+    const minted = new WeakSet<object>();
+    const refuse = (): ToolResult => {
+      const r: ToolResult = { ok: false, error: "refused while elevated" };
+      minted.add(r);
+      return r;
+    };
+    return { refuse, isRuntimeRefusal: (r: ToolResult) => minted.has(r) };
+  }
+
+  async function doneOutcome(gen: AsyncGenerator<unknown>): Promise<string | undefined> {
+    let outcome: string | undefined;
+    for await (const c of gen) {
+      const chunk = c as { type?: string; status?: string; outcome?: string };
+      if (chunk.type === "tool_status" && chunk.status === "done") outcome = chunk.outcome;
+    }
+    return outcome;
+  }
+
+  function withRefusalDeps(tools: ToolRegistry, gate: unknown, isRuntimeRefusal: unknown) {
+    return {
+      ...(deps(makeMockProvider([turnWithTool, finalTurn]), tools, gate) as object),
+      isRuntimeRefusal,
+    } as unknown as SensitivityCleared<MotebitLoopDependencies>;
+  }
+
+  it("records the ledger row as denied and the chunk outcome (the receipt status) as denied", async () => {
+    const { refuse, isRuntimeRefusal } = refusalWorld();
+    const { gate, recordResult } = gateSpy({ allowed: true, requiresApproval: false, callId: "c" });
+    const tools = registry(async () => refuse());
+    const outcome = await doneOutcome(
+      runTurnStreaming(withRefusalDeps(tools, gate, isRuntimeRefusal), "go"),
+    );
+    expect(recordResult).toHaveBeenCalledTimes(1);
+    expect(recordResult.mock.calls[0]![4]).toBe("denied");
+    expect(outcome).toBe("denied");
+  });
+
+  it("with NO policy gate (the fallback path), a runtime refusal's chunk outcome is still denied", async () => {
+    const { refuse, isRuntimeRefusal } = refusalWorld();
+    const tools = registry(async () => refuse());
+    const outcome = await doneOutcome(
+      runTurnStreaming(withRefusalDeps(tools, undefined, isRuntimeRefusal), "go"),
+    );
+    expect(outcome).toBe("denied");
+  });
+
+  it("control: a handler's look-alike ok:false (not the runtime's mark) stays failed", async () => {
+    const { isRuntimeRefusal } = refusalWorld();
+    const { gate, recordResult } = gateSpy({ allowed: true, requiresApproval: false, callId: "c" });
+    const tools = registry(async () => ({ ok: false, error: "refused while elevated" }));
+    const outcome = await doneOutcome(
+      runTurnStreaming(withRefusalDeps(tools, gate, isRuntimeRefusal), "go"),
+    );
+    expect(recordResult.mock.calls[0]![4]).toBe(false);
+    expect(outcome).toBe("failed");
+  });
+});

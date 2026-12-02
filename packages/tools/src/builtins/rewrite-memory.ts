@@ -27,6 +27,7 @@ import { RiskLevel, DataClass, SideEffect } from "@motebit/sdk";
 
 /** @internal */
 export const rewriteMemoryDefinition: ToolDefinition = {
+  outbound: false,
   name: "rewrite_memory",
   // Owner interior (mutates the owner's memory graph): never served to another
   // principal, never offered to a foreign principal's turn (#880).

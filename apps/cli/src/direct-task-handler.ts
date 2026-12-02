@@ -14,6 +14,7 @@ import type {
   ToolResult,
 } from "@motebit/sdk";
 import { signExecutionReceipt, hash as sha256 } from "@motebit/encryption";
+import { isOutboundSensitivityRefusal } from "@motebit/runtime";
 import { fromHex } from "./identity.js";
 
 /** The slice of `MotebitRuntime` the direct handler uses. */
@@ -169,7 +170,10 @@ export function createDirectTaskHandler(deps: DirectTaskHandlerDeps) {
       device_id: deps.deviceId,
       submitted_at: submittedAt,
       completed_at: completedAt,
-      status: result.ok ? "completed" : "failed",
+      // The runtime refused the tool before it ran (outbound while the owner
+      // is elevated, A0): the task is a refusal, signed `denied` — the
+      // sibling of the agent task handler's denied receipt — never `failed`.
+      status: isOutboundSensitivityRefusal(result) ? "denied" : result.ok ? "completed" : "failed",
       result: resultStr,
       tools_used: [tool.name],
       memories_formed: 0,

@@ -437,15 +437,18 @@ export interface LoopPolicyGate {
    * Close the audit row `validate` opened for this call with the tool's
    * outcome — the completion half of the intent/completion ledger. The
    * loop calls it right after `tools.execute` returns or throws. Optional
-   * for duck-typed gates; the real `PolicyGate` implements it.
+   * for duck-typed gates; the real `PolicyGate` implements it. `"denied"`:
+   * the runtime refused the call before its handler ran
+   * (`MotebitLoopDependencies.isRuntimeRefusal`).
    */
   recordResult?(
     ctx: TurnContext,
     decision: PolicyDecision,
     tool: string,
     args: Record<string, unknown>,
-    ok: boolean,
+    ok: boolean | "denied",
     durationMs: number,
+    deniedReason?: string,
   ): void;
   recordToolCall(ctx: TurnContext, cost?: number): TurnContext;
 }
@@ -500,7 +503,19 @@ export interface MotebitLoopDependencies {
     verifiedGrant: NonNullable<TurnContext["verifiedGrant"]>,
     toolName: string,
     args: Record<string, unknown>,
-  ) => Promise<{ allowed: boolean; denial?: string }>;
+  ) => Promise<{
+    allowed: boolean;
+    denial?: string;
+    /**
+     * A refusal's COMPLETE caller-facing text, composed by the runtime
+     * (principal-correct: content-free for a foreign turn). When present the
+     * loop uses it verbatim — result, status and history — and never builds
+     * text from `denial`.
+     */
+    refusal?: string;
+    /** The ledger reason for that refusal's completion row. */
+    ledgerReason?: string;
+  }>;
   memoryGovernor?: LoopMemoryGovernor;
   consolidationProvider?: ConsolidationProvider;
   /**
@@ -610,6 +625,22 @@ export interface MotebitLoopDependencies {
    * relay-bound unless its current registry says otherwise.
    */
   isRelayBoundTool?: (name: string) => boolean;
+  /**
+   * True when a tool result is a refusal the RUNTIME minted before the
+   * handler ran (the outbound-while-elevated refusal, outbound-sensitivity
+   * containment A0) — decided by the runtime's own mark, never by the
+   * result's text. The loop records such a call as DENIED, not failed: the
+   * ledger row (`recordResult(..., "denied")`) and the chunk's `outcome`,
+   * which the runtime signs as the receipt status. Absent ⇒ every `ok:false`
+   * result is the tool's own failure.
+   */
+  isRuntimeRefusal?: (result: ToolResult) => boolean;
+  /**
+   * The ledger reason for a runtime refusal's completion row (e.g. the
+   * money guard's `money_admission_refused:<reason>`). Absent or undefined
+   * ⇒ the policy gate's default (the outbound-while-elevated reason).
+   */
+  runtimeRefusalLedgerReason?: (result: ToolResult) => string | undefined;
 }
 
 /**
@@ -1573,7 +1604,21 @@ export async function* runTurnStreaming(
             if (!verdict.allowed) {
               toolCallsBlocked++;
               toolCallsDenied++;
-              const reason = `Money action denied by grant blast-radius meter: ${verdict.denial ?? "denied"}`;
+              const reason =
+                verdict.refusal ??
+                `Money action denied by grant blast-radius meter: ${verdict.denial ?? "denied"}`;
+              // The gate wrote an allowed intent row for this call; the meter
+              // refused it before dispatch, so close that row as a denial —
+              // an open allowed row reads "prepared; effect unknown".
+              deps.policyGate.recordResult?.(
+                turnCtx,
+                decision,
+                toolCall.name,
+                toolCall.args,
+                "denied",
+                0,
+                verdict.ledgerReason ?? `money_meter_denied:${verdict.denial ?? "denied"}`,
+              );
               yield {
                 type: "tool_status",
                 name: toolCall.name,
@@ -1653,6 +1698,40 @@ export async function* runTurnStreaming(
             role: "tool",
             tool_call_id: toolCall.id,
             content: JSON.stringify({ ok: false, error: msg }),
+          });
+          continue;
+        }
+        // A refusal the runtime minted before the handler ran (A0): the
+        // call did not run, so it is DENIED — ledger row and chunk outcome
+        // (the runtime signs the outcome as the receipt status) — never a
+        // tool failure. Decided by the runtime's mark, never by text.
+        if (deps.isRuntimeRefusal?.(result) === true) {
+          toolCallsBlocked++;
+          toolCallsDenied++;
+          deps.policyGate.recordResult?.(
+            turnCtx,
+            decision,
+            toolCall.name,
+            toolCall.args,
+            "denied",
+            Date.now() - dispatchedAt,
+            deps.runtimeRefusalLedgerReason?.(result),
+          );
+          const reason = result.error ?? "denied";
+          yield {
+            type: "tool_status",
+            name: toolCall.name,
+            status: "done",
+            outcome: "denied",
+            result: reason,
+            tool_call_id: toolCall.id,
+            mode: toolDef.embodimentMode,
+            slabProjection: toolDef.slabProjection,
+          };
+          conversationHistory.push({
+            role: "tool",
+            tool_call_id: toolCall.id,
+            content: JSON.stringify({ ok: false, error: reason }),
           });
           continue;
         }
@@ -1913,6 +1992,27 @@ export async function* runTurnStreaming(
           ok: false,
           data: null,
           errorReason: thrownReason ?? null,
+        });
+        continue;
+      }
+      // Same as the gated path: a runtime-minted refusal is DENIED (A0).
+      if (deps.isRuntimeRefusal?.(result) === true) {
+        toolCallsBlocked++;
+        toolCallsDenied++;
+        const reason = result.error ?? "denied";
+        yield {
+          type: "tool_status",
+          name: toolCall.name,
+          status: "done",
+          outcome: "denied",
+          result: reason,
+          tool_call_id: toolCall.id,
+          mode: toolDef?.embodimentMode,
+        };
+        conversationHistory.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify({ ok: false, error: reason }),
         });
         continue;
       }

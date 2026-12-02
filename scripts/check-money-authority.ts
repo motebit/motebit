@@ -388,9 +388,9 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
     },
     {
       file: "packages/runtime/src/motebit-runtime.ts",
-      container: "MotebitRuntime.wrapToolRegistryForSensitivity > execute",
+      container: "MotebitRuntime.wrapToolRegistryForLoop > execute",
       sites: 1,
-      why: "sensitivity wrapper around the loop's registry — adds a fail-closed outbound check, forwards otherwise",
+      why: "the loop's registry wrapper — mints the money capability for a call the loop's gate decided, forwards otherwise (the outbound refusal is the registry's own hook)",
     },
     {
       file: "packages/runtime/src/motebit-runtime.ts",
@@ -420,11 +420,11 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
       why: "McpServerAdapter executeTool dep — reached only after handleToolCall's validateTool decision",
     },
     {
-      file: "apps/cli/src/daemon.ts",
-      container: "handleServe > executeTool",
+      file: "apps/cli/src/serve-deps.ts",
+      container: "servePrincipalDeps > executeTool",
       sites: 1,
-      line: /executeTool: \(name, args\) => runtime\.getToolRegistry\(\)\.execute\(name, args\)/,
-      why: "McpServerAdapter executeTool dep — reached only after handleToolCall's validateTool decision",
+      line: /runtime\.getToolRegistry\(\)\.execute\(name, args, call\)/,
+      why: "McpServerAdapter executeTool dep for `motebit serve` (daemon.ts spreads servePrincipalDeps) — reached only after handleToolCall's validateTool decision, under the request's served principal (A0)",
     },
     ...["read-url", "summarize", "web-search"].map((svc) => ({
       file: `services/${svc}/src/index.ts`,
@@ -597,6 +597,401 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
   );
 }
 
+// === 6a. `#mintMoney`: one binding, direct-call reads, sites bound by AST ==
+// The mint-site counts are complete only if every mint is spelled
+// `this.#mintMoney.<method>(…)` at a known site.
+//
+// What this is: a STATIC regression defence against accidental drift in ONE
+// file, `packages/runtime/src/motebit-runtime.ts` (code outside it cannot name
+// `#mintMoney`, which is ECMAScript-private). It is NOT a proof against
+// deliberately obfuscated code in that file: a type-erased `this` cast
+// (`(this as any)`, a `self` alias), `eval`/`Function`, reflection, or a
+// computed string are outside what a syntax walk can decide. The ENFORCING
+// boundary is the runtime guard — `consume` refuses any capability the
+// authority did not mint, and the union trigger refuses any money call that
+// carries no valid capability — covered by the runtime tests and the tampers in
+// scripts/tampers/outbound-a0.ts. What the walk checks (TypeScript AST over the
+// whole file):
+//   - the identifier `createMoneyCapabilityAuthority` appears only in its
+//     unrenamed named import and in ONE call, and that call is the right-hand
+//     side of an assignment to `this.#mintMoney` inside the constructor;
+//   - `this.#mintMoney` is written exactly once, and that write is the whole
+//     expression of an expression statement directly in the constructor body
+//     (so a chained `x = this.#mintMoney = …` or a nested write is reported);
+//   - no string literal equals `createMoneyCapabilityAuthority`, the
+//     money-capability module is not imported as a namespace or default, and
+//     there is no dynamic `import()`/`require()` of it (nor one with a
+//     non-literal specifier);
+//   - every other `#mintMoney` occurrence is the field declaration or the
+//     receiver of a direct call `this.#mintMoney.<identifier>(…)` — an alias,
+//     argument, destructure, computed or detached access, or a non-`this`
+//     receiver is a violation;
+//   - the one non-call read is `this.#mintMoney.guard`, only as the argument
+//     of `this.toolRegistry.installMoneyGuard(…)` in the constructor; any
+//     other read of `.guard` (property, element or destructure) is a violation;
+//   - each mint kind is bound to its enclosing scope chain (methods, named
+//     functions/arrows, `<fn>` for anonymous ones): the multiset of sites must
+//     equal MINT_SITES exactly, so a mint moved into a new method, or a new
+//     closure, goes red even when the per-kind count is unchanged.
+// A line break inside a mint cannot hide it: the counts come from the walk.
+const MINT_MONEY_FIELD = "#mintMoney";
+const MINT_MONEY_FACTORY = "createMoneyCapabilityAuthority";
+const MONEY_CAPABILITY_MODULE = /(^|\/)money-capability(\.[cm]?[jt]s)?$/;
+const MINT_MONEY_RECEIVERS = ["mintMetered", "mintLate", "mintHumanApproved", "isLive"];
+type MintSites = Record<string, string[]>;
+/** The gate-decided mint sites in motebit-runtime.ts, by enclosing scope chain. */
+const MINT_SITES: MintSites = {
+  mintMetered: [
+    "MotebitRuntime.executeToolGated",
+    "MotebitRuntime.wrapToolRegistryForLoop.mintForDecided",
+  ],
+  mintLate: [
+    "MotebitRuntime.executeToolGated",
+    "MotebitRuntime.wrapToolRegistryForLoop.mintForDecided",
+  ],
+  mintHumanApproved: ["MotebitRuntime.buildStreamingDeps.approvedCallCapability"],
+};
+/** The enclosing named-scope chain of a node, outermost first. */
+function scopeChain(n: ts.Node): string {
+  const names: string[] = [];
+  for (let a: ts.Node | undefined = n.parent; a != null; a = a.parent) {
+    if (ts.isConstructorDeclaration(a)) {
+      names.push("constructor");
+    } else if (
+      (ts.isClassDeclaration(a) ||
+        ts.isClassExpression(a) ||
+        ts.isMethodDeclaration(a) ||
+        ts.isFunctionDeclaration(a) ||
+        ts.isGetAccessorDeclaration(a) ||
+        ts.isSetAccessorDeclaration(a) ||
+        ts.isPropertyDeclaration(a)) &&
+      a.name != null
+    ) {
+      names.push(a.name.getText());
+    } else if (ts.isArrowFunction(a) || ts.isFunctionExpression(a)) {
+      const holder = a.parent;
+      if (
+        (ts.isVariableDeclaration(holder) || ts.isPropertyAssignment(holder)) &&
+        holder.initializer === a &&
+        ts.isIdentifier(holder.name)
+      ) {
+        names.push(holder.name.text);
+      } else if (!ts.isPropertyDeclaration(holder)) {
+        names.push(a.name?.text ?? "<fn>");
+      }
+    }
+  }
+  return names.reverse().join(".") || "<module>";
+}
+const isThisMintMoney = (n: ts.Node): n is ts.PropertyAccessExpression =>
+  ts.isPropertyAccessExpression(n) &&
+  n.expression.kind === ts.SyntaxKind.ThisKeyword &&
+  ts.isPrivateIdentifier(n.name) &&
+  n.name.text === MINT_MONEY_FIELD;
+interface MintMoneyAccess {
+  violations: string[];
+  calls: Map<string, number>;
+  sites: Map<string, string[]>;
+  writes: number;
+  factoryBound: number;
+  guardInstalls: number;
+}
+function mintMoneyAccess(fileName: string, source: string): MintMoneyAccess {
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
+  const out: MintMoneyAccess = {
+    violations: [],
+    calls: new Map(),
+    sites: new Map(),
+    writes: 0,
+    factoryBound: 0,
+    guardInstalls: 0,
+  };
+  const where = (n: ts.Node, why: string): string => {
+    const { line } = sf.getLineAndCharacterOfPosition(n.getStart(sf));
+    return `${fileName}:${line + 1}  ${n.parent.getText(sf).split("\n")[0]!.trim()}  (${why})`;
+  };
+  const inCtor = (n: ts.Node): boolean => scopeChain(n) === "MotebitRuntime.constructor";
+  const visit = (node: ts.Node): void => {
+    if (ts.isPrivateIdentifier(node) && node.text === MINT_MONEY_FIELD) {
+      const parent = node.parent;
+      if (ts.isPropertyDeclaration(parent) && parent.name === node) {
+        // the field declaration itself
+      } else if (isThisMintMoney(parent)) {
+        const use = parent.parent;
+        if (
+          ts.isBinaryExpression(use) &&
+          use.left === parent &&
+          use.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        ) {
+          out.writes++;
+          // The write is a statement of its own, directly in the constructor
+          // body: `const m = this.#mintMoney = …` or `m = this.#mintMoney = …`
+          // would alias the minter through the assignment's value.
+          const stmt = use.parent;
+          if (!(
+            ts.isExpressionStatement(stmt) &&
+            stmt.expression === use &&
+            ts.isBlock(stmt.parent) &&
+            ts.isConstructorDeclaration(stmt.parent.parent) &&
+            inCtor(use)
+          )) {
+            out.violations.push(
+              where(
+                parent,
+                "the write must be the whole statement `this.#mintMoney = …;` directly in the constructor body",
+              ),
+            );
+          }
+        } else if (
+          ts.isPropertyAccessExpression(use) &&
+          use.expression === parent &&
+          ts.isIdentifier(use.name) &&
+          ts.isCallExpression(use.parent) &&
+          use.parent.expression === use
+        ) {
+          const m = use.name.text;
+          out.calls.set(m, (out.calls.get(m) ?? 0) + 1);
+          out.sites.set(m, [...(out.sites.get(m) ?? []), scopeChain(use)]);
+        } else if (
+          ts.isPropertyAccessExpression(use) &&
+          use.expression === parent &&
+          use.name.text === "guard"
+        ) {
+          // decided by the `.guard` rule below
+        } else {
+          out.violations.push(where(parent, "not a direct call receiver"));
+        }
+      } else {
+        out.violations.push(where(node, "non-`this` receiver"));
+      }
+    }
+    if (ts.isIdentifier(node) && node.text === MINT_MONEY_FACTORY) {
+      const parent = node.parent;
+      if (ts.isImportSpecifier(parent) && parent.name === node && parent.propertyName == null) {
+        // the unrenamed import
+      } else if (ts.isCallExpression(parent) && parent.expression === node) {
+        const assign = parent.parent;
+        if (
+          ts.isBinaryExpression(assign) &&
+          assign.right === parent &&
+          assign.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          isThisMintMoney(assign.left) &&
+          inCtor(assign)
+        ) {
+          out.factoryBound++;
+        } else {
+          out.violations.push(
+            where(parent, "factory result must be the right-hand side of `this.#mintMoney = …`"),
+          );
+        }
+      } else {
+        out.violations.push(where(node, "factory referenced other than its one bound call"));
+      }
+    }
+    // Other spellings of the factory: its name as a string (element access on
+    // a namespace or any object), a namespace or default import of its module,
+    // and a dynamic `import()` of its module (or one whose specifier is not a
+    // string literal, which this static walk cannot resolve).
+    if (
+      (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+      node.text === MINT_MONEY_FACTORY
+    ) {
+      out.violations.push(where(node, "factory named by a string"));
+    }
+    if (
+      ts.isImportDeclaration(node) &&
+      ts.isStringLiteral(node.moduleSpecifier) &&
+      MONEY_CAPABILITY_MODULE.test(node.moduleSpecifier.text) &&
+      node.importClause != null &&
+      (node.importClause.name != null ||
+        (node.importClause.namedBindings != null &&
+          ts.isNamespaceImport(node.importClause.namedBindings)))
+    ) {
+      out.violations.push(
+        where(node.moduleSpecifier, "namespace or default import of the money-capability module"),
+      );
+    }
+    if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === "require"))
+    ) {
+      const spec = node.arguments[0];
+      if (spec == null || !ts.isStringLiteralLike(spec)) {
+        out.violations.push(where(node, "dynamic import() with a non-literal specifier"));
+      } else if (MONEY_CAPABILITY_MODULE.test(spec.text)) {
+        out.violations.push(where(node, "dynamic import() of the money-capability module"));
+      }
+    }
+    const guardRead =
+      (ts.isPropertyAccessExpression(node) && node.name.text === "guard") ||
+      (ts.isElementAccessExpression(node) &&
+        ts.isStringLiteralLike(node.argumentExpression) &&
+        node.argumentExpression.text === "guard") ||
+      (ts.isBindingElement(node) && (node.propertyName ?? node.name).getText(sf) === "guard");
+    if (guardRead) {
+      const install = node.parent;
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        isThisMintMoney(node.expression) &&
+        ts.isCallExpression(install) &&
+        install.arguments.length === 1 &&
+        install.arguments[0] === node &&
+        install.expression.getText(sf) === "this.toolRegistry.installMoneyGuard" &&
+        inCtor(install)
+      ) {
+        out.guardInstalls++;
+      } else {
+        out.violations.push(
+          where(
+            node,
+            "`.guard` is read only as `this.toolRegistry.installMoneyGuard(this.#mintMoney.guard)` in the constructor",
+          ),
+        );
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
+}
+/** Every way `access` departs from one bound authority minting at exactly `expected`. */
+function mintMoneyProblems(access: MintMoneyAccess, expected: MintSites): string[] {
+  const problems = [...access.violations];
+  if (access.writes !== 1)
+    problems.push(`${access.writes} write(s) of \`this.#mintMoney\` (want 1)`);
+  if (access.factoryBound !== 1)
+    problems.push(
+      `${access.factoryBound} bound factory call(s) (want 1, as \`this.#mintMoney = ${MINT_MONEY_FACTORY}(…)\`)`,
+    );
+  if (access.guardInstalls !== 1)
+    problems.push(
+      `${access.guardInstalls} guard install(s) from \`this.#mintMoney.guard\` (want 1)`,
+    );
+  for (const m of access.calls.keys()) {
+    if (!MINT_MONEY_RECEIVERS.includes(m)) problems.push(`unknown \`this.#mintMoney.${m}(…)\``);
+  }
+  for (const kind of new Set([...Object.keys(expected), ...access.sites.keys()])) {
+    if (kind === "isLive") continue;
+    const want = [...(expected[kind] ?? [])].sort();
+    const got = [...(access.sites.get(kind) ?? [])].sort();
+    if (JSON.stringify(want) !== JSON.stringify(got)) {
+      problems.push(
+        `mint sites are bound to their enclosing scope: \`${kind}\` want ${JSON.stringify(want)}, found ${JSON.stringify(got)}`,
+      );
+    }
+  }
+  return problems;
+}
+// Self-test: each planted form must be reported; the clean form must not.
+// Every form is the clean class with one defect, so a report is attributable.
+const MM_CTOR =
+  "    this.#mintMoney = createMoneyCapabilityAuthority({});\n" +
+  "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n";
+const MM_F = "    return this.#mintMoney\n      .mintLate(1);\n";
+const mmClass = (extra: string, ctor = MM_CTOR, f = MM_F, head = ""): string =>
+  `import { createMoneyCapabilityAuthority } from "./money-capability.js";\n${head}` +
+  `class MotebitRuntime {\n  readonly #mintMoney: M;\n  constructor() {\n${ctor}  }\n  f() {\n${f}  }\n${extra}}\n`;
+const MINT_MONEY_SELFTEST_SITES: MintSites = { mintLate: ["MotebitRuntime.f"] };
+const MINT_MONEY_SELFTEST: Record<string, string> = {
+  alias: mmClass("  g() {\n    const money = this.#mintMoney;\n    return money.isLive(1);\n  }\n"),
+  argument: mmClass("  g() {\n    return g(this.#mintMoney);\n  }\n"),
+  destructure: mmClass(
+    "  g() {\n    const { isLive } = this.#mintMoney;\n    return isLive(1);\n  }\n",
+  ),
+  computed: mmClass('  g() {\n    return this.#mintMoney["isLive"](1);\n  }\n'),
+  detached: mmClass("  g() {\n    return this.#mintMoney.isLive.call(null, 1);\n  }\n"),
+  other_receiver: mmClass("  g(o: MotebitRuntime) {\n    return o.#mintMoney.isLive(1);\n  }\n"),
+  ctor_local_factory: mmClass(
+    "",
+    "    const money = createMoneyCapabilityAuthority({});\n" +
+      "    this.#mintMoney = money;\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+      "    (this as any).leak = () => money.mintLate(2);\n",
+  ),
+  second_factory: mmClass(
+    "  g() {\n    return createMoneyCapabilityAuthority({}).mintLate(2);\n  }\n",
+  ),
+  renamed_factory: mmClass(
+    "  g() {\n    const f = createMoneyCapabilityAuthority;\n    return f;\n  }\n",
+  ),
+  // the factory call assigned to a local first (pins `isThisMintMoney(assign.left)`)
+  ctor_assigned_local: mmClass(
+    "",
+    "    let m: M;\n" +
+      "    m = createMoneyCapabilityAuthority({});\n" +
+      "    this.#mintMoney = m;\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n",
+  ),
+  chained_const_alias: mmClass(
+    "",
+    "    const money = this.#mintMoney = createMoneyCapabilityAuthority({});\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+      "    (this as any).leak = () => money.mintLate(2);\n",
+  ),
+  chained_assign_alias: mmClass(
+    "",
+    "    let money: M;\n" +
+      "    money = this.#mintMoney = createMoneyCapabilityAuthority({});\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n" +
+      "    (this as any).leak = () => money.mintLate(2);\n",
+  ),
+  nested_write: mmClass(
+    "",
+    "    if (ok) {\n      this.#mintMoney = createMoneyCapabilityAuthority({});\n    }\n" +
+      "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n",
+  ),
+  ns_import_element: mmClass(
+    '  g() {\n    return mc["createMoneyCapabilityAuthority"]({}).mintLate(2);\n  }\n',
+    MM_CTOR,
+    MM_F,
+    'import * as mc from "./money-capability.js";\n',
+  ),
+  ns_import_only: mmClass("", MM_CTOR, MM_F, 'import * as mc from "./money-capability.js";\n'),
+  dynamic_import: mmClass(
+    '  async g() {\n    const m = await import("./money-capability.js");\n    return m;\n  }\n',
+  ),
+  factory_string: mmClass(
+    '  g(o: Record<string, () => unknown>) {\n    return o["createMoneyCapabilityAuthority"]();\n  }\n',
+  ),
+  guard_elsewhere: mmClass("  g(r: R) {\n    r.installMoneyGuard(this.#mintMoney.guard);\n  }\n"),
+  // the ONE install, moved out of the constructor (pins `inCtor(install)`)
+  guard_install_outside_ctor: mmClass(
+    "  g() {\n    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n  }\n",
+    "    this.#mintMoney = createMoneyCapabilityAuthority({});\n",
+  ),
+  guard_destructure: mmClass("  g(a: A) {\n    const { guard } = a;\n    return guard;\n  }\n"),
+  moved_site: mmClass(
+    "  g() {\n    return this.#mintMoney.mintLate(1);\n  }\n",
+    MM_CTOR,
+    "    return 1;\n",
+  ),
+};
+const MINT_MONEY_SELFTEST_CLEAN = mmClass("  g() {\n    return this.#mintMoney.isLive(1);\n  }\n");
+{
+  const run = (form: string, src: string): string[] =>
+    mintMoneyProblems(mintMoneyAccess(`${form}.ts`, src), MINT_MONEY_SELFTEST_SITES);
+  const missed = Object.entries(MINT_MONEY_SELFTEST)
+    .filter(([form, src]) => run(form, src).length === 0)
+    .map(([form]) => form);
+  const clean = run("clean", MINT_MONEY_SELFTEST_CLEAN);
+  const n = Object.keys(MINT_MONEY_SELFTEST).length;
+  if (missed.length > 0 || clean.length > 0) {
+    fail(
+      "assertion 6a self-test: the `#mintMoney` access rule " +
+        (missed.length > 0 ? `no longer reports these planted forms: ${missed.join(", ")}` : "") +
+        (clean.length > 0
+          ? ` misreads the clean form (one bound factory write, one guard install, a direct call across a line break): ${clean.join("; ")}`
+          : "") +
+        ". Fix mintMoneyAccess / mintMoneyProblems in scripts/check-money-authority.ts until every MINT_MONEY_SELFTEST form is reported.",
+    );
+  } else {
+    console.log(
+      `check-money-authority: #mintMoney access rule self-test ${n}/${n} planted forms reported (${Object.keys(MINT_MONEY_SELFTEST).join(", ")}); clean form passes.`,
+    );
+  }
+}
+
 // === 6. The R4 handler is unreachable without the runtime capability =====
 // A static scan cannot see every route to `execute` (structural typing; see
 // assertion 5's aperture). The enforcement is a RUNTIME object: the runtime's
@@ -607,10 +1002,13 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
 //   - the registry's handler map is `#tools` and `execute` consumes the
 //     capability before any handler runs; the guard installs once;
 //   - the runtime constructs the authority, installs its guard, and keeps the
-//     minter `#mintMoney` — called at exactly three sites: executeToolGated
-//     (after verify + gate + meter), the loop registry wrapper (a decision the
-//     loop's gate view recorded under a PRODUCED grant, metered), and the
-//     approval resume (the exact call the gate paused);
+//     minter `#mintMoney`, whose KIND is chosen at the mint site (F3-core
+//     I3a): `mintMetered` (a grant-decided eager call, always with phase 1's
+//     ticket) at exactly two sites — executeToolGated (after verify + gate +
+//     prepare) and the loop registry wrapper (a decision the loop's gate view
+//     recorded under a PRODUCED grant, prepared); `mintLate` (bound to late +
+//     risk) at the same two; `mintHumanApproved` at exactly one — the
+//     approval resume, under the consumed approval `takePaused` returned;
 //   - `verifyGrantForTurn` pins the delegator to this runtime's identity and
 //     registers each value it produces (the runtime twin of the type brand).
 // Aperture: these four files, by source marker; the behaviour is proven by
@@ -620,7 +1018,13 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
   const runtime = readFile("packages/runtime/src/motebit-runtime.ts") ?? "";
   const verifier = readFile("packages/runtime/src/grant-verifier.ts") ?? "";
   const capability = readFile("packages/runtime/src/money-capability.ts") ?? "";
+  const access = mintMoneyAccess("packages/runtime/src/motebit-runtime.ts", runtime);
+  const accessProblems = mintMoneyProblems(access, MINT_SITES);
   const checks: Array<[boolean, string]> = [
+    [
+      accessProblems.length === 0,
+      `\`#mintMoney\` must be bound once, straight from the factory (the single statement \`this.#mintMoney = ${MINT_MONEY_FACTORY}(…);\` directly in the constructor body; no namespace/default/dynamic import of the module, no string naming the factory), read only as the receiver of a direct call \`this.#mintMoney.<method>(…)\` (plus the one \`this.toolRegistry.installMoneyGuard(this.#mintMoney.guard)\`), and mint only at the sites in MINT_SITES (2 mintMetered, 2 mintLate, 1 mintHumanApproved, each bound to its enclosing scope). Found:\n${accessProblems.map((v) => `  - ${v}`).join("\n")}\nFix: call \`this.#mintMoney.<method>(…)\` directly at a gate-decided site; a new site is a reviewed change to MINT_SITES`,
+    ],
     [
       /readonly #tools = new Map/.test(registry) && !/private tools\b/.test(registry),
       "SimpleToolRegistry's handler map must be ECMAScript-private (`readonly #tools`) — a TS `private` map is readable by bracket access, handing out the money handler",
@@ -632,17 +1036,46 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
       "SimpleToolRegistry.execute must consume the money capability (guard.isMoney → guard.consume) BEFORE the handler runs",
     ],
     [
+      /readonly #mintMoney: Pick<[\s\S]{0,120}"mintMetered" \| "mintLate" \| "mintHumanApproved"/.test(
+        runtime,
+      ) &&
+        !/#mintMoney\.mint\(/.test(runtime) &&
+        !/\bmint\(name/.test(capability),
+      "the money capability's KIND must be chosen at the mint site from the closure-private authority (`mintMetered` / `mintLate` / `mintHumanApproved`) — never a single kindless `mint`, never a caller label",
+    ],
+    [
+      (runtime.match(/this\.#mintMoney\.mintMetered\(/g) ?? []).length === 2 &&
+        (runtime.match(/\.mintMetered\([^;]*?\b(?:prepared|entry)\.ticket\s*,?\s*\)/g) ?? [])
+          .length === 2,
+      `every grant-decided EAGER mint must be metered and carry phase 1's ticket, at exactly 2 sites (executeToolGated, the loop wrapper) — found ${(runtime.match(/this\.#mintMoney\.mintMetered\(/g) ?? []).length} mintMetered site(s)`,
+    ],
+    [
+      (runtime.match(/this\.#mintMoney\.mintLate\(/g) ?? []).length === 2,
+      `every grant-decided LATE mint must be bound late (\`mintLate\`), at exactly 2 sites — found ${(runtime.match(/this\.#mintMoney\.mintLate\(/g) ?? []).length}`,
+    ],
+    [
+      (runtime.match(/this\.#mintMoney\.mintHumanApproved\(/g) ?? []).length === 1 &&
+        /approvedCallCapability:[\s\S]{0,600}takePaused\([\s\S]{0,300}this\.#mintMoney\.mintHumanApproved\(/.test(
+          runtime,
+        ),
+      "only the approval resume (`approvedCallCapability`, under the consumed approval `takePaused` returned) may mint HUMAN-APPROVED — exactly 1 site",
+    ],
+    [
+      /if \(ticket == null\) return refuse\("missing_ticket"\)/.test(capability),
+      "the guard must refuse a metered capability with no ticket (`missing_ticket`) — a missing ticket never falls back to human-approved",
+    ],
+    [
       /if \(this\.#moneyGuard != null\) throw/.test(registry),
       "SimpleToolRegistry.installMoneyGuard must refuse a second install (code holding the registry must not replace the runtime's guard)",
     ],
     [
       /readonly #mintMoney:/.test(runtime) &&
-        /this\.toolRegistry\.installMoneyGuard\(money\.guard\)/.test(runtime),
+        /this\.toolRegistry\.installMoneyGuard\(this\.#mintMoney\.guard\)/.test(runtime),
       "MotebitRuntime must build the money authority, install its guard on its registry, and keep the minter in the ECMAScript-private `#mintMoney`",
     ],
     [
-      (runtime.match(/this\.#mintMoney\(/g) ?? []).length === 3,
-      `MotebitRuntime must mint the money capability at exactly 3 gate-decided sites (executeToolGated, the loop wrapper, the approval resume) — found ${(runtime.match(/this\.#mintMoney\(/g) ?? []).length}`,
+      (runtime.match(/this\.#mintMoney\.mint(?:Metered|Late|HumanApproved)\(/g) ?? []).length === 5,
+      `MotebitRuntime must mint the money capability only at the gate-decided sites (executeToolGated and the loop wrapper: metered + late; the approval resume: human-approved) — found ${(runtime.match(/this\.#mintMoney\.mint(?:Metered|Late|HumanApproved)\(/g) ?? []).length} of 5`,
     ],
     [
       /isProducedGrant\(ctx\.verifiedGrant\)/.test(runtime) &&
@@ -671,7 +1104,10 @@ let SCAN: { program: ts.Program; files: string[] } | null = null;
     console.log(
       "check-money-authority: runtime capability — 4 files checked (simple-tool-registry, " +
         "motebit-runtime, grant-verifier, money-capability): #tools private, capability consumed " +
-        "before the handler, guard install-once, 3 mint sites, produced-grant + delegator pinning.",
+        "before the handler, guard install-once, kind-at-mint (2 metered-with-ticket, 2 late, " +
+        "1 human-approved site, each bound by AST to its enclosing scope; ticketless metered " +
+        "refused; `#mintMoney` bound once from the factory, read only as a direct call receiver " +
+        "and the one `.guard` install), produced-grant + delegator pinning.",
     );
   }
 }

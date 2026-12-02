@@ -43,6 +43,7 @@ function makeRuntime(overrides: Partial<ServiceRuntime> = {}): ServiceRuntime {
       append: vi.fn().mockResolvedValue(undefined),
     },
     interiorWriteSensitivity: () => SensitivityLevel.Personal,
+    servedToolCall: (principal) => ({ principal }),
     ...overrides,
   };
 }

@@ -112,6 +112,7 @@ describe("attached frontend frames carry the request's caller (#880)", () => {
         list: () => [def],
         execute: async () => ({ ok: true, data: "ran" }),
       }),
+      servedToolCall: () => undefined,
       policy: {
         createTurnContext: () => ({
           turnId: "t",
