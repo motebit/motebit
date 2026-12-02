@@ -1,18 +1,28 @@
 import type { EventLogEntry, EventType } from "@motebit/sdk";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
+import {
+  memoryNodeIdsCarried,
+  payloadForStorageSync,
+  redactPayloadForDeletedNode,
+} from "@motebit/event-log";
 import { idbRequest } from "./idb.js";
 
 /** Undecryptable-event rows kept per sync cursor key (#868; spec memory-delta §3.6). */
 export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 
+/** The tombstone set's object store (idb.ts v11). */
+const DELETED_NODES = "deleted_memory_nodes";
+
 export class IdbEventStore implements EventStoreAdapter {
   constructor(private db: IDBDatabase) {}
 
   async append(entry: EventLogEntry): Promise<void> {
-    const tx = this.db.transaction("events", "readwrite");
+    // The tombstone lookup and the add share one readwrite transaction over
+    // both stores, so no delete can land between them.
+    const tx = this.db.transaction(["events", DELETED_NODES], "readwrite");
     const store = tx.objectStore("events");
     try {
-      await idbRequest(store.add(entry));
+      await idbRequest(store.add(await this.storedEntry(tx, entry)));
     } catch (err: unknown) {
       // Idempotency: ignore ConstraintError (duplicate event_id)
       if (err instanceof DOMException && err.name === "ConstraintError") return;
@@ -62,7 +72,7 @@ export class IdbEventStore implements EventStoreAdapter {
   async appendWithClock(entry: Omit<EventLogEntry, "version_clock">): Promise<number> {
     // IDB transactions are serialized per store, so read-then-write within
     // a single readwrite transaction is atomic.
-    const tx = this.db.transaction("events", "readwrite");
+    const tx = this.db.transaction(["events", DELETED_NODES], "readwrite");
     const store = tx.objectStore("events");
     const index = store.index("motebit_clock");
     const range = IDBKeyRange.bound([entry.motebit_id, -Infinity], [entry.motebit_id, Infinity]);
@@ -77,7 +87,7 @@ export class IdbEventStore implements EventStoreAdapter {
     });
 
     const clock = latestClock + 1;
-    const fullEntry = { ...entry, version_clock: clock };
+    const fullEntry = await this.storedEntry(tx, { ...entry, version_clock: clock });
     try {
       await idbRequest(store.add(fullEntry));
     } catch (err: unknown) {
@@ -274,6 +284,63 @@ export class IdbEventStore implements EventStoreAdapter {
       };
       req.onerror = () =>
         reject(req.error ?? new Error("IDB truncateBeforeHorizon request failed"));
+    });
+  }
+
+  /**
+   * The entry to store, decided in the same transaction as the add: an
+   * event that carries a node in the `deleted_memory_nodes` tombstone set
+   * (a keyed lookup, never a log scan) is stored redacted (deleted-memory.ts
+   * in @motebit/event-log), so it never re-enters the log by sync pull,
+   * replay after compaction, or a late consolidation log.
+   */
+  private async storedEntry(tx: IDBTransaction, entry: EventLogEntry): Promise<EventLogEntry> {
+    const ids = memoryNodeIdsCarried(entry.event_type, entry.payload);
+    if (ids.length === 0) return entry;
+    const tombstones = tx.objectStore(DELETED_NODES);
+    const deleted = new Set<string>();
+    for (const id of ids) {
+      const key = await idbRequest(tombstones.getKey([entry.motebit_id, id]));
+      if (key !== undefined) deleted.add(id);
+    }
+    if (deleted.size === 0) return entry;
+    return {
+      ...entry,
+      payload: payloadForStorageSync(entry.event_type, entry.payload, (id) =>
+        deleted.has(id),
+      ) as EventLogEntry["payload"],
+    };
+  }
+
+  async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
+    // Deletion redaction: record the node in the tombstone set, then erase
+    // the content it left in this log (memory_formed.content,
+    // memory_consolidated.reason), keeping the envelope, ids and
+    // version_clock. One readwrite transaction over both stores; resolves
+    // only once it has COMMITTED (tx.oncomplete), never at the cursor's end.
+    // Logical redaction only — physical erasure of the backing store's old
+    // bytes is not claimed.
+    const tx = this.db.transaction(["events", DELETED_NODES], "readwrite");
+    tx.objectStore(DELETED_NODES).put({ motebit_id: motebitId, node_id: nodeId });
+    const index = tx.objectStore("events").index("motebit_clock");
+    const range = IDBKeyRange.bound([motebitId, -Infinity], [motebitId, Infinity]);
+    let changed = 0;
+    return new Promise((resolve, reject) => {
+      const req = index.openCursor(range);
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const entry = cursor.value as EventLogEntry;
+        const redacted = redactPayloadForDeletedNode(entry.event_type, entry.payload, nodeId);
+        if (redacted !== null) {
+          cursor.update({ ...entry, payload: redacted });
+          changed++;
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve(changed);
+      tx.onerror = () => reject(tx.error ?? new Error("IDB redactMemoryContent failed"));
+      tx.onabort = () => reject(tx.error ?? new Error("IDB redactMemoryContent aborted"));
     });
   }
 

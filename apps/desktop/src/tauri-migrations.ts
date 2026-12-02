@@ -16,6 +16,7 @@ import {
   type AsyncSqliteDriver,
   type Migration,
 } from "@motebit/sqlite-migrations";
+import { DELETED_MEMORY_NODES_DDL } from "@motebit/event-log";
 
 import type { InvokeFn } from "./tauri-storage.js";
 
@@ -204,6 +205,18 @@ export const DESKTOP_MIGRATIONS: readonly Migration[] = [
       // personal).
       "ALTER TABLE goals ADD COLUMN sensitivity TEXT DEFAULT NULL",
       "ALTER TABLE goal_outcomes ADD COLUMN sensitivity TEXT DEFAULT NULL",
+    ],
+  },
+  {
+    version: 11,
+    description:
+      "deleted_memory_nodes — the tombstone set of deleted memory nodes, keyed (motebit_id, node_id)",
+    statements: [
+      // Sibling of persistence v56 + mobile v32 + IDB v11 (@motebit/event-log
+      // deleted-memory.ts). Written by TauriEventStore.redactMemoryContent,
+      // never removed by compaction; the event INSERT looks a carried node up
+      // here inside the same statement and stores the event redacted.
+      DELETED_MEMORY_NODES_DDL,
     ],
   },
 ];
