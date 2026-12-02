@@ -193,11 +193,11 @@ TAMPERS.push(
     "L2: initiate refusal moved after the 401 check",
     PAIRING,
     RELAY_GUARD +
-      '    const device = await verifyPairingAuth(c.req.header("authorization"));\n' +
+      '    const device = await verifyPairingAuth(c.req.header("authorization"), "device", c.req.path);\n' +
       "    if (!device) {\n" +
       '      throw new HTTPException(401, { message: "Signed device token required for pairing" });\n' +
       "    }\n",
-    '    const device = await verifyPairingAuth(c.req.header("authorization"));\n' +
+    '    const device = await verifyPairingAuth(c.req.header("authorization"), "device", c.req.path);\n' +
       "    if (!device) {\n" +
       '      throw new HTTPException(401, { message: "Signed device token required for pairing" });\n' +
       "    }\n" +
@@ -209,12 +209,12 @@ TAMPERS.push(
     PAIRING,
     '  app.post("/pairing/:pairingId/approve", async (c) => {\n' +
       RELAY_GUARD +
-      '    const device = await verifyPairingAuth(c.req.header("authorization"));\n' +
+      '    const device = await verifyPairingAuth(c.req.header("authorization"), "identity", c.req.path);\n' +
       "    if (!device) {\n" +
       '      throw new HTTPException(401, { message: "Signed device token required" });\n' +
       "    }\n",
     '  app.post("/pairing/:pairingId/approve", async (c) => {\n' +
-      '    const device = await verifyPairingAuth(c.req.header("authorization"));\n' +
+      '    const device = await verifyPairingAuth(c.req.header("authorization"), "identity", c.req.path);\n' +
       "    if (!device) {\n" +
       '      throw new HTTPException(401, { message: "Signed device token required" });\n' +
       "    }\n" +
