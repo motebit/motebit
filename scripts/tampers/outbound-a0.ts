@@ -524,8 +524,8 @@ const TAMPERS: TamperEntry[] = [
       },
       {
         file: RUNTIME_SRC,
-        from: "    this.toolRegistry.installMoneyGuard(money.guard);\n",
-        to: "    this.toolRegistry.installMoneyGuard(money.guard);\n    this.toolRegistry.installSensitivityGuard((def, call) => this.outboundToolRefusal(def, call));\n",
+        from: "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n",
+        to: "    this.toolRegistry.installMoneyGuard(this.#mintMoney.guard);\n    this.toolRegistry.installSensitivityGuard((def, call) => this.outboundToolRefusal(def, call));\n",
       },
     ],
     command: GATE,
@@ -1178,8 +1178,8 @@ const TAMPERS: TamperEntry[] = [
         file: RUNTIME_SRC,
         from: "  async executeToolGated(\n",
         to:
-          "  private lateMint(n: string, a: Record<string, unknown>, s: never, d: never): MoneyCapability {\n" +
-          "    return this.#mintMoney.mintLate(n, a, s, d);\n" +
+          '  private lateMint(...p: Parameters<MoneyCapabilityAuthority["mintLate"]>): MoneyCapability {\n' +
+          "    return this.#mintMoney.mintLate(...p);\n" +
           "  }\n\n" +
           "  async executeToolGated(\n",
       },
