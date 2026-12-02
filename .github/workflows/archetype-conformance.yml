@@ -92,7 +92,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @motebit/verifier... --filter @motebit/runtime... --filter @motebit/wallet-solana... build
+      # One build definition for both jobs that run scripts/archetype-conformance.ts
+      # (root `build:conformance`): the probe's imports must be built in each.
+      - run: pnpm build:conformance
       - name: Probe the staging slate (paid devnet P2P)
         run: npx tsx scripts/archetype-conformance.ts
         env:
@@ -127,7 +129,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @motebit/verifier... build
+      # One build definition for both jobs that run scripts/archetype-conformance.ts
+      # (root `build:conformance`): the probe's imports must be built in each.
+      - run: pnpm build:conformance
       - name: Presence probe against prod (no funds move)
         run: npx tsx scripts/archetype-conformance.ts
         env:
