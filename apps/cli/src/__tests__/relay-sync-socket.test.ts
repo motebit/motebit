@@ -22,6 +22,7 @@ import { createSyncRelay } from "@motebit/relay";
 import type { SyncRelay } from "@motebit/relay";
 import {
   bytesToHex,
+  deriveSyncEncryptionKey,
   deriveSovereignMotebitId,
   generateKeypair,
   secureErase,
@@ -140,9 +141,10 @@ describe.each([
       privateKey: () => kp.privateKey,
       fallbackToken: MASTER,
       capabilities,
+      encKey: await deriveSyncEncryptionKey(kp.privateKey),
       ttlMs: 800,
       reconnectBaseMs: 50,
-    });
+    })!;
     sockets.push(socket);
     answerCommands(socket, "answered after the reconnect");
     socket.connect();
@@ -268,8 +270,9 @@ describe("deviceSyncCredentialSource", () => {
       privateKey: () => held,
       fallbackToken: MASTER,
       capabilities: ["unattended_runtime"],
+      encKey: await deriveSyncEncryptionKey(kp.privateKey),
       reconnectBaseMs: 50,
-    });
+    })!;
     sockets.push(socket);
     socket.connect();
     await waitFor(() => peers(mid).length === 1, "the first connection");
@@ -289,9 +292,9 @@ describe("deviceSyncCredentialSource", () => {
     expect(peers(mid)[0]!.authenticatedUnder).toBeUndefined();
   });
 
-  it("with no key the socket still connects on the static fallback (the master token)", async () => {
+  it("with no signing key to mint from, the keyed socket still connects on the static fallback (the master token)", async () => {
     const syncUrl = await startRelay();
-    const { mid, deviceId } = await registeredDevice();
+    const { mid, deviceId, kp } = await registeredDevice();
     const socket = createRelaySyncSocket({
       syncUrl,
       motebitId: mid,
@@ -299,9 +302,29 @@ describe("deviceSyncCredentialSource", () => {
       privateKey: () => undefined,
       fallbackToken: MASTER,
       capabilities: ["http_mcp"],
-    });
+      encKey: await deriveSyncEncryptionKey(kp.privateKey),
+    })!;
     sockets.push(socket);
     socket.connect();
     await waitFor(() => peers(mid).length === 1, "the master-token connection");
+  });
+
+  it("with no SYNC key there is no socket at all — a keyless daemon holds nothing open", async () => {
+    // Design rev 3.1 §6 (d). It used to connect, raw, with no command
+    // handler, so a remote command waited out the deadline (504).
+    const syncUrl = await startRelay();
+    const { mid, deviceId, kp } = await registeredDevice();
+    const socket = createRelaySyncSocket({
+      syncUrl,
+      motebitId: mid,
+      deviceId,
+      privateKey: () => kp.privateKey,
+      fallbackToken: MASTER,
+      capabilities: ["unattended_runtime"],
+      encKey: undefined,
+    });
+    expect(socket).toBeNull();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(peers(mid)).toEqual([]);
   });
 });

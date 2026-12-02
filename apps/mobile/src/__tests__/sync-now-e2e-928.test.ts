@@ -15,6 +15,9 @@ vi.mock("@motebit/runtime", async () => ({
   TaskClaimCoordinator: (
     await vi.importActual<typeof import("@motebit/runtime")>("@motebit/runtime")
   ).TaskClaimCoordinator,
+  // The responder's replay guard is real too (in memory, per process).
+  CommandReplayGuard: (await vi.importActual<typeof import("@motebit/runtime")>("@motebit/runtime"))
+    .CommandReplayGuard,
   executeRemoteCommand: vi.fn(),
   cmdSelfTest: vi.fn(),
   servedToolNames: vi.fn(() => []),

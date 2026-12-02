@@ -596,6 +596,13 @@ export interface SyncRelayConfig {
   issueCredentials?: boolean;
   /** When true, relay starts in emergency freeze mode — all write operations are suspended. */
   emergencyFreeze?: boolean;
+  /**
+   * STOPGAP (2026-11-30): seed-transfer pairing is suspended. Absent or any
+   * value but `false` ⇒ `/pairing/initiate` and `/pairing/:id/approve` answer
+   * 503 PAIRING_SUSPENDED (`pairing.ts`). Production never sets it; only a
+   * test whose fixture enrols a device through pairing passes `false`.
+   */
+  pairingSuspended?: boolean;
   /** Shutdown state getter — health check returns 503 when true. Injected by standalone boot. */
   getShuttingDown?: ShutdownStateGetter;
   /** Max pending tasks per submitter. Default: 1000. */
@@ -2180,6 +2187,7 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
     isTokenBlacklisted,
     isAgentRevoked,
     reconcileKeyConnections,
+    pairingSuspended: config.pairingSuspended,
     recordAuthEvent: authEvents.record,
   });
 

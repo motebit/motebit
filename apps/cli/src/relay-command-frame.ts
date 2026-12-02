@@ -14,25 +14,46 @@
  * real replay guard and the real command layer, which is where the
  * defects of this arc have actually lived.
  *
+ * The sequence itself — verify, refuse the plaintext shape, open
+ * `sealed_args`, execute, seal the answer — is `answerAgentCommandFrame`
+ * in `@motebit/runtime`, the one every responder on every surface runs
+ * (spec/signed-request-envelope-v1.md §11). This file adds the CLI's
+ * machine-wide replay guard and the reply.
+ *
  * Fail-closed at every step. The relay's word is transport, never
  * authorization: only a `signed-request-envelope@1.0` from this agent's
- * own identity executes.
+ * own identity executes, and only its sealed shape.
  */
-// Both from `@motebit/runtime`, never from `@motebit/crypto` directly:
-// an app consumes the product vocabulary, and the protocol floor is for
-// independent implementers. `check-app-primitives` enforces it, and the
-// daemon's inlined copy of this had it right.
+// From `@motebit/runtime`, never from `@motebit/crypto` directly: an app
+// consumes the product vocabulary, and the protocol floor is for
+// independent implementers. `check-app-primitives` enforces it.
 import {
-  verifyAgentCommandEnvelope,
-  executeRemoteCommand,
+  answerAgentCommandFrame,
+  deriveCommandFrameKey,
   type MotebitRuntime,
 } from "@motebit/runtime";
+
+/**
+ * The command-frame key from the identity key, read at each frame. Nothing
+ * when the key is absent or was zero-filled on shutdown — a key derived
+ * from zeros would open nothing, and must not be mistaken for one.
+ */
+export function commandKeyFrom(
+  identityPrivateKey: () => Uint8Array | undefined,
+): () => Uint8Array | undefined {
+  return () => {
+    const key = identityPrivateKey();
+    if (key == null || key.length === 0 || key.every((b) => b === 0)) return undefined;
+    return deriveCommandFrameKey(key);
+  };
+}
 
 /** A `command_request` as it arrives on the wire. */
 export interface RelayCommandFrame {
   id: string;
   command: string;
-  args?: string;
+  args?: unknown;
+  sealed_args?: unknown;
   envelope?: unknown;
 }
 
@@ -52,9 +73,16 @@ export interface RelayCommandFrameDeps {
    */
   identityPublicKey: string | undefined;
   /**
+   * The command-frame key (`deriveCommandFrameKey` over the identity
+   * private key). Absent ⇒ a sealed command is refused: nothing can be
+   * opened, and nothing is answered in plaintext.
+   */
+  commandKey: () => Uint8Array | undefined;
+  /**
    * The replay guard for THIS MACHINE. `motebit run` and `motebit serve`
    * share one, which is why a single envelope must reach a machine once:
    * the second process would reject its own motebit's halt as a replay.
+   * Its message is never forwarded — a replay refusal is fixed text.
    */
   checkReplay(signature: string): { accepted: boolean; message?: string };
   /** Send the `command_response` frame back up the socket. */
@@ -62,63 +90,28 @@ export interface RelayCommandFrameDeps {
 }
 
 /**
- * Answer one frame. Never throws — a thrown error becomes a reply,
- * because a caller that hears nothing cannot tell a crash from a
- * refusal, and a socket that has gone away in the meantime is not a
- * reason to take the process down with it.
+ * Answer one frame. Never throws — a caller that hears nothing cannot
+ * tell a crash from a refusal, and a socket that has gone away in the
+ * meantime is not a reason to take the process down with it.
  */
 export async function handleRelayCommandFrame(
   frame: RelayCommandFrame,
   deps: RelayCommandFrameDeps,
 ): Promise<void> {
-  const respond = (result: unknown): void => {
-    deps.reply(JSON.stringify({ type: "command_response", id: frame.id, result }));
-  };
+  const result = await answerAgentCommandFrame(frame, {
+    runtime: deps.runtime,
+    motebitId: deps.motebitId,
+    identityPublicKey: deps.identityPublicKey,
+    commandKey: deps.commandKey,
+    checkReplay: (sig) => deps.checkReplay(sig),
+  });
+  // The reply is guarded too, so the docstring above stays true. Both
+  // call sites `void` this, and the CLI registers no `unhandledRejection`
+  // handler — so a throw from `reply` would take the process down while
+  // answering a frame.
   try {
-    const key = deps.identityPublicKey;
-    if (key == null || key === "") {
-      respond({
-        summary: "command_request rejected: no registered identity public key to verify against",
-      });
-      return;
-    }
-    const verdict = await verifyAgentCommandEnvelope({
-      envelope: frame.envelope,
-      command: frame.command,
-      args: frame.args,
-      motebitId: deps.motebitId,
-      identityPublicKey: key,
-    });
-    if (!verdict.ok) {
-      respond({ summary: verdict.reason });
-      return;
-    }
-
-    // An envelope is single-use. Without this, a relay or anything on
-    // the path could replay a captured halt — or a resume — at a moment
-    // of its choosing.
-    const sig = (frame.envelope as { signature?: string } | undefined)?.signature;
-    const replay = typeof sig === "string" ? deps.checkReplay(sig) : ({ accepted: true } as const);
-    if (!replay.accepted) {
-      respond({ summary: `command_request rejected: ${replay.message ?? "replay"}` });
-      return;
-    }
-
-    // `origin: "remote"` is recorded, never trusted — the envelope
-    // verified above is the authorization. It exists so a halt's durable
-    // record says the sovereign stopped their motebit from somewhere
-    // else, and so the return view knows a wire is being crossed.
-    respond(await executeRemoteCommand(deps.runtime, frame.command, frame.args));
-  } catch (err: unknown) {
-    // The last reply is guarded too, so the docstring above stays true.
-    // Both call sites `void` this, and the CLI registers no
-    // `unhandledRejection` handler — so a throw from `reply` here would
-    // take the process down while answering a frame, which is a very
-    // expensive way to fail to send an error message.
-    try {
-      respond({ summary: `Error: ${err instanceof Error ? err.message : String(err)}` });
-    } catch {
-      // Nothing left to say it to.
-    }
+    deps.reply(JSON.stringify({ type: "command_response", id: frame.id, result }));
+  } catch {
+    // Nothing left to say it to.
   }
 }

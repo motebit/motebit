@@ -64,7 +64,13 @@ export {
   decryptSyncConversation,
 } from "./encrypted-conversation-adapter.js";
 export type { EncryptedConversationAdapterConfig } from "./encrypted-conversation-adapter.js";
-export { PairingClient } from "./pairing-client.js";
+export {
+  PairingClient,
+  PairingSuspendedError,
+  PAIRING_SUSPENDED,
+  PAIRING_SUSPENDED_MESSAGE,
+  SEED_TRANSFER_PAIRING_ENABLED,
+} from "./pairing-client.js";
 export {
   readRotationObligations,
   readSuccessionState,

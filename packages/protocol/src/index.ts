@@ -3321,13 +3321,23 @@ export interface EventStoreAdapter {
    */
   truncateBeforeHorizon?(motebitId: string, horizonTs: number): Promise<number>;
   /**
-   * Erase the content of stored `memory_formed` events whose payload
-   * `node_id` matches, replacing it with the `"[REDACTED]"` sentinel +
-   * `redacted: true` + `redacted_reason: "deleted"`. Returns rows
-   * changed. The storage operation behind deletion propagation: when a
-   * `DeleteRequested` for a memory node syncs to a relay, the relay's
-   * stored copy of that node's formation content must not outlive the
-   * subject's signed deletion certificate
+   * Erase the content a deleted memory node left in stored events, and
+   * return rows changed. Two event types carry it:
+   *   - `memory_formed` whose payload `node_id` matches: `content` is
+   *     replaced with the `"[REDACTED]"` sentinel + `redacted: true` +
+   *     `redacted_reason: "deleted"`;
+   *   - `memory_consolidated` whose `existing_node_id` or `new_node_id`
+   *     matches: the free-text `reason` (which may quote the node) is
+   *     replaced with `"[REDACTED]"` + `redacted: true`.
+   * Ids, structure and the event envelope (`event_id`, `version_clock`)
+   * are kept. The node also joins the store's durable tombstone set, which
+   * compaction never clears, so a later write of either event type naming
+   * it is stored redacted. The redaction is LOGICAL: no event the store
+   * returns carries the content; physical erasure of old bytes is not
+   * claimed. The storage operation behind a memory deletion: the local
+   * delete redacts before its signed deletion certificate is issued, and
+   * when the `DeleteRequested` syncs to a relay, the relay's stored copy
+   * must not outlive that certificate either
    * (docs/doctrine/retention-policy.md). Joins the sanctioned
    * deletion-shaped mutation family (`tombstone` / `compact` /
    * `truncateBeforeHorizon`); the `DeleteRequested` event itself is the

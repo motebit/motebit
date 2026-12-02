@@ -148,8 +148,8 @@ async function handleDelegatePlan(
   // (`openDelegateEventSync` is the wiring under test).
   // The push is E2E and signs its device tokens with the identity key: the
   // sovereign keys when loaded, else the key unlocked here (the passphrase is
-  // session-cached by the auth headers above). No key: the configured token
-  // alone, raw — the one raw-by-design push path.
+  // session-cached by the auth headers above). No key: nothing is pushed —
+  // the delegation runs and its events stay local (`SYNC_PAUSED_LINE`).
   const syncCfg = loadFullConfig();
   let pushKey: Uint8Array | undefined = signingKeys?.privateKey;
   let pushKeyOwned = false;

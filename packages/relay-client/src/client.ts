@@ -55,7 +55,8 @@ import {
   TASK_SUBMIT_AUDIENCE,
 } from "@motebit/protocol";
 import type { AccountWithdrawRequest, AccountWithdrawResult } from "@motebit/protocol";
-import { mintAudienceToken, signAgentCommandEnvelope } from "@motebit/crypto";
+import { mintAudienceToken } from "@motebit/crypto";
+import { prepareAgentCommandRequest } from "@motebit/encryption";
 import {
   AccountBalanceResultSchema,
   AccountWithdrawResultSchema,
@@ -317,44 +318,63 @@ export class RelayClient {
     identityPrivateKey: Uint8Array;
   }): Promise<CommandResult> {
     const path = `/api/v1/agents/${encodeURIComponent(opts.motebitId)}/command`;
-    const envelope = await signAgentCommandEnvelope({
+    // Runtime verbs go SEALED (spec/signed-request-envelope-v1.md §11): the
+    // arguments and the answer cross the relay as ciphertext under the
+    // command-frame key, bound to this envelope. The nonce is fresh per
+    // request — mandatory for a sealed command, and without it two
+    // identical commands in the same millisecond would collide in the
+    // replay guard, a false "this did not happen".
+    const request = await prepareAgentCommandRequest({
       command: opts.command,
       ...(opts.args !== undefined ? { args: opts.args } : {}),
       motebitId: opts.motebitId,
       identityPrivateKey: opts.identityPrivateKey,
       now: this.now,
-      // Without it the signature is deterministic over {command, args,
-      // ts(ms), aud}, so two genuinely separate identical commands in
-      // the same millisecond collide — and the replay guard refuses the
-      // second as already-seen. A false "this did not happen" on the one
-      // vocabulary where that is most costly.
-      nonce: crypto.randomUUID(),
     });
-    const body = await this.requestJson("POST", path, {
-      // The envelope is the end-to-end AUTHORIZATION; the bearer is
-      // transport auth, and the route requires it — `/agents/*` is
-      // behind the agent auth middleware and this path is not in
-      // `PUBLIC_AGENT_ROUTES`, so without a token the request is
-      // rejected before the envelope is ever examined. The audience is
-      // the route's default for a path with no more specific one.
-      audience: "admin:query",
-      // Retry is off: these verbs mutate, and the envelope carries a
-      // freshness window a blind retry would race.
-      retry: false,
-      jsonBody: {
-        command: opts.command,
-        ...(opts.args !== undefined ? { args: opts.args } : {}),
-        envelope,
-      },
-    });
-    if (
-      typeof body !== "object" ||
-      body === null ||
-      typeof (body as CommandResult).summary !== "string"
-    ) {
-      throw new RelayClientError("parse", path, "command response had no `summary`");
+    try {
+      const body = await this.requestJson("POST", path, {
+        // The envelope is the end-to-end AUTHORIZATION; the bearer is
+        // transport auth, and the route requires it — `/agents/*` is
+        // behind the agent auth middleware and this path is not in
+        // `PUBLIC_AGENT_ROUTES`, so without a token the request is
+        // rejected before the envelope is ever examined. The audience is
+        // the route's default for a path with no more specific one.
+        audience: "admin:query",
+        // Retry is off: these verbs mutate, and the envelope carries a
+        // freshness window a blind retry would race.
+        retry: false,
+        jsonBody: request.body,
+      });
+      let reply;
+      try {
+        reply = await request.readReply(body);
+      } catch (err: unknown) {
+        // A sealed answer that does not open for this request, or a runtime
+        // verb answered in plaintext outside the closed refusal set: never
+        // shown as a result.
+        throw new RelayClientError(
+          "parse",
+          path,
+          `command response was not a sealed answer to this request: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
+      if (reply.kind === "refused") {
+        throw new RelayClientError("refused", path, reply.summary);
+      }
+      const result = reply.result;
+      if (
+        typeof result !== "object" ||
+        result === null ||
+        typeof (result as CommandResult).summary !== "string"
+      ) {
+        throw new RelayClientError("parse", path, "command response had no `summary`");
+      }
+      return result as CommandResult;
+    } finally {
+      // Zero the command-frame key on every path, a failed request included.
+      request.dispose();
     }
-    return body as CommandResult;
   }
 
   // ── Transport kernel ─────────────────────────────────────────────────

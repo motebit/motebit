@@ -159,7 +159,7 @@ async function stranger(): Promise<{ mid: string; kp: KeyPair }> {
 }
 
 beforeEach(async () => {
-  relay = await createTestRelay();
+  relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
 });
 afterEach(async () => {
   await relay.close();

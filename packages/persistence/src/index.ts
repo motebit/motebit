@@ -34,6 +34,12 @@ import {
   isSensitivityLevel,
 } from "@motebit/sdk";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
+import {
+  CONTENT_EVENTS_SQL,
+  DELETED_NODE_INSERT_SQL,
+  redactPayloadForDeletedNode,
+  storedPayloadSql,
+} from "@motebit/event-log";
 import type { MemoryStorageAdapter, MemoryQuery } from "@motebit/memory-graph";
 import { computeDecayedConfidence } from "@motebit/memory-graph";
 import type { IdentityStorage, DeviceRegistration } from "@motebit/core-identity";
@@ -375,37 +381,59 @@ export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 // === SqliteEventStore ===
 
 export class SqliteEventStore implements EventStoreAdapter {
-  private stmtAppend: PreparedStatement;
   private stmtGetLatestClock: PreparedStatement;
   private stmtTombstone: PreparedStatement;
-  private stmtAppendWithClock: PreparedStatement;
+  /** Event INSERTs prepared once per distinct SQL text (the payload expression varies). */
+  private insertStmts = new Map<string, PreparedStatement>();
 
   constructor(private db: DatabaseDriver) {
-    this.stmtAppend = db.prepare(
-      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
     this.stmtGetLatestClock = db.prepare(
       `SELECT MAX(version_clock) as max_clock FROM events WHERE motebit_id = ?`,
     );
     this.stmtTombstone = db.prepare(
       `UPDATE events SET tombstoned = 1 WHERE event_id = ? AND motebit_id = ?`,
     );
+    // Prepared now, not on first use: preparing validates the events schema
+    // (e.g. a missing device_id column), so a broken file refuses at open.
+    this.prepared(this.appendSql("?"));
+    this.prepared(this.appendWithClockSql("?"));
+  }
+
+  /** The event INSERT, with `expr` as the payload value (storedPayloadSql). */
+  private appendSql(expr: string): string {
+    return `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
+       VALUES (?, ?, ?, ?, ${expr}, ?, ?, ?)`;
+  }
+
+  /** The clock-assigning event INSERT, with `expr` as the payload value. */
+  private appendWithClockSql(expr: string): string {
     // Atomic clock assignment: COALESCE(MAX(version_clock), 0) + 1 in a single INSERT
     // SQLite's single-writer model guarantees no concurrent INSERT can observe the same MAX.
-    this.stmtAppendWithClock = db.prepare(
-      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`,
-    );
+    return `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
+       VALUES (?, ?, ?, ?, ${expr}, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`;
+  }
+
+  private prepared(sql: string): PreparedStatement {
+    let stmt = this.insertStmts.get(sql);
+    if (stmt === undefined) {
+      stmt = this.db.prepare(sql);
+      this.insertStmts.set(sql, stmt);
+    }
+    return stmt;
   }
 
   async append(entry: EventLogEntry): Promise<void> {
-    this.stmtAppend.run(
+    // The stored payload is decided inside the INSERT (one statement, so
+    // atomic): redacted when it carries a node in the deleted_memory_nodes
+    // tombstone set (indexed lookup) — deleted-memory.ts in @motebit/event-log.
+    // An event naming no node has the plain `?` expression.
+    const payload = storedPayloadSql(entry);
+    this.prepared(this.appendSql(payload.expr)).run(
       entry.event_id,
       entry.motebit_id,
       entry.device_id ?? null,
       entry.event_type,
-      JSON.stringify(entry.payload),
+      ...payload.params,
       entry.version_clock,
       entry.timestamp,
       entry.tombstoned ? 1 : 0,
@@ -413,12 +441,14 @@ export class SqliteEventStore implements EventStoreAdapter {
   }
 
   async appendWithClock(entry: Omit<EventLogEntry, "version_clock">): Promise<number> {
-    this.stmtAppendWithClock.run(
+    // The payload is decided in the same statement (see append).
+    const payload = storedPayloadSql(entry);
+    this.prepared(this.appendWithClockSql(payload.expr)).run(
       entry.event_id,
       entry.motebit_id,
       entry.device_id ?? null,
       entry.event_type,
-      JSON.stringify(entry.payload),
+      ...payload.params,
       entry.motebit_id, // for the subquery WHERE clause
       entry.timestamp,
       entry.tombstoned ? 1 : 0,
@@ -620,46 +650,43 @@ export class SqliteEventStore implements EventStoreAdapter {
   }
 
   async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
-    // Deletion propagation: erase the content of stored memory_formed
-    // events for an erased node (see EventStoreAdapter doc). JS-parse
+    // Deletion redaction (local DeleteManager and relay propagation): erase
+    // the content an erased node left in stored memory_formed /
+    // memory_consolidated events (see EventStoreAdapter doc). JS-parse
     // rather than SQL JSON1 so the operation is driver-agnostic
     // (better-sqlite3 and sql.js run it identically). Transactional —
-    // the select + rewrites land atomically. Encrypted payloads are
-    // opaque ciphertext and skipped by design.
+    // the tombstone row, the select and the rewrites land atomically.
+    // Encrypted payloads are opaque ciphertext and skipped by design.
+    // Logical redaction only: the old bytes may survive in freed pages
+    // and -wal copies (physical erasure is not claimed).
     let changed = 0;
     this.db.transaction(() => {
+      // The tombstone set first: from here on every append redacts this
+      // node at write time (storedPayloadSql), compaction or not.
+      this.db.prepare(DELETED_NODE_INSERT_SQL).run(motebitId, nodeId);
       // Prefilter on a substring of the serialized node_id so a long-lived
-      // motebit's full formation history isn't parsed per deletion. node_id
-      // is a UUID, so false positives are ~zero; the JS `payload.node_id ===
-      // nodeId` check below remains the authority. Driver-agnostic (no JSON1).
-      const rows = this.db
-        .prepare(
-          "SELECT event_id, payload FROM events WHERE motebit_id = ? AND event_type = 'memory_formed' AND payload LIKE '%' || ? || '%'",
-        )
-        .all(motebitId, nodeId) as {
+      // motebit's full memory history isn't parsed per deletion. node_id
+      // is a UUID, so false positives are ~zero; `redactPayloadForDeletedNode`
+      // (memory_formed.content + memory_consolidated.reason) remains the
+      // authority. Driver-agnostic (no JSON1).
+      const rows = this.db.prepare(CONTENT_EVENTS_SQL).all(motebitId, nodeId) as {
         event_id: string;
+        event_type: string;
         payload: string;
       }[];
-      const update = this.db.prepare("UPDATE events SET payload = ? WHERE event_id = ?");
+      const update = this.db.prepare(
+        "UPDATE events SET payload = ? WHERE event_id = ? AND motebit_id = ?",
+      );
       for (const row of rows) {
-        let payload: Record<string, unknown>;
+        let payload: unknown;
         try {
-          payload = JSON.parse(row.payload) as Record<string, unknown>;
+          payload = JSON.parse(row.payload);
         } catch {
           continue;
         }
-        if (payload._encrypted === true) continue;
-        if (payload.node_id !== nodeId) continue;
-        if (payload.content === "[REDACTED]" && payload.redacted_reason === "deleted") continue;
-        update.run(
-          JSON.stringify({
-            ...payload,
-            content: "[REDACTED]",
-            redacted: true,
-            redacted_reason: "deleted",
-          }),
-          row.event_id,
-        );
+        const redacted = redactPayloadForDeletedNode(row.event_type, payload, nodeId);
+        if (redacted === null) continue;
+        update.run(JSON.stringify(redacted), row.event_id, motebitId);
         changed++;
       }
     });

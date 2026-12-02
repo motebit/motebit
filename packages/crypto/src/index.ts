@@ -3539,11 +3539,27 @@ export {
 // Relay verifies at ingress as defense in depth; every consuming
 // surface re-verifies fail-closed. See
 // `docs/doctrine/daemon-desktop-unification.md` increment 4.
+//
+// Sealed agent commands (signed-request-envelope-v1 §11): a distinct audience
+// `agent-command-sealed/{motebit_id}`, payload `{command, sealed_args}`,
+// the AAD builders both ends share, and the closed set of plaintext
+// refusals a runtime may send.
 export {
   agentCommandAudience,
   agentCommandPayload,
+  agentCommandSealedAudience,
+  agentCommandSealedPayload,
+  agentCommandRequestAad,
+  agentCommandResponseAad,
+  agentCommandRefusal,
+  readAgentCommandRefusal,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  AGENT_COMMAND_RUNTIME_VERBS,
+  AGENT_COMMAND_REFUSALS,
   signAgentCommandEnvelope,
   verifyAgentCommandEnvelope,
+  type AgentCommandRefusal,
+  type AgentCommandRefusalResult,
   type AgentCommandVerdict,
 } from "./agent-command.js";
 

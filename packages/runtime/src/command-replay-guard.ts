@@ -85,7 +85,7 @@ export class CommandReplayGuard {
               message: "this envelope has already been accepted (replay)",
             }
           : { accepted: true };
-      } catch (err) {
+      } catch {
         // Refuse, do not degrade. The shared store exists precisely to
         // catch a replay landing on the SIBLING process, which a
         // per-process set cannot see: with `motebit run` and
@@ -98,7 +98,11 @@ export class CommandReplayGuard {
         return {
           accepted: false,
           reason: "store_unavailable",
-          message: `the replay record could not be read, so this command was refused rather than run unchecked (${err instanceof Error ? err.message : String(err)})`,
+          // Fixed text, never the store's error: a refusal travels in
+          // plaintext through the relay, so it carries no content
+          // (spec/signed-request-envelope-v1.md §11.6, the closed set).
+          message:
+            "the replay record could not be read, so this command was refused rather than run unchecked",
         };
       }
     }

@@ -38,6 +38,13 @@ import type {
 } from "@motebit/sdk";
 import { StepStatus, AgentTrustLevel, isMemorySource, isSensitivityLevel } from "@motebit/sdk";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
+import {
+  CONTENT_EVENTS_SQL,
+  DELETED_MEMORY_NODES_DDL,
+  DELETED_NODE_INSERT_SQL,
+  redactPayloadForDeletedNode,
+  storedPayloadSql,
+} from "@motebit/event-log";
 import type { MemoryStorageAdapter, MemoryQuery } from "@motebit/memory-graph";
 import { computeDecayedConfidence } from "@motebit/memory-graph";
 import type { IdentityStorage } from "@motebit/core-identity";
@@ -388,16 +395,69 @@ export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 export class ExpoSqliteEventStore implements EventStoreAdapter {
   constructor(private db: SQLite.SQLiteDatabase) {}
 
+  private tombstoneTableEnsured = false;
+
+  /**
+   * Defensive, idempotent CREATE TABLE IF NOT EXISTS for the tombstone table
+   * (its composite PRIMARY KEY is the lookup index), before its first use.
+   * Mobile migration v32 creates it; the mobile database is the app's own
+   * sandboxed file and is not shared with another process's migration
+   * ladder (unlike the desktop, which shares the CLI's file), so this only
+   * guards a skipped or reordered migration.
+   */
+  private ensureTombstoneTable(): void {
+    if (this.tombstoneTableEnsured) return;
+    this.db.runSync(DELETED_MEMORY_NODES_DDL);
+    this.tombstoneTableEnsured = true;
+  }
+
+  async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
+    this.ensureTombstoneTable();
+    // Deletion redaction: record the node in the tombstone set FIRST, then
+    // erase the content it left in this log (memory_formed.content,
+    // memory_consolidated.reason), keeping the envelope, ids and
+    // version_clock. LIKE prefilter; the JS rule decides. Logical
+    // redaction only — physical erasure is not claimed.
+    this.db.runSync(DELETED_NODE_INSERT_SQL, [motebitId, nodeId]);
+    const rows = this.db.getAllSync<{ event_id: string; event_type: string; payload: string }>(
+      CONTENT_EVENTS_SQL,
+      [motebitId, nodeId],
+    );
+    let changed = 0;
+    for (const row of rows) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload);
+      } catch {
+        continue;
+      }
+      const redacted = redactPayloadForDeletedNode(row.event_type, payload, nodeId);
+      if (redacted === null) continue;
+      this.db.runSync("UPDATE events SET payload = ? WHERE event_id = ? AND motebit_id = ?", [
+        JSON.stringify(redacted),
+        row.event_id,
+        motebitId,
+      ]);
+      changed++;
+    }
+    return changed;
+  }
+
   async append(entry: EventLogEntry): Promise<void> {
+    // One statement: the tombstone lookup (indexed EXISTS in
+    // deleted_memory_nodes) and the write are atomic (deleted-memory.ts in
+    // @motebit/event-log).
+    const payload = storedPayloadSql(entry);
+    if (payload.expr !== "?") this.ensureTombstoneTable();
     this.db.runSync(
       `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ${payload.expr}, ?, ?, ?)`,
       [
         entry.event_id,
         entry.motebit_id,
         entry.device_id ?? null,
         entry.event_type,
-        JSON.stringify(entry.payload),
+        ...(payload.params as (string | number | null)[]),
         entry.version_clock,
         entry.timestamp,
         entry.tombstoned ? 1 : 0,

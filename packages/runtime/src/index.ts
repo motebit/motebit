@@ -51,6 +51,16 @@ export {
   type PlanSnapshot,
   type PlanEvent,
 } from "./commands/index.js";
+// The one answer to a relay-forwarded command_request, for every
+// responder: verify, refuse the plaintext shape, open `sealed_args`,
+// execute, seal the answer (spec/signed-request-envelope-v1.md §11).
+export {
+  answerAgentCommandFrame,
+  agentCommandReplayKey,
+  type AgentCommandFrame,
+  type AgentCommandFrameResult,
+  type AnswerAgentCommandDeps,
+} from "./commands/remote-frame.js";
 export {
   ProxySession,
   fetchProxyToken,
@@ -453,7 +463,12 @@ export type { MoneyMeter, MeterVerdict } from "./money-meter.js";
 // Every command_request consumer verifies fail-closed before
 // executeCommand. See docs/doctrine/daemon-desktop-unification.md
 // increment 4.
-export { verifyAgentCommandEnvelope, agentCommandAudience } from "@motebit/crypto";
+export {
+  verifyAgentCommandEnvelope,
+  agentCommandAudience,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+} from "@motebit/crypto";
+export { deriveCommandFrameKey } from "@motebit/encryption";
 export { CommandReplayGuard } from "./command-replay-guard.js";
 export type { CommandReplayStore } from "./command-replay-guard.js";
 export type { AgentCommandVerdict } from "@motebit/crypto";

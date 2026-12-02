@@ -157,21 +157,22 @@ describe("REPL event remote (createReplEventRemote, what createRuntime connects)
       motebitId: MID,
       operatorToken: "operator-token",
       encKey: new Uint8Array(32).fill(3),
-    });
+    })!;
     await expect(transport.append(plain)).rejects.toBeInstanceOf(PlaintextPushRefusedError);
     await remote.append(plain);
     expect(wire).toHaveLength(1);
     expect(wire[0]!.body).not.toContain(SECRET);
   });
 
-  it("without a key it is raw by design", async () => {
-    const { remote, transport } = createReplEventRemote({
+  it("without a key there is NO remote — the session stays local, nothing is sent", async () => {
+    // Design rev 3.1 §6 (d): it used to sync raw, in plaintext.
+    const remote = createReplEventRemote({
       syncUrl: "https://relay.zz928r.test",
       motebitId: MID,
       operatorToken: "operator-token",
       encKey: undefined,
     });
-    expect(remote).toBe(transport);
-    expect(transport.payloads).toBe("raw");
+    expect(remote).toBeNull();
+    expect(wire).toHaveLength(0);
   });
 });

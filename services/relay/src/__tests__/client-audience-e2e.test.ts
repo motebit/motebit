@@ -62,7 +62,7 @@ describe("clients mint the audience their route verifies (#827)", () => {
   let originalFetch: typeof globalThis.fetch;
 
   beforeEach(async () => {
-    relay = await createTestRelay();
+    relay = await createTestRelay({ pairingSuspended: false }); // pairing fixture: opts out of the seed-transfer suspension
     originalFetch = globalThis.fetch;
     vi.stubGlobal("fetch", (input: string | Request | URL, init?: RequestInit) => {
       const url =

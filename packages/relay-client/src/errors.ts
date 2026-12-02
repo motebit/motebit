@@ -17,7 +17,13 @@ export type RelayClientErrorKind =
   /** The body parsed as JSON but failed wire-schema validation. */
   | "schema"
   /** No usable credential for an endpoint that requires one. */
-  | "auth";
+  | "auth"
+  /**
+   * The runtime answered with a refusal from the closed, content-free set
+   * (`AGENT_COMMAND_REFUSALS`): the command reached it and was not run.
+   * `message` is this client's own fixed text for the refusal.
+   */
+  | "refused";
 
 export class RelayClientError extends Error {
   readonly kind: RelayClientErrorKind;

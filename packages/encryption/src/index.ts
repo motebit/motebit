@@ -61,6 +61,13 @@ export {
   // vocabulary, never `@motebit/crypto` directly.
   signAgentCommandEnvelope,
   agentCommandAudience,
+  agentCommandSealedAudience,
+  agentCommandRefusal,
+  readAgentCommandRefusal,
+  AGENT_COMMAND_REFUSALS,
+  AGENT_COMMAND_RUNTIME_VERBS,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  type AgentCommandRefusal,
   DEFAULT_SIGNED_TOKEN_TTL_MS,
   type MintAudienceTokenInput,
   type MintedAudienceToken,
@@ -438,6 +445,19 @@ export function deriveSyncEncryptionKey(privateKey: Uint8Array): Promise<Uint8Ar
   // pinned by hkdf-noble.test.ts, so existing devices keep their sync key.
   return Promise.resolve(hkdf(sha256, privateKey, new Uint8Array(0), SYNC_ENCRYPTION_INFO, 32));
 }
+
+// Sealed agent commands (spec/signed-request-envelope-v1.md §11): AES-GCM
+// with AAD, the command-frame key, and both ends of the seal.
+export { encryptWithAad, decryptWithAad, deriveCommandFrameKey, type AeadPayload } from "./aead.js";
+export {
+  sealAgentCommandArgs,
+  openAgentCommandArgs,
+  sealAgentCommandResult,
+  openAgentCommandResult,
+  prepareAgentCommandRequest,
+  type AgentCommandReply,
+  type PreparedAgentCommandRequest,
+} from "./command-seal.js";
 
 /**
  * Securely erase a Uint8Array by overwriting with random data then zeros.

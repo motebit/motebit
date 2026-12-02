@@ -1,6 +1,5 @@
 import {
   MotebitRuntime,
-  executeRemoteCommand,
   cmdSelfTest,
   PLANNING_TASK_ROUTER,
   resolveProactiveAnchor,
@@ -8,7 +7,11 @@ import {
   createRelayBackedSandboxTokenSource,
   getOrPinRelayKey,
   sameRelay,
-  verifyAgentCommandEnvelope,
+  answerAgentCommandFrame,
+  CommandReplayGuard,
+  deriveCommandFrameKey,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  type AgentCommandFrame,
   servedToolNames,
   TurnPrincipal,
   TaskClaimCoordinator,
@@ -189,6 +192,17 @@ export type WebSyncStatus =
   "offline" | "connecting" | "connected" | "syncing" | "error" | "disconnected";
 
 export class UnbootedWebApp {
+  /**
+   * Remote commands are single-use on this surface: the replay guard
+   * every responder must hand `answerAgentCommandFrame`, keyed on the
+   * verified envelope's signature (a sealed envelope carries a fresh signed
+   * nonce, so each request's signature is unique). In memory, kept for twice
+   * the verifier's 300 s freshness window. Stated gap: a restart forgets
+   * it, so an envelope this process accepted can be replayed to it once
+   * after a restart while still fresh; the CLI's guard is durable and
+   * shared by `motebit run` and `motebit serve`, this one is not.
+   */
+  private readonly commandReplay = new CommandReplayGuard();
   private renderer = new ThreeJSAdapter();
   private cursorPresence = new CursorPresence();
   protected runtime: MotebitRuntime | null = null;
@@ -3894,7 +3908,7 @@ export class UnbootedWebApp {
       url: wsUrl,
       motebitId: this._motebitId,
       credentialSource: syncCredentialSource,
-      capabilities: [DeviceCapability.HttpMcp],
+      capabilities: [DeviceCapability.HttpMcp, AGENT_COMMAND_SEALED_CAPABILITY],
       httpFallback: encryptedHttp,
       localStore: localEventStore ?? undefined,
       onCatchUpError,
@@ -3977,47 +3991,32 @@ export class UnbootedWebApp {
         // Fail-closed remote ingress: only a signed-request-envelope@1.0
         // from this agent's own identity executes (daemon-desktop
         // unification, increment 4).
-        const cmdMsg = msg as unknown as {
-          id: string;
-          command: string;
-          args?: string;
-          envelope?: unknown;
-        };
+        const cmdMsg = msg as unknown as AgentCommandFrame;
+        const runtime = this.runtime;
         void (async () => {
-          try {
-            const verdict = await verifyAgentCommandEnvelope({
-              envelope: cmdMsg.envelope,
-              command: cmdMsg.command,
-              args: cmdMsg.args,
-              motebitId: this.runtime!.motebitId,
-              identityPublicKey: this._publicKeyHex,
-            });
-            if (!verdict.ok) {
-              this._wsAdapter?.sendRaw(
-                JSON.stringify({
-                  type: "command_response",
-                  id: cmdMsg.id,
-                  result: { summary: verdict.reason },
-                }),
-              );
-              return;
-            }
-            // The one door for a relay frame.
-            const result = await executeRemoteCommand(this.runtime!, cmdMsg.command, cmdMsg.args);
-            this._wsAdapter?.sendRaw(
-              JSON.stringify({ type: "command_response", id: cmdMsg.id, result }),
-            );
-          } catch (err: unknown) {
-            this._wsAdapter?.sendRaw(
-              JSON.stringify({
-                type: "command_response",
-                id: cmdMsg.id,
-                result: {
-                  summary: `Error: ${err instanceof Error ? err.message : String(err)}`,
-                },
-              }),
-            );
-          }
+          // The one answer every responder gives (`answerAgentCommandFrame`):
+          // verify, refuse the plaintext shape, open `sealed_args`, execute
+          // through the remote door, seal the whole answer
+          // (spec/signed-request-envelope-v1.md §11).
+          const result = await answerAgentCommandFrame(cmdMsg, {
+            runtime,
+            motebitId: runtime.motebitId,
+            identityPublicKey: this._publicKeyHex,
+            checkReplay: (sig) => this.commandReplay.check(sig),
+            commandKey: async () => {
+              const privHex = await this.keyStore.loadPrivateKey();
+              if (!privHex) return undefined;
+              const bytes = hexToBytes(privHex);
+              try {
+                return deriveCommandFrameKey(bytes);
+              } finally {
+                secureErase(bytes);
+              }
+            },
+          });
+          this._wsAdapter?.sendRaw(
+            JSON.stringify({ type: "command_response", id: cmdMsg.id, result }),
+          );
         })();
         return;
       }
@@ -4204,7 +4203,7 @@ export class UnbootedWebApp {
             url: wsUrl,
             motebitId: this._motebitId,
             authToken: freshToken,
-            capabilities: [DeviceCapability.HttpMcp],
+            capabilities: [DeviceCapability.HttpMcp, AGENT_COMMAND_SEALED_CAPABILITY],
             httpFallback: encryptedHttp,
             localStore: localEventStore ?? undefined,
             onCatchUpError,
