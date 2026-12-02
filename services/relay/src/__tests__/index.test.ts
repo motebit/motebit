@@ -14,6 +14,7 @@ import {
   jsonAuthWithIdempotency,
   createTestRelay,
   seedBalance,
+  holdIdentityKey,
 } from "./test-helpers.js";
 import { readIdentityBindings } from "../identity-transparency.js";
 
@@ -2125,6 +2126,9 @@ describe("Sync Relay — agent discovery registry", () => {
 
   it("deregister → discover returns empty, and the identity is not forgotten", async () => {
     const { token, motebitId, pubKeyHex } = await setupIdentityAndToken();
+    // Deregistering is an identity act (key-class.ts): the CLI daemon's key
+    // is its identity key.
+    holdIdentityKey(relay, motebitId, pubKeyHex);
 
     // Register
     await relay.app.request("/api/v1/agents/register", {

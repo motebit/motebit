@@ -42,6 +42,7 @@ import {
 } from "./guardian-recovery-containment.js";
 import { isKnownIdentity, recordIdentityRevocation } from "./identity-revocation.js";
 import { bindCaller, unwrapBound, type BoundIdentity } from "./identity-binding.js";
+import { requireIdentityClassFor } from "./key-class.js";
 
 /**
  * File an approval request under its owner. `owner` is a `BoundIdentity`:
@@ -543,6 +544,8 @@ export function registerKeyRotationRoutes(deps: KeyRotationDeps): void {
     };
     if (callerMotebitId && callerMotebitId !== motebitId)
       refuse(403, "not_own_identity", "Cannot revoke another agent");
+    // Ending the identity is an identity act (key-class.ts).
+    requireIdentityClassFor(c, moteDb.db, motebitId, recordAuthEvent);
 
     // Optional `compromised_at` (epoch ms) backdates the on-chain revocation
     // memo to the true compromise moment, narrowing the verifier's poison

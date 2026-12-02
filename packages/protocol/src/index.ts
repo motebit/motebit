@@ -2448,6 +2448,15 @@ export interface AgentServiceListing {
   /** Wallet address for x402 on-chain payment settlement (e.g. "0x..." for EVM). */
   pay_to_address?: string;
   /**
+   * Whether the serving relay holds evidence that `pay_to_address` was
+   * written by the agent's IDENTITY key — not by a paired device's own key
+   * or the operator. `false` (or absent, from a relay that predates the
+   * field) means unverified: a payer that pays `pay_to_address` directly
+   * SHOULD refuse an unverified one. Relay-asserted provenance, not a
+   * signature over the address.
+   */
+  pay_to_address_verified?: boolean;
+  /**
    * Self-declared regulatory risk score [0, ∞). 0 = no risk, higher = more risk.
    * Accumulates along delegation chains via RegulatoryRiskSemiring (min, +).
    * Sources: jurisdiction, data handling classification, compliance certifications,

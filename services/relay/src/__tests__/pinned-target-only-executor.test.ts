@@ -47,6 +47,7 @@ import {
   createTestRelay,
   jsonAuthWithIdempotency,
   seedX402PaidTask,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import { toMicro } from "../accounts.js";
 import { operatorConfirm } from "./federation-messages.js";
@@ -223,6 +224,7 @@ async function list(
         : {}),
     }),
   });
+  holderWroteSettlementAddresses(relay);
   expect(reg.status).toBeLessThan(300);
   // No endpoint given: a socket-only agent (the registry row carries none).
   if (opts.endpoint == null) {

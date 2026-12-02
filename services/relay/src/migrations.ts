@@ -2865,4 +2865,39 @@ export const relayMigrations: Migration[] = [
       ).run(Date.now());
     },
   },
+  {
+    version: 63,
+    name: "settlement_destination_provenance",
+    up: (db) => {
+      // Device-authority containment, increment 1 (M3): WHO wrote a
+      // settlement destination. A paired device's own key could write the
+      // register `settlement_address` and a listing's `pay_to_address`; with
+      // no provenance the relay could not tell those from the identity's own.
+      //   - `agent_registry.settlement_address_by_holder`: 1 only when an
+      //     IDENTITY-class write (sweep-config, or a register whose bearer is
+      //     the holder) set the address. The sweep, local P2P admission and
+      //     the payer binding honour an address only when it is the holder's
+      //     derived address or carries this flag (settlement-destination.ts).
+      //   - `relay_service_listings.pay_to_by_holder`: 1 when an
+      //     identity-class listing POST wrote `pay_to_address`; served as
+      //     `pay_to_address_verified`.
+      // Default 0, no backfill: no write before this column was attributable.
+      const addColumn = (table: string, column: string): void => {
+        const has = db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get(table);
+        if (has === undefined) return;
+        const cols = new Set(
+          (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+            (c) => c.name,
+          ),
+        );
+        if (!cols.has(column)) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+        }
+      };
+      addColumn("agent_registry", "settlement_address_by_holder");
+      addColumn("relay_service_listings", "pay_to_by_holder");
+    },
+  },
 ];

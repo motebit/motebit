@@ -32,6 +32,7 @@ import {
   buildP2pPaymentProof,
   JSON_AUTH,
   jsonAuthWithIdempotency,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import { toMicro } from "../accounts.js";
 
@@ -304,6 +305,7 @@ describe("POST /agent/:worker/task — one presenter per admission", () => {
         settlement_modes: "relay,p2p",
       }),
     });
+    holderWroteSettlementAddresses(relay);
     await relay.app.request(`/api/v1/agents/${worker.motebitId}/listing`, {
       method: "POST",
       headers: JSON_AUTH,

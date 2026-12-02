@@ -569,14 +569,16 @@ describe("the three withdrawn attacks (#794, #796): with arrivals disabled, only
     const stranger = await generateKeypair();
     const mid = await deriveSovereignMotebitId(hex(owner));
     await registerSelf(mid, "evil", stranger);
-    expect((await revokeAs(mid, "evil", stranger)).status).toBe(200);
-    expect(await syncStatusAs(mid, "evil", stranger)).toBe(403);
+    // Device-authority containment (key-class.ts): revoke is an identity act,
+    // and the squatter's key is not this id's identity key (no holder: the id
+    // commits to the OWNER's key) — refused before any record is written.
+    const squat = await revokeAs(mid, "evil", stranger);
+    expect(squat.status).toBe(403);
+    expect(hasRecord(mid)).toBe(false);
 
     expect((await acceptMigration(mid, owner, sourceKp)).status).toBe(503);
-    expect(hasRecord(mid)).toBe(true);
-    expect(registryRow(mid)).toBeUndefined();
-    expect((await operator(mid, "restore-listing")).status).toBe(200);
     expect(hasRecord(mid)).toBe(false);
+    expect(registryRow(mid)).toBeUndefined();
   });
 
   it("[arrivals disabled] registry-key squat: the stranger also registers itself (its key in the registry) before revoking; the owner's arrival is 503 and lifts nothing", async () => {
@@ -586,14 +588,14 @@ describe("the three withdrawn attacks (#794, #796): with arrivals disabled, only
     const mid = await deriveSovereignMotebitId(hex(owner));
     await registerSelf(mid, "evil", stranger);
     expect(await tokenRegister(mid, "evil", stranger)).toBe(200);
-    expect((await revokeAs(mid, "evil", stranger)).status).toBe(200);
-    expect(await syncStatusAs(mid, "evil", stranger)).toBe(403);
+    // Device-authority containment: the squatter's revoke is refused — its
+    // key, registry copy or not, is not this id's identity key.
+    expect((await revokeAs(mid, "evil", stranger)).status).toBe(403);
+    expect(hasRecord(mid)).toBe(false);
 
     expect((await acceptMigration(mid, owner, sourceKp)).status).toBe(503);
-    expect(hasRecord(mid)).toBe(true);
-    expect(registryRow(mid)!.revoked).toBe(1);
-    expect((await operator(mid, "restore-listing")).status).toBe(200);
     expect(hasRecord(mid)).toBe(false);
+    expect(registryRow(mid)!.revoked).toBe(0);
   });
 
   for (const withRegistry of [false, true]) {
@@ -623,9 +625,9 @@ describe("the three withdrawn attacks (#794, #796): with arrivals disabled, only
     expect(await masterRegister(mid)).toBe(200);
     const stranger = await generateKeypair();
     await registerSelf(mid, "evil", stranger);
-    expect((await revokeAs(mid, "evil", stranger)).status).toBe(200);
-    expect(await masterRegister(mid)).toBe(409);
-    expect((await operator(mid, "restore-listing")).status).toBe(200);
+    // Device-authority containment: the squatter holds no identity key for
+    // this keyless id, so its revoke is refused and nothing needs lifting.
+    expect((await revokeAs(mid, "evil", stranger)).status).toBe(403);
     expect(hasRecord(mid)).toBe(false);
     expect(await masterRegister(mid)).toBe(200);
     expect(await onShelf(mid)).toBe(true);

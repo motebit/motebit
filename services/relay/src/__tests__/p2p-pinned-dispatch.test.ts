@@ -25,6 +25,7 @@ import {
   buildP2pPaymentProof,
   JSON_AUTH,
   jsonAuthWithIdempotency,
+  holderWroteSettlementAddresses,
 } from "./test-helpers.js";
 import { toMicro } from "../accounts.js";
 
@@ -79,6 +80,7 @@ async function registerP2pWorker(
       settlement_modes: "relay,p2p",
     }),
   });
+  holderWroteSettlementAddresses(relay);
   await relay.app.request(`/api/v1/agents/${motebitId}/listing`, {
     method: "POST",
     headers: JSON_AUTH,

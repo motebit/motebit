@@ -74,17 +74,31 @@ function connect(query: string, h: Harness) {
         return key == null ? null : { public_key: key };
       },
     },
-    verifySignedTokenForDevice: ((token, mid, im, aud, bl, rev, lookup, onReject, onVerified) =>
+    verifySignedTokenForDevice: ((
+      token,
+      mid,
+      im,
+      aud,
+      keyClass,
+      bl,
+      rev,
+      lookup,
+      onReject,
+      onVerified,
+      holder,
+    ) =>
       verifySignedTokenForDevice(
         token,
         mid,
         im,
         aud,
+        keyClass,
         bl,
         rev,
         lookup ?? (() => h.registryKey ?? null),
         onReject,
         onVerified,
+        holder,
       )) as typeof verifySignedTokenForDevice,
     parseTokenPayloadUnsafe,
     // index.ts's resolution over the harness's own stores: device row, else registry.

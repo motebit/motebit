@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { SyncRelay } from "../index.js";
 // eslint-disable-next-line no-restricted-imports -- tests need direct keypair generation
 import { generateKeypair, createSignedToken, bytesToHex } from "@motebit/encryption";
-import { API_TOKEN, AUTH_HEADER, createTestRelay } from "./test-helpers.js";
+import { API_TOKEN, AUTH_HEADER, createTestRelay, holdIdentityKey } from "./test-helpers.js";
 
 async function setupIdentityAndDevice(relay: SyncRelay): Promise<{
   motebitId: string;
@@ -35,6 +35,7 @@ async function setupIdentityAndDevice(relay: SyncRelay): Promise<{
     }),
   });
   const device = (await deviceRes.json()) as { device_id: string };
+  holdIdentityKey(relay, identity.motebit_id, publicKeyHex);
 
   // Create signed token for pairing (device auth)
   const authToken = await createSignedToken(

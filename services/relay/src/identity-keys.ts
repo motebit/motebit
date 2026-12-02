@@ -272,13 +272,60 @@ export async function proveSovereignFirstKey(
 }
 
 /**
+ * Whether device row `deviceId` of `motebitId`, holding `publicKey`, was put
+ * there by PAIRING: a `pairing_sessions` row approved exactly that device for
+ * this identity, and the row's key is the key that session carried — the
+ * claiming device's own key, or the identity key the transfer named
+ * (`identity_pubkey_check`). Compared case-folded. The same test as the
+ * census's `pairOf` (identity-authority-census.ts, Q1 bucket 1).
+ *
+ * This is why `pairing_sessions` rows must be RETAINED: the relaxation below
+ * reads them for as long as the identity stays unfilled. Nothing on this
+ * branch deletes one; a rotation clears only `key_transfer_payload`, and only
+ * once a chain exists (when the relaxation no longer applies).
+ */
+export function hasPairingProvenance(
+  db: DatabaseDriver,
+  motebitId: string,
+  deviceId: string,
+  publicKey: string,
+): boolean {
+  const table = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pairing_sessions'")
+    .get();
+  if (table === undefined) return false;
+  const rows = db
+    .prepare(
+      "SELECT claiming_public_key, json_extract(key_transfer_payload, '$.identity_pubkey_check') AS transferred FROM pairing_sessions WHERE motebit_id = ? AND approved_device_id = ?",
+    )
+    .all(motebitId, deviceId) as Array<{
+    claiming_public_key: string | null;
+    transferred: unknown;
+  }>;
+  const want = publicKey.toLowerCase();
+  for (const r of rows) {
+    if (r.claiming_public_key != null && r.claiming_public_key.toLowerCase() === want) return true;
+    if (typeof r.transferred === "string" && r.transferred.toLowerCase() === want) return true;
+  }
+  return false;
+}
+
+/**
  * E-sov's write (DA2): ONE synchronous transaction that re-reads and writes —
- * only when the identity has no holder, no recorded chain, no registry key
- * other than this one (absent, `''`, or equal), and every key it answers to
- * IS this one. A rotation that
- * lands while the door was hashing makes this a no-op; a leftover genesis row
- * beside a paired device's own key leaves the identity unfilled. Returns
- * whether it wrote. The door must have proven CURRENT possession (DB1).
+ * only when the identity has no holder and no recorded chain, and every
+ * keyed device row either holds THIS key or has PAIRING PROVENANCE
+ * (`hasPairingProvenance`). A rotation that lands while the door was hashing
+ * makes this a no-op.
+ *
+ * The pairing-provenance relaxation (device-authority containment §4,
+ * founder-approved): a sovereign id holding its seed row K beside a paired
+ * device's own row D≠K could never get a holder before, so its ID-class
+ * routes were unreachable. A paired row was admitted by the identity's own
+ * authenticated approve, so it does not block; an UNPAIRED row D≠K (a squat,
+ * a stray public-door row) still leaves the identity unfilled, exactly as
+ * before. A registry key ≠ K does not block: a device can write the registry
+ * key (bootstrap, a keyless register), so it is no evidence of anything.
+ * Returns whether it wrote. The door must have proven CURRENT possession (DB1).
  */
 export function recordFirstIdentityKey(
   db: DatabaseDriver,
@@ -289,14 +336,14 @@ export function recordFirstIdentityKey(
     const id = proof.motebitId;
     if (holderKeyOf(db, id) !== null) return false;
     if (chainHeadOf(db, id) !== null) return false;
-    // A registry key that DIFFERS blocks the write (it may be main's authority,
-    // transplanted or not); one equal to this key is discovery's copy of the
-    // same answer (§5f build-time amendment — a keyless daemon registration
-    // publishes it before the holder is filled).
-    const reg = registryKeyOf(db, id);
-    if (reg !== null && reg !== proof.publicKey) return false;
-    for (const held of keysHeldBy(db, id)) {
-      if (held !== proof.publicKey) return false;
+    const rows = db
+      .prepare(
+        "SELECT device_id, public_key FROM devices WHERE motebit_id = ? AND public_key IS NOT NULL AND public_key != ''",
+      )
+      .all(id) as Array<{ device_id: string; public_key: string }>;
+    for (const row of rows) {
+      if (row.public_key === proof.publicKey) continue;
+      if (!hasPairingProvenance(db, id, row.device_id, row.public_key)) return false;
     }
     recordIdentityKey(db, {
       motebitId: id,
@@ -319,15 +366,38 @@ export function recordFirstIdentityKey(
  */
 export function recordOperatorServiceKey(
   db: DatabaseDriver,
-  input: { motebitId: string; publicKey: string; guardianPublicKey?: string | null; now: number },
+  input: {
+    motebitId: string;
+    publicKey: string;
+    guardianPublicKey?: string | null;
+    now: number;
+    /**
+     * The E-op ALLOWANCE (device-authority containment §4): this id's key on
+     * the operator's first-party list (`MOTEBIT_FIRST_PARTY_IDENTITIES`, the
+     * `public_key` of the service's own `motebit.json`). A legacy-UUID
+     * molecule's bootstrap always writes a device row, which the plain rule
+     * refuses; the allowance records E-op anyway when the id is NOT
+     * sovereign-shaped, the registration names exactly the listed key, and
+     * EVERY keyed device row holds that key. Re-minting instead would
+     * discard the trust and receipt history.
+     */
+    firstPartyKey?: string;
+  },
 ): boolean {
   return db.transaction(() => {
     const id = input.motebitId;
     if (holderKeyOf(db, id) !== null) return false;
     if (chainHeadOf(db, id) !== null) return false;
-    if (readDeviceKeys(db, id).length > 0) return false;
-    if (db.prepare("SELECT 1 FROM devices WHERE motebit_id = ? LIMIT 1").get(id) != null) {
-      return false;
+    const hasDeviceRow =
+      db.prepare("SELECT 1 FROM devices WHERE motebit_id = ? LIMIT 1").get(id) != null;
+    if (hasDeviceRow) {
+      const listed = input.firstPartyKey;
+      if (listed === undefined || SOVEREIGN_ID_SHAPE(id)) return false;
+      if (input.publicKey !== listed) return false;
+      const want = listed.toLowerCase();
+      for (const k of readDeviceKeys(db, id)) {
+        if (k.toLowerCase() !== want) return false;
+      }
     }
     recordIdentityKey(db, {
       motebitId: id,
@@ -460,6 +530,13 @@ export function guardianEvidencePossible(db: DatabaseDriver, motebitId: string):
  * writing): no holder, no recorded chain, no device row. A legacy id that
  * passes gets a holder from that same request, so its guardian becomes
  * provable (`guardianEvidencePossible`) — the register door must not refuse it.
+ *
+ * It does NOT model the E-op ALLOWANCE (a listed legacy first-party id that
+ * already has device rows on the listed key): for such an id it answers
+ * false, so a guardian named in the same operator registration is refused
+ * (`GUARDIAN_REQUIRES_SOVEREIGN_IDENTITY`). That is fail-closed — the
+ * operator registers once (recording E-op), then sets the guardian in a
+ * second request, when the id has a holder.
  */
 export function operatorServiceKeyWouldRecord(db: DatabaseDriver, motebitId: string): boolean {
   if (holderKeyOf(db, motebitId) !== null) return false;
