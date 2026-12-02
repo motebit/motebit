@@ -21,6 +21,7 @@
   ],
   "scripts": {
     "build": "turbo run build",
+    "build:conformance": "pnpm --filter @motebit/verifier... --filter @motebit/runtime... --filter @motebit/wallet-solana... build",
     "dev:up": "scripts/dev-up.sh",
     "dev:down": "scripts/dev-up.sh --down",
     "test": "turbo run test",
