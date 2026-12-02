@@ -80,6 +80,21 @@ export const ADJUDICATOR_VOTE_SUITE: "motebit-jcs-ed25519-b64-v1";
 export { AdjudicatorVote }
 
 // @public
+export const AGENT_COMMAND_REFUSALS: Readonly<{
+    readonly envelope_invalid: "command_request rejected: envelope invalid";
+    readonly replay: "command_request rejected: replay";
+    readonly no_key: "command_request rejected: no key to verify or open this command";
+    readonly requires_sealed: "this device requires sealed commands; update the requesting client";
+    readonly device_needs_update: "device needs update: no connected runtime answers sealed commands — nothing was delivered, so nothing was stopped or decided";
+}>;
+
+// @public
+export const AGENT_COMMAND_RUNTIME_VERBS: readonly string[];
+
+// @public
+export const AGENT_COMMAND_SEALED_CAPABILITY: "sealed_commands";
+
+// @public
 export const AGENT_SETTLEMENT_ANCHOR_SUITE: "motebit-jcs-ed25519-hex-v1";
 
 // @public
@@ -92,8 +107,47 @@ export function agentCommandPayload(command: string, args?: string): {
 };
 
 // @public (undocumented)
+export type AgentCommandRefusal = keyof typeof AGENT_COMMAND_REFUSALS;
+
+// @public
+export function agentCommandRefusal(code: AgentCommandRefusal): AgentCommandRefusalResult;
+
+// @public
+export interface AgentCommandRefusalResult {
+    // (undocumented)
+    refused: AgentCommandRefusal;
+    // (undocumented)
+    summary: string;
+}
+
+// @public
+export function agentCommandRequestAad(opts: {
+    motebitId: string;
+    verb: string;
+    nonce: string;
+}): Uint8Array;
+
+// @public
+export function agentCommandResponseAad(opts: {
+    motebitId: string;
+    verb: string;
+    nonce: string;
+    requestSignature: string;
+}): Uint8Array;
+
+// @public
+export function agentCommandSealedAudience(targetMotebitId: string): string;
+
+// @public
+export function agentCommandSealedPayload(command: string, sealed_args: string): {
+    command: string;
+    sealed_args: string;
+};
+
+// @public
 export type AgentCommandVerdict = {
     ok: true;
+    sealed?: true;
 } | {
     ok: false;
     reason: string;
@@ -1235,6 +1289,9 @@ export { ProjectionClass }
 // @public
 export function publicKeyToDidKey(publicKey: Uint8Array): string;
 
+// @public
+export function readAgentCommandRefusal(result: unknown): AgentCommandRefusal | null;
+
 // @public (undocumented)
 export interface ReceiptChainEntry {
     // (undocumented)
@@ -1649,6 +1706,7 @@ export function signAdjudicatorVote(vote: Omit<AdjudicatorVote, "signature" | "s
 export function signAgentCommandEnvelope(opts: {
     command: string;
     args?: string;
+    sealedArgs?: string;
     motebitId: string;
     identityPrivateKey: Uint8Array;
     now?: () => number;
@@ -2168,6 +2226,7 @@ export function verifyAgentCommandEnvelope(opts: {
     envelope: unknown;
     command: string;
     args?: string;
+    sealedArgs?: string;
     motebitId: string;
     identityPublicKey: Uint8Array | string;
     now?: number;

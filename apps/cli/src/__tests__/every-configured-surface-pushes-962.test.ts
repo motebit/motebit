@@ -288,6 +288,7 @@ async function startDaemon(ctx: CellCtx, which: "run" | "serve"): Promise<Starte
     device: device(ctx),
     pushIntervalMs: PUSH_MS,
   };
+  if (relaySync == null) throw new Error("a keyed daemon must build its sync");
   const push =
     which === "run"
       ? startRunEventSync(runtime, relaySync, opts)
@@ -696,6 +697,7 @@ async function runProcess(x: XCell, proc: Proc): Promise<string[]> {
         deviceId: ctx.deviceId,
         privateKey: () => ctx.kp.privateKey,
       });
+      if (relaySync == null) throw new Error("a keyed daemon must build its sync");
       push = startRunEventSync(runtime, relaySync, {
         syncUrl: relay.syncUrl,
         log: (l) => ctx.lines.push(l),

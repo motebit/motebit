@@ -75,7 +75,7 @@ interface WebSocket {
   on(event: "message", cb: (data: Buffer | string) => void): void;
 }
 interface WebSocketServerLike {
-  on(event: "connection", cb: (socket: WebSocket) => void): void;
+  on(event: "connection", cb: (socket: WebSocket, req: http.IncomingMessage) => void): void;
   close(cb: () => void): void;
 }
 const { WebSocketServer } = require_("ws") as {
@@ -105,6 +105,8 @@ export interface FakeRelay {
   requests: RecordedRequest[];
   /** The first frame of every WebSocket connection, as received. */
   firstFrames: string[];
+  /** The request URL of every WebSocket connection (query included), as received. */
+  socketUrls: string[];
   /** Every place `token` was seen: `METHOD path` (ids masked) or `ws first frame`. */
   sightings(token: string, fromIndex?: number, toIndex?: number): string[];
   /** Send a task to every connected socket (granted when claimed). */
@@ -145,6 +147,7 @@ export function maskPath(p: string): string {
 export async function startFakeRelay(opts: FakeRelayOptions = {}): Promise<FakeRelay> {
   const requests: RecordedRequest[] = [];
   const firstFrames: string[] = [];
+  const socketUrls: string[] = [];
   const sockets = new Set<WebSocket>();
   const waiters: Array<() => void> = [];
   const notify = (): void => {
@@ -239,7 +242,8 @@ export async function startFakeRelay(opts: FakeRelayOptions = {}): Promise<FakeR
 
   const wss = new WebSocketServer({ server });
   let connections = 0;
-  wss.on("connection", (socket) => {
+  wss.on("connection", (socket, req) => {
+    socketUrls.push(req.url ?? "");
     sockets.add(socket);
     connections++;
     notify();
@@ -309,6 +313,7 @@ export async function startFakeRelay(opts: FakeRelayOptions = {}): Promise<FakeR
     port,
     requests,
     firstFrames,
+    socketUrls,
     sightings,
     dispatchTask(motebitId) {
       const taskId = randomUUID();
@@ -624,6 +629,8 @@ export interface Observation {
   withheldLine: boolean;
   /** The whole output, for a failing assertion's message. Never recorded by the probe. */
   output: string;
+  /** The URL of every WebSocket the command opened to its own relay (query included). */
+  socketUrls: string[];
 }
 
 export interface SiteSpec {
@@ -822,23 +829,10 @@ export const SITES: readonly SiteSpec[] = [
       firstFrame: true,
     },
   },
-  {
-    // The other fixture under which `run` can mint no token: the key does not
-    // open. (`serve` builds its socket only when the key opened, so it has no
-    // such row.)
-    id: "run WebSocket first frame (wrong passphrase)",
-    kind: "daemon",
-    routes: ALL_ROUTES,
-    sources: RUN_SOURCES,
-    fallback: "none",
-    passphrase: "wrong",
-    daemon: {
-      command: RUN,
-      drive: socketThenFrame,
-      channel: () => false,
-      firstFrame: true,
-    },
-  },
+  // No row for "the key does not open": since 2026-11-30 neither `run` nor
+  // `serve` builds a socket (or any sync transport) without the sync key —
+  // design command-reply rev 3.1 §6 (d), held by `check-cli-keyed-sync` and
+  // `keyless-cli-offline.test.ts`. A site that does not exist sends nothing.
   // ── `motebit serve` ──
   {
     id: "serve event sync",
@@ -921,7 +915,7 @@ export function site(id: string): SiteSpec {
 }
 
 /** One row's setup: where each relay URL source points, and which tokens are set and bound. */
-interface RowSetup {
+export interface RowSetup {
   /** The route that names the command's own relay. */
   route: Route;
   /** What every lower-precedence URL source holds (`other`), or nothing. */
@@ -1094,6 +1088,7 @@ export async function runRow(spec: SiteSpec, setup: RowSetup): Promise<Observati
       requests: mine.length,
       withheldLine: cli.output().includes("was not sent to"),
       output: cli.output().slice(-4000),
+      socketUrls: [...own.socketUrls],
     };
   } finally {
     await cli?.stop();

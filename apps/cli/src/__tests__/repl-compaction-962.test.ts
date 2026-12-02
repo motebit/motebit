@@ -175,7 +175,7 @@ describe("#962 C1 — the default REPL's push is accepted by a relay with device
       encKey: await deriveSyncEncryptionKey(kp.privateKey),
       deviceId,
       privateKey: () => kp.privateKey,
-    });
+    })!;
     runtime.connectSync(remote);
 
     const counts: number[] = [];
@@ -207,7 +207,7 @@ describe("#962 C1 — the default REPL's push is accepted by a relay with device
       encKey: await deriveSyncEncryptionKey(kp.privateKey),
       deviceId,
       privateKey: () => kp.privateKey,
-    });
+    })!;
     runtime.connectSync(remote);
 
     await appendEvents(db, mid, 50);
@@ -242,10 +242,10 @@ describe("#962 C1 — the default REPL's push is accepted by a relay with device
       syncUrl: BASE,
       motebitId: mid,
       operatorToken: undefined,
-      encKey: undefined,
+      encKey: await deriveSyncEncryptionKey(kp.privateKey),
       deviceId,
       privateKey: () => kp.privateKey,
-    });
+    })!;
     runtime.connectSync(remote);
     await appendEvents(db, mid, 12);
     await runtime.sync.sync();

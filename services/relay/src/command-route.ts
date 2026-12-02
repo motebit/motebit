@@ -34,9 +34,23 @@
  * `outcome`: `closed_after_delivery` when the delivered socket had closed or
  * been retired, else `silent`. A relay shutting down settles everything it
  * holds at once as `closed_after_delivery`.
+ *
+ * Sealed commands (spec/signed-request-envelope-v1.md §11): a request for a
+ * runtime verb may carry `sealed_args` instead of `args`, signed under the
+ * audience `agent-command-sealed/{motebit_id}`. The relay verifies the
+ * digest over `{command, sealed_args}`, forwards `sealed_args` in the frame
+ * (never `args` beside it), and routes it only to a peer announcing
+ * `sealed_commands` — else 404 "device needs update", nothing delivered.
+ * The answer comes back as `result: {sealed}` and is passed through
+ * unchanged, so the HTTP body is `{"sealed": …}`. The relay reads neither.
  */
 
-import { verifyAgentCommandEnvelope } from "@motebit/crypto";
+import {
+  AGENT_COMMAND_REFUSALS,
+  AGENT_COMMAND_RUNTIME_VERBS,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  verifyAgentCommandEnvelope,
+} from "@motebit/crypto";
 import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { ConnectedDevice } from "./websocket.js";
@@ -172,31 +186,17 @@ function noPeerReason(command: string): string {
     : "No unattended runtime is connected";
 }
 
-/** Commands that require the agent's runtime (forwarded via WebSocket). */
-const RUNTIME_SIDE_COMMANDS = new Set([
-  "state",
-  "model",
-  "tools",
-  "memories",
-  "graph",
-  "curious",
-  "forget",
-  "audit",
-  "gradient",
-  "reflect",
-  "summarize",
-  "approvals",
-  "conversations",
-  "runs",
-  // Mutating. Safe to forward because the envelope is signed by the
-  // agent's OWN identity key — the caller already holds sovereign
-  // authority, so what these add is reach, not privilege. The relay
-  // still never decides: it forwards the envelope verbatim and the
-  // runtime re-verifies fail-closed before acting.
-  "halt",
-  "resume",
-  "halt-status",
-]);
+/**
+ * Commands that require the agent's runtime (forwarded via WebSocket) —
+ * the protocol's list, the same one a requester seals by.
+ *
+ * `halt`, `resume` and `approvals` mutate. Safe to forward because the
+ * envelope is signed by the agent's OWN identity key — the caller already
+ * holds sovereign authority, so what these add is reach, not privilege.
+ * The relay still never decides: it forwards the envelope verbatim and the
+ * runtime re-verifies fail-closed before acting.
+ */
+const RUNTIME_SIDE_COMMANDS = new Set(AGENT_COMMAND_RUNTIME_VERBS);
 
 /** Informational commands that need no runtime or relay. */
 const INFO_COMMANDS: Record<string, string> = {
@@ -354,6 +354,20 @@ export function registerCommandRoutes(deps: CommandRouteDeps): CommandRoutesHand
 
     const command = body.command;
     const args = typeof body.args === "string" ? body.args : undefined;
+    // Exactly one of `args` / `sealed_args`; the envelope's audience says
+    // which, and the verifier below holds the frame to it.
+    if (body.sealed_args !== undefined && typeof body.sealed_args !== "string") {
+      throw new HTTPException(400, { message: "'sealed_args' must be a string" });
+    }
+    const sealedArgs = body.sealed_args;
+    // `args: null` is absent (the payload normalizes absent args to null),
+    // exactly as the responder reads it; any other `args` beside
+    // `sealed_args` is refused.
+    if (sealedArgs !== undefined && body.args !== undefined && body.args !== null) {
+      throw new HTTPException(400, {
+        message: "A command carries exactly one of 'args' and 'sealed_args'",
+      });
+    }
 
     // --- Signed-request-envelope verification (fail-closed ingress) ---
     // Defense in depth: the relay rejects what it can already see is
@@ -372,13 +386,15 @@ export function registerCommandRoutes(deps: CommandRouteDeps): CommandRoutesHand
     const verdict = await verifyAgentCommandEnvelope({
       envelope: body.envelope,
       command,
-      args,
+      ...(args !== undefined ? { args } : {}),
+      ...(sealedArgs !== undefined ? { sealedArgs } : {}),
       motebitId,
       identityPublicKey: commandKey,
     });
     if (!verdict.ok) {
       throw new HTTPException(401, { message: verdict.reason });
     }
+    const sealed = verdict.sealed === true;
 
     // --- Informational commands (no runtime or relay needed) ---
     if (command in INFO_COMMANDS) {
@@ -404,11 +420,13 @@ export function registerCommandRoutes(deps: CommandRouteDeps): CommandRoutesHand
       }
 
       try {
-        const result = await forwardCommandToAgent(peers, command, args, body.envelope, {
-          owner,
-          motebitId,
-          deadlineMs,
-        });
+        const result = await forwardCommandToAgent(
+          peers,
+          command,
+          sealed ? { sealed_args: sealedArgs } : { args },
+          body.envelope,
+          { owner, motebitId, deadlineMs },
+        );
         return c.json(result);
       } catch (err: unknown) {
         // A typed rejection already says what happened and with what
@@ -620,7 +638,9 @@ function newestVerifiedOf(candidates: ConnectedDevice[], pick: ConnectedDevice):
 async function forwardCommandToAgent(
   peers: ConnectedDevice[],
   command: string,
-  args: string | undefined,
+  // Exactly one, chosen by the envelope's audience: a sealed frame carries
+  // `sealed_args` and no `args`.
+  argument: { args: string | undefined } | { sealed_args: string | undefined },
   // Forwarded VERBATIM — the consuming surface re-verifies fail-closed.
   envelope: unknown,
   // From the route closure: which relay, who the request is for, and this
@@ -628,11 +648,12 @@ async function forwardCommandToAgent(
   target: { owner: object; motebitId: string; deadlineMs: number },
 ): Promise<unknown> {
   const commandId = crypto.randomUUID();
+  const sealed = "sealed_args" in argument;
   const payload = JSON.stringify({
     type: "command_request",
     id: commandId,
     command,
-    args,
+    ...argument,
     envelope,
   });
 
@@ -751,6 +772,23 @@ async function forwardCommandToAgent(
         legacy.length > 1
           ? "More than one connected surface could answer and none announces unattended_runtime, so the relay cannot tell the daemon from a desktop app — update the daemon (npm i -g motebit@latest) and reconnect"
           : "No unattended runtime is connected";
+    }
+
+    // A sealed request goes only to a peer that announced it can open one.
+    // An older responder would refuse it on audience anyway (that is the
+    // safety); this turns a 504 after the deadline into an immediate,
+    // honest "nothing was delivered" (that is the user experience).
+    if (sealed && candidates.length > 0) {
+      const sealedCapable = candidates.filter(
+        (p) => p.capabilities?.includes(AGENT_COMMAND_SEALED_CAPABILITY) === true,
+      );
+      if (sealedCapable.length === 0) {
+        clearTimeout(timer);
+        pendingCommands.delete(commandId);
+        reject(new HTTPException(404, { message: AGENT_COMMAND_REFUSALS.device_needs_update }));
+        return;
+      }
+      candidates = sealedCapable;
     }
 
     if (candidates.length === 0) {

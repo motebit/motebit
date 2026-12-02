@@ -117,6 +117,11 @@ const vc = await issueReputationCredential(
 - **`signAgentCommandEnvelope(opts)`** — Sign a remote command targeting an agent: the agent's own identity signs, audience-bound to `agentCommandAudience(motebitId)` (`agent-command/{motebit_id}`), digest-bound to `agentCommandPayload(command, args)`.
 - **`verifyAgentCommandEnvelope(opts)`** — Fail-closed verification consumers run before executing a relay-forwarded `command_request`; returns an `AgentCommandVerdict` with an honest rejection reason (missing envelope, foreign identity, bad signature, stale timestamp, audience mismatch, payload tamper).
 - **`agentCommandAudience(motebitId)`** / **`agentCommandPayload(command, args?)`** — the shared audience + canonical-payload convention both sides bind to.
+- **Sealed agent commands** (`spec/signed-request-envelope-v1.md` §11) — a runtime verb's arguments and answer travel as AES-GCM ciphertext the relay cannot read. `signAgentCommandEnvelope({ sealedArgs, nonce, … })` signs the sealed shape; `verifyAgentCommandEnvelope({ sealedArgs, … })` accepts either shape, the envelope's audience choosing, and answers `{ ok: true, sealed: true }` for a sealed one.
+  - **`agentCommandSealedAudience(motebitId)`** (`agent-command-sealed/{motebit_id}`) / **`agentCommandSealedPayload(command, sealed_args)`** — the sealed audience and payload. A verifier that predates sealing rejects a sealed envelope on audience.
+  - **`agentCommandRequestAad(opts)`** / **`agentCommandResponseAad(opts)`** — the AAD both ends bind the ciphertext to: `JCS({v, motebit_id, verb, direction, envelope_nonce})`, the response adding the request signature's SHA-256.
+  - **`AGENT_COMMAND_REFUSALS`**, **`agentCommandRefusal(code)`**, **`readAgentCommandRefusal(result)`** — the closed, content-free set of plaintext refusals a runtime may send for a runtime verb, and the reader a requester shows them through.
+  - **`AGENT_COMMAND_RUNTIME_VERBS`** — the verbs a requester seals; **`AGENT_COMMAND_SEALED_CAPABILITY`** (`sealed_commands`) — what a responder announces so the relay routes sealed requests to it.
 
 ### Federation Signed Messages (`relay-federation@1.5` §3.5)
 

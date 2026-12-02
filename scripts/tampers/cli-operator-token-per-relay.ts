@@ -763,12 +763,6 @@ const TAMPERS: TamperEntry[] = [
     RUN_SOCKET_OWN_READ,
   ),
   row(
-    "motebit run's socket reads the token itself (the key does not open)",
-    DAEMONS,
-    leak("daemon", "run WebSocket first frame (wrong passphrase)", "flag"),
-    RUN_SOCKET_OWN_READ,
-  ),
-  row(
     "motebit run's task-receipt POST reads the token itself",
     DAEMONS,
     leak("daemon", "run task-receipt POST", "flag"),

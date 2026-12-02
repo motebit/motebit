@@ -28,11 +28,14 @@
 import type { MotebitRuntime } from "@motebit/runtime";
 import type { TokenAudience } from "@motebit/sdk";
 import {
-  executeRemoteCommand,
   cmdSelfTest,
   getOrPinRelayKey,
   sameRelay,
-  verifyAgentCommandEnvelope,
+  answerAgentCommandFrame,
+  CommandReplayGuard,
+  deriveCommandFrameKey,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  type AgentCommandFrame,
   servedToolNames,
   TaskClaimCoordinator,
 } from "@motebit/runtime";
@@ -90,6 +93,17 @@ export interface SyncControllerDeps {
 }
 
 export class SyncController {
+  /**
+   * Remote commands are single-use on this surface: the replay guard
+   * every responder must hand `answerAgentCommandFrame`, keyed on the
+   * verified envelope's signature (a sealed envelope carries a fresh signed
+   * nonce, so each request's signature is unique). In memory, kept for twice
+   * the verifier's 300 s freshness window. Stated gap: a restart forgets
+   * it, so an envelope this process accepted can be replayed to it once
+   * after a restart while still fresh; the CLI's guard is durable and
+   * shared by `motebit run` and `motebit serve`, this one is not.
+   */
+  private readonly commandReplay = new CommandReplayGuard();
   private _syncStatusCallback: ((event: SyncStatusEvent) => void) | null = null;
   private _lastSyncStatus: SyncStatusEvent = {
     status: "disconnected",
@@ -370,6 +384,8 @@ export class SyncController {
       DeviceCapability.FileSystem,
       DeviceCapability.Keyring,
       DeviceCapability.Background,
+      // Answers sealed commands (spec/signed-request-envelope-v1.md §11).
+      AGENT_COMMAND_SEALED_CAPABILITY,
     ];
 
     const onCatchUp = (pulled: number): void => {
@@ -505,49 +521,23 @@ export class SyncController {
         // Fail-closed remote ingress: only a signed-request-envelope@1.0
         // from this agent's own identity executes (daemon-desktop
         // unification, increment 4).
-        const cmdMsg = msg as unknown as {
-          id: string;
-          command: string;
-          args?: string;
-          envelope?: unknown;
-        };
+        const cmdMsg = msg as unknown as AgentCommandFrame;
         void (async () => {
-          try {
-            const verdict = await verifyAgentCommandEnvelope({
-              envelope: cmdMsg.envelope,
-              command: cmdMsg.command,
-              args: cmdMsg.args,
-              motebitId: this.deps.getMotebitId(),
-              identityPublicKey: keypair.publicKey,
-            });
-            if (!verdict.ok) {
-              this._wsAdapter?.sendRaw(
-                JSON.stringify({
-                  type: "command_response",
-                  id: cmdMsg.id,
-                  result: { summary: verdict.reason },
-                }),
-              );
-              return;
-            }
-            // The one door for a relay frame: it records the origin and
-            // closes the return view's membrane, neither of which a
-            // caller has to remember.
-            const result = await executeRemoteCommand(rt, cmdMsg.command, cmdMsg.args);
-            this._wsAdapter?.sendRaw(
-              JSON.stringify({ type: "command_response", id: cmdMsg.id, result }),
-            );
-          } catch (err: unknown) {
-            this._wsAdapter?.sendRaw(
-              JSON.stringify({
-                type: "command_response",
-                id: cmdMsg.id,
-                result: {
-                  summary: `Error: ${err instanceof Error ? err.message : String(err)}`,
-                },
-              }),
-            );
-          }
+          // The one answer every responder gives (`answerAgentCommandFrame`):
+          // verify, refuse the plaintext shape, open `sealed_args`, execute
+          // through the remote door, and seal the whole answer — error text
+          // included — so nothing crosses the relay readable
+          // (spec/signed-request-envelope-v1.md §11).
+          const result = await answerAgentCommandFrame(cmdMsg, {
+            runtime: rt,
+            motebitId: this.deps.getMotebitId(),
+            identityPublicKey: keypair.publicKey,
+            checkReplay: (sig) => this.commandReplay.check(sig),
+            commandKey: () => deriveCommandFrameKey(servingPrivKey),
+          });
+          this._wsAdapter?.sendRaw(
+            JSON.stringify({ type: "command_response", id: cmdMsg.id, result }),
+          );
         })();
         return;
       }

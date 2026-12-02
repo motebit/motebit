@@ -13,17 +13,19 @@
  * `run` daemon held the identity key and still pushed events and plans in
  * plaintext, because the key that would have encrypted them was a separate
  * argument nobody supplied. Without an identity key (it did not decrypt)
- * there is nothing to encrypt with, and the transports stay raw — the one
- * raw-by-design case, reported through `e2e: false`.
+ * there is nothing to encrypt with, and nothing is built: this returns
+ * `null`, the caller prints `SYNC_PAUSED_LINE` and runs offline. It used
+ * to sync raw — the keyless CLI's events and plans reached the relay in
+ * plaintext.
  */
 import { deriveSyncEncryptionKey } from "@motebit/encryption";
-import {
-  EncryptedPlanSyncAdapter,
-  HttpPlanSyncAdapter,
-  PlanSyncEngine,
-} from "@motebit/sync-engine";
+import { PlanSyncEngine } from "@motebit/sync-engine";
 import type { PlanSyncStoreAdapter } from "@motebit/sync-engine";
-import { createRelayEventTransport, type RelayEventTransport } from "./relay-sync-socket.js";
+import {
+  createPlanSyncRemote,
+  createRelayEventTransport,
+  type RelayEventTransport,
+} from "./relay-sync-socket.js";
 
 export interface DaemonRelaySyncOptions {
   syncUrl: string;
@@ -43,9 +45,11 @@ export interface DaemonRelaySyncOptions {
 export interface DaemonRelaySync {
   /** The event transport: `remote` is the sync remote and the socket's catch-up source. */
   transport: RelayEventTransport;
-  /** Whether events and plans leave this process encrypted. */
-  e2e: boolean;
-  /** A plan sync engine over `store`, encrypted exactly when events are. Not started. */
+  /** The sync encryption key the transports were built with — the socket's too. */
+  encKey: Uint8Array;
+  /** Always true: there is no raw path. */
+  e2e: true;
+  /** An encrypted plan sync engine over `store`. Not started. */
   planSync(store: PlanSyncStoreAdapter): PlanSyncEngine;
 }
 
@@ -55,7 +59,7 @@ function usableKey(key: Uint8Array | undefined): key is Uint8Array {
 
 export async function createDaemonRelaySync(
   opts: DaemonRelaySyncOptions,
-): Promise<DaemonRelaySync> {
+): Promise<DaemonRelaySync | null> {
   const identityKey = opts.privateKey();
   const encKey = usableKey(identityKey) ? await deriveSyncEncryptionKey(identityKey) : undefined;
   const transport = createRelayEventTransport({
@@ -65,22 +69,23 @@ export async function createDaemonRelaySync(
     privateKey: opts.privateKey,
     ...(opts.configuredToken != null ? { configuredToken: opts.configuredToken } : {}),
     ...(opts.onMintError ? { onMintError: opts.onMintError } : {}),
-    ...(encKey ? { encKey } : {}),
+    encKey,
   });
+  if (transport == null || encKey == null) return null;
   return {
     transport,
-    e2e: transport.e2e,
+    encKey,
+    e2e: true,
     planSync(store: PlanSyncStoreAdapter): PlanSyncEngine {
       const engine = new PlanSyncEngine(store, opts.motebitId);
       // The plan poll resolves its credential per request (#927).
-      const http = new HttpPlanSyncAdapter({
-        baseUrl: opts.syncUrl,
+      const remote = createPlanSyncRemote({
+        syncUrl: opts.syncUrl,
         motebitId: opts.motebitId,
         credentialSource: transport.credentials,
+        encKey,
       });
-      engine.connectRemote(
-        encKey ? new EncryptedPlanSyncAdapter({ inner: http, key: encKey }) : http,
-      );
+      if (remote) engine.connectRemote(remote);
       return engine;
     },
   };

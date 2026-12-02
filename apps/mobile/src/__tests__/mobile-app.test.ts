@@ -120,26 +120,34 @@ vi.mock("expo-three", () => ({
 // @motebit/crypto
 // `vi.mock` is hoisted above module scope, so the spy is created inside
 // the factory and read back through the mocked module in the tests.
-vi.mock("@motebit/encryption", () => ({
-  mintAudienceToken: vi.fn(function () {
-    return Promise.resolve({ token: "mock-signed-token", payload: {} });
-  }),
-  secureErase: vi.fn(),
-  bytesToHex: (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join(""),
-  // Shape-faithful stub: the envelope's real signing is covered by the
-  // crypto package's own round-trip test and by relay-client's, which
-  // verifies a minted envelope against the runtime's verifier. What this
-  // suite asserts is that the phone SENDS one, bound to this identity.
-  signAgentCommandEnvelope: vi.fn((opts: { command: string; args?: string; motebitId: string }) =>
-    Promise.resolve({
-      motebit_id: opts.motebitId,
-      ts: Date.now(),
-      aud: `agent-command/${opts.motebitId}`,
-      payload_digest: `digest-of:${opts.command}:${opts.args ?? ""}`,
-      signature: "mock-signature",
+vi.mock("@motebit/encryption", async () => {
+  // The seal is real: what this suite asserts about remote commands is
+  // that the phone SEALS a runtime verb and shows only an answer that opens
+  // for its request (spec/signed-request-envelope-v1.md §11).
+  const actual = await vi.importActual<typeof import("@motebit/encryption")>("@motebit/encryption");
+  return {
+    prepareAgentCommandRequest: actual.prepareAgentCommandRequest,
+    hexToBytes: actual.hexToBytes,
+    mintAudienceToken: vi.fn(function () {
+      return Promise.resolve({ token: "mock-signed-token", payload: {} });
     }),
-  ),
-}));
+    secureErase: vi.fn(),
+    bytesToHex: (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join(""),
+    // Shape-faithful stub: the envelope's real signing is covered by the
+    // crypto package's own round-trip test and by relay-client's, which
+    // verifies a minted envelope against the runtime's verifier. What this
+    // suite asserts is that the phone SENDS one, bound to this identity.
+    signAgentCommandEnvelope: vi.fn((opts: { command: string; args?: string; motebitId: string }) =>
+      Promise.resolve({
+        motebit_id: opts.motebitId,
+        ts: Date.now(),
+        aud: `agent-command/${opts.motebitId}`,
+        payload_digest: `digest-of:${opts.command}:${opts.args ?? ""}`,
+        signature: "mock-signature",
+      }),
+    ),
+  };
+});
 
 // @motebit/core-identity
 vi.mock("@motebit/core-identity", () => ({
@@ -794,6 +802,8 @@ describe("MobileApp.sendRemoteCommand", () => {
   let app: MobileApp;
   let realFetch: typeof globalThis.fetch;
 
+  let identityPrivateKey: Uint8Array;
+
   beforeEach(async () => {
     secureStoreData.clear();
     asyncStoreData.clear();
@@ -801,7 +811,42 @@ describe("MobileApp.sendRemoteCommand", () => {
     app = new MobileApp();
     await app.bootstrap();
     await app.setSyncUrl("https://relay.example");
+    // A real identity key in the keyring: the seal is real.
+    const real = await vi.importActual<typeof import("@motebit/encryption")>("@motebit/encryption");
+    const kp = await real.generateKeypair();
+    identityPrivateKey = kp.privateKey;
+    for (const [k, v] of secureStoreData) {
+      if (v === "cd".repeat(64)) secureStoreData.set(k, real.bytesToHex(kp.privateKey));
+    }
   });
+
+  /** The relay + runtime answering a sealed request with a sealed `answer`. */
+  function stubSealedRuntime(answer: unknown) {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      const real =
+        await vi.importActual<typeof import("@motebit/encryption")>("@motebit/encryption");
+      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<
+        string,
+        unknown
+      >;
+      const env = body.envelope as { nonce: string; signature: string };
+      const sealed = await real.sealAgentCommandResult({
+        key: real.deriveCommandFrameKey(identityPrivateKey),
+        motebitId: app.motebitId,
+        command: body.command as string,
+        nonce: env.nonce,
+        requestSignature: env.signature,
+        result: answer,
+      });
+      return new Response(JSON.stringify(sealed), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+    return calls;
+  }
 
   afterEach(() => {
     globalThis.fetch = realFetch;
@@ -822,36 +867,42 @@ describe("MobileApp.sendRemoteCommand", () => {
     return calls;
   }
 
-  it("posts a signed envelope with the command to the runtime's command route", async () => {
-    const calls = stubFetch(200, { summary: "Stopped all unattended execution." });
-    const result = await app.sendRemoteCommand("halt", "going out");
+  it("posts a SEALED envelope with the command to the runtime's command route, and opens the answer", async () => {
+    const calls = stubSealedRuntime({ summary: "Stopped all unattended execution." });
+    const result = await app.sendRemoteCommand("halt", "Medical: SENTINEL");
 
     expect(result.summary).toBe("Stopped all unattended execution.");
     expect(calls[0]!.url).toContain(`/api/v1/agents/${app.motebitId}/command`);
-    const body = JSON.parse(
-      typeof calls[0]!.init?.body === "string" ? calls[0]!.init.body : "{}",
-    ) as Record<string, unknown>;
+    const raw = typeof calls[0]!.init?.body === "string" ? calls[0]!.init.body : "{}";
+    const body = JSON.parse(raw) as Record<string, unknown>;
     expect(body.command).toBe("halt");
-    expect(body.args).toBe("going out");
+    // The argument crosses the relay only as ciphertext.
+    expect("args" in body).toBe(false);
+    expect(typeof body.sealed_args).toBe("string");
+    expect(raw).not.toContain("SENTINEL");
     // The envelope is the authorization — never absent, never unsigned.
     const envelope = body.envelope as Record<string, unknown>;
     expect(typeof envelope.signature).toBe("string");
     expect(envelope.motebit_id).toBe(app.motebitId);
+    expect(envelope.aud).toBe(`agent-command-sealed/${app.motebitId}`);
   });
 
-  it("omits empty args rather than signing over an empty string", async () => {
-    const calls = stubFetch(200, { summary: "ok" });
-    await app.sendRemoteCommand("halt-status");
-    const body = JSON.parse(
-      typeof calls[0]!.init?.body === "string" ? calls[0]!.init.body : "{}",
-    ) as Record<string, unknown>;
-    expect("args" in body).toBe(false);
+  it("an expected-sealed verb answered in plaintext is an error, never a result", async () => {
+    stubFetch(200, { summary: "Stopped. (a relay could have written this)" });
+    await expect(app.sendRemoteCommand("halt")).rejects.toThrow(/sealed/);
+  });
+
+  it("a closed refusal is shown as the refusal, in the phone's own words", async () => {
+    stubFetch(200, { refused: "requires_sealed", summary: "anything" });
+    await expect(app.sendRemoteCommand("halt")).rejects.toThrow(
+      "this device requires sealed commands; update the requesting client",
+    );
   });
 
   it("mints the audience the route requires — `sync` is rejected by exact-match verification", async () => {
     const { mintAudienceToken } = await import("@motebit/encryption");
     const spy = vi.mocked(mintAudienceToken);
-    const calls = stubFetch(200, { summary: "ok" });
+    const calls = stubSealedRuntime({ summary: "ok" });
     spy.mockClear();
     await app.sendRemoteCommand("halt");
     expect(new Headers(calls[0]!.init?.headers).get("Authorization")).toMatch(/^Bearer /);

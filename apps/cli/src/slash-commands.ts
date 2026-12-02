@@ -58,16 +58,13 @@ import {
   SqlitePlanSyncStoreAdapter,
   syncFailureLine,
 } from "./runtime-factory.js";
-import {
-  sanitizeRelayText,
-  ConversationSyncEngine,
-  HttpConversationSyncAdapter,
-  EncryptedConversationSyncAdapter,
-  EncryptedPlanSyncAdapter,
-  PlanSyncEngine,
-  HttpPlanSyncAdapter,
-} from "@motebit/sync-engine";
+import { sanitizeRelayText, ConversationSyncEngine, PlanSyncEngine } from "@motebit/sync-engine";
 import { deriveSyncEncryptionKey } from "@motebit/encryption";
+import {
+  createConversationSyncRemote,
+  createPlanSyncRemote,
+  SYNC_PAUSED_LINE,
+} from "./relay-sync-socket.js";
 import { parseInterval } from "./intervals.js";
 import { handleInvokeCommand, handleReceiptCommand } from "./commands/invoke.js";
 import type { VoiceController } from "./voice.js";
@@ -864,6 +861,13 @@ export async function handleSlashCommand(
         console.log(SYNC_OFF_LINE);
         break;
       }
+      // A REPL with no identity key has no sync key ⇒ nothing to encrypt
+      // with: nothing is sent. This door used to push conversations and
+      // plans raw.
+      if (repl != null && !repl.privateKeyBytes) {
+        console.log(SYNC_PAUSED_LINE);
+        break;
+      }
       try {
         console.log("Syncing events...");
         const result = await runtime.sync.sync();
@@ -881,7 +885,7 @@ export async function handleSlashCommand(
       }
 
       // Conversation sync
-      if (repl) {
+      if (repl?.privateKeyBytes) {
         const syncUrl = getRelaySyncUrl(config, fullConfig);
         if (syncUrl != null && syncUrl !== "") {
           try {
@@ -891,20 +895,16 @@ export async function handleSlashCommand(
             );
             const convSyncEngine = new ConversationSyncEngine(convStoreAdapter, repl.motebitId);
             const relayCredential = await getRelayToken(config, repl, syncUrl, "sync");
-            const httpConvAdapter = new HttpConversationSyncAdapter({
-              baseUrl: syncUrl,
+            // Encrypted, from the keyed factory — the relay stores opaque
+            // ciphertext. The key was checked above.
+            const encKey = await deriveSyncEncryptionKey(repl.privateKeyBytes);
+            const convRemote = createConversationSyncRemote({
+              syncUrl,
               motebitId: repl.motebitId,
-              authToken: relayCredential,
+              ...(relayCredential != null ? { authToken: relayCredential } : {}),
+              encKey,
             });
-            // Encrypt conversations — relay stores opaque ciphertext
-            const encKey = repl.privateKeyBytes
-              ? await deriveSyncEncryptionKey(repl.privateKeyBytes)
-              : null;
-            convSyncEngine.connectRemote(
-              encKey
-                ? new EncryptedConversationSyncAdapter({ inner: httpConvAdapter, key: encKey })
-                : httpConvAdapter,
-            );
+            if (convRemote) convSyncEngine.connectRemote(convRemote);
             const convResult = await convSyncEngine.sync();
             console.log(
               `  Conversations — pushed: ${convResult.conversations_pushed}, pulled: ${convResult.conversations_pulled}`,
@@ -921,16 +921,13 @@ export async function handleSlashCommand(
             const planSyncEngine = new PlanSyncEngine(planSyncAdapter, repl.motebitId);
             // Encrypted like the conversations above: the plan push was the
             // one door of `/sync` that sent plaintext while the key was held (#928).
-            const httpPlanAdapter = new HttpPlanSyncAdapter({
-              baseUrl: syncUrl,
+            const planRemote = createPlanSyncRemote({
+              syncUrl,
               motebitId: repl.motebitId,
-              authToken: relayCredential,
+              ...(relayCredential != null ? { authToken: relayCredential } : {}),
+              encKey,
             });
-            planSyncEngine.connectRemote(
-              encKey
-                ? new EncryptedPlanSyncAdapter({ inner: httpPlanAdapter, key: encKey })
-                : httpPlanAdapter,
-            );
+            if (planRemote) planSyncEngine.connectRemote(planRemote);
             const planResult = await planSyncEngine.sync();
             console.log(
               `  Plans — pushed: ${planResult.plans_pushed}, pulled: ${planResult.plans_pulled}`,

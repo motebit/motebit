@@ -89,7 +89,7 @@ import { CONFIG_DIR, loadFullConfig } from "./config.js";
 import { mkdirOwnerOnly } from "./durable-file.js";
 import { resolveRelayUrl } from "./subcommands/_helpers.js";
 import { ALL_OPERATOR_TOKEN_SOURCES, operatorTokenFor } from "./relay-operator-token.js";
-import { createRelayEventTransport } from "./relay-sync-socket.js";
+import { createRelayEventTransport, SYNC_PAUSED_LINE } from "./relay-sync-socket.js";
 import { cliRuntimeConfig } from "./sync-configured.js";
 import { signedBootstrapBody } from "./relay-registration.js";
 
@@ -867,8 +867,9 @@ export async function createRuntime(
     // (`relay-operator-token.ts`). It travels with the URL it is bound to.
     const operator = operatorTokenFor(syncUrl, ALL_OPERATOR_TOKEN_SOURCES, config);
 
-    // E2E with the sync key (#928); raw only when there is no key to encrypt with.
-    const { remote: remoteStore } = createReplEventRemote({
+    // E2E with the sync key (#928). No key ⇒ no remote: the session runs on
+    // its local event store, and says sync is paused.
+    const replRemote = createReplEventRemote({
       ...(operator !== undefined
         ? { syncUrl: operator.relayUrl, operatorToken: operator.token }
         : { syncUrl, operatorToken: undefined }),
@@ -876,8 +877,12 @@ export async function createRuntime(
       encKey,
       ...(device ? { deviceId: device.deviceId, privateKey: device.privateKey } : {}),
     });
-    runtime.connectSync(remoteStore);
-    console.log(dim(`Sync: ${syncUrl}${encKey ? " (encrypted)" : ""}`));
+    if (replRemote != null) {
+      runtime.connectSync(replRemote.remote);
+      console.log(dim(`Sync: ${syncUrl} (encrypted)`));
+    } else {
+      console.log(dim(SYNC_PAUSED_LINE));
+    }
 
     // Hardware-attestation peer flow — production wiring. Without these
     // two setters the runtime hook in `bumpTrustFromReceipt` is dormant
@@ -960,10 +965,10 @@ export interface ReplDeviceCredentials {
  * token minted from the identity key. The REPL used to present only the
  * configured token; without one every push went unauthenticated, the relay's
  * device auth refused it, the push cursor never moved and compaction never
- * ran again (#962). With the sync key held the transport is E2E-only — a
- * payload that skipped the encrypting wrapper is refused, never pushed in
- * plaintext. Without it (the identity key did not decrypt) the REPL syncs
- * raw: the one raw-by-design push path. Exported for its test.
+ * ran again (#962). The transport is E2E-only — a payload that skipped the
+ * encrypting wrapper is refused, never pushed in plaintext. Without the
+ * sync key (the identity key did not decrypt) there is no remote: `null`.
+ * It used to sync raw. Exported for its test.
  */
 export function createReplEventRemote(opts: {
   syncUrl: string;
@@ -974,7 +979,7 @@ export function createReplEventRemote(opts: {
   /** No device id or key ⇒ only the configured token (if any) is presented. */
   deviceId?: string | undefined;
   privateKey?: () => Uint8Array | undefined;
-}): { remote: EventStoreAdapter; transport: HttpEventStoreAdapter } {
+}): { remote: EventStoreAdapter; transport: HttpEventStoreAdapter } | null {
   const t = createRelayEventTransport({
     syncUrl: opts.syncUrl,
     motebitId: opts.motebitId,
@@ -983,8 +988,9 @@ export function createReplEventRemote(opts: {
     ...(opts.operatorToken != null && opts.operatorToken !== ""
       ? { configuredToken: opts.operatorToken }
       : {}),
-    ...(opts.encKey ? { encKey: opts.encKey } : {}),
+    encKey: opts.encKey,
   });
+  if (t == null) return null;
   return { remote: t.remote, transport: t.http };
 }
 

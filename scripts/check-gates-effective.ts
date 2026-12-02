@@ -3056,6 +3056,21 @@ export async function probeFetch(): Promise<unknown> {
       ),
   },
   {
+    script: "check-cli-keyed-sync",
+    proves:
+      "flags a raw relay sync transport built in the CLI outside the keyed factory — the 2026-11-30 class where a keyless CLI synced events, plans and conversations to the relay in plaintext through bare adapters. Drops a fixture under apps/cli/src that constructs a raw `WebSocketEventStoreAdapter`; the gate names it as outside the keyed factory.",
+    perturb: () =>
+      writeFixture(
+        `apps/cli/src/${PROBE_PREFIX}raw_socket.ts`,
+        [
+          "// Probe fixture — a relay socket built with no sync key.",
+          'import { WebSocketEventStoreAdapter } from "@motebit/sync-engine";',
+          'export const raw = new WebSocketEventStoreAdapter({ url: "ws://x", motebitId: "m" });',
+          "",
+        ].join("\n"),
+      ),
+  },
+  {
     script: "check-goal-artifact-signing",
     proves:
       "flags a per-surface goal-runner that has stopped calling `runtime.signGoalArtifact` — the silent regression that would let goal-fire artifacts persist without a signed `ContentArtifactManifest` envelope. The drift class: a refactor that renames or removes the signing call on one surface (`apps/web/src/goal-scheduler.ts`, `apps/desktop/src/goal-scheduler.ts`, or `apps/mobile/src/goal-scheduler.ts`) passes typecheck because `signGoalArtifact` is optional from the runtime's perspective; the gate is the only catch. Probe rewrites `signGoalArtifact(` to `signGoalArtifactDisabled(` on the web surface; the gate's identifier scan must surface the missing-call violation.",

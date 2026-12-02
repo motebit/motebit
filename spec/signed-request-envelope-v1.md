@@ -118,9 +118,10 @@ The host part is a stable **service identifier**, not the transport host. A serv
 
 #### Registered audience conventions
 
-| Audience                     | Consumer                                                                                                      | Semantics                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent-command/{motebit_id}` | Remote `command_request` ingress (relay `POST /api/v1/agents/{motebit_id}/command` + every receiving surface) | A remote command targeting one agent, signed by the agent's **own** identity (v1: only the owning identity may command its agent). Payload is `{ command, args }` with absent `args` normalized to `null`. The relay verifies at ingress as defense in depth and forwards the envelope verbatim; the receiving surface's verification is authoritative. Reference helpers: `signAgentCommandEnvelope` / `verifyAgentCommandEnvelope` in `@motebit/crypto`. |
+| Audience                            | Consumer                                                                                                      | Semantics                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent-command/{motebit_id}`        | Remote `command_request` ingress (relay `POST /api/v1/agents/{motebit_id}/command` + every receiving surface) | A remote command targeting one agent, signed by the agent's **own** identity (v1: only the owning identity may command its agent). Payload is `{ command, args }` with absent `args` normalized to `null`. The relay verifies at ingress as defense in depth and forwards the envelope verbatim; the receiving surface's verification is authoritative. Reference helpers: `signAgentCommandEnvelope` / `verifyAgentCommandEnvelope` in `@motebit/crypto`. |
+| `agent-command-sealed/{motebit_id}` | The same ingress, for a command whose arguments and answer are sealed (§11)                                   | Payload is `{ command, sealed_args }`; `nonce` is required. A verifier that predates §11 rejects it on audience.                                                                                                                                                                                                                                                                                                                                           |
 
 ---
 
@@ -183,3 +184,57 @@ An implementation conforms to this specification if:
 4. Verification performs Steps 1–5 in order, fail-closed; freshness (Step 2) is enabled by default and a live request-auth verifier MUST NOT skip it (§4).
 5. Audience comparison is exact-match (§5).
 6. Replay-once semantics, where offered, honor `nonce` dedup within the freshness window (§6).
+7. An implementation that sends or answers sealed agent commands follows §11.
+
+---
+
+## 11. Sealed agent commands
+
+A remote command for a runtime verb carries its arguments, and receives its answer, as AES-256-GCM ciphertext the relay forwards and cannot read. The relay still sees the verb, the timing and the sizes.
+
+### 11.1 — Audience and payload
+
+A sealed command is signed with `aud = "agent-command-sealed/{motebit_id}"` over the payload `{ command, sealed_args }`. The envelope's `nonce` (§6) is REQUIRED: it is what §11.3 binds the ciphertext to.
+
+The audience, not a payload flag, carries the shape. A verifier that predates sealing matches `agent-command/{motebit_id}` exactly, so it rejects a sealed envelope on audience instead of executing the verb with ciphertext as its argument.
+
+A frame carries **exactly one** of `args` and `sealed_args`, and it is the one the envelope's audience names. A relay and a responder MUST reject a frame carrying both, or carrying the one its audience does not call for. A responder executes only the decrypted `sealed_args`.
+
+### 11.2 — Key
+
+`commandKey = HKDF-SHA256(identity private key, salt = ∅, info = "motebit:command-frame:v1", L = 32)`. The signer of a v1 agent command is the target identity (§5), so every requester can derive it; it is domain-separated from the sync key (`info = "motebit-sync-encryption-v1"`).
+
+### 11.3 — Additional authenticated data
+
+- Request (`sealed_args`): `JCS({ "v": 1, "motebit_id", "verb", "direction": "req", "envelope_nonce" })`. The envelope signature covers the ciphertext, so it cannot be in the ciphertext's own AAD.
+- Response (`result.sealed`): `JCS({ "v": 1, "motebit_id", "verb", "direction": "resp", "envelope_nonce", "request_envelope_sig_digest" })`, where `request_envelope_sig_digest` is the lowercase hex SHA-256 of the UTF-8 bytes of the request envelope's `signature`.
+
+`verb` is the envelope's `command`. Neither AAD uses the relay-minted frame id, which is never returned to the requester. A ciphertext whose nonce, request signature, verb or direction differs MUST NOT open.
+
+### 11.4 — Wire form
+
+A sealed value is `base64url(nonce ‖ ciphertext ‖ tag)` with a 12-byte GCM nonce and a 16-byte tag. Request plaintext: UTF-8 `JCS({ "args": string | null })`. Response plaintext: UTF-8 JSON of the runtime's answer.
+
+The answer travels **nested** as `command_response.result = { "sealed": "<value>" }`. A relay passes `result` through unchanged, so the HTTP body a requester receives is `{ "sealed": "<value>" }`.
+
+### 11.5 — Relay
+
+The relay verifies the payload digest over `{ command, sealed_args }` and forwards `sealed_args` in the frame, never `args` beside it. A responder that answers sealed commands announces the capability `sealed_commands` when it connects; the relay routes a sealed request only to such a peer and otherwise answers 404 with "device needs update" — nothing was delivered, so nothing was stopped or decided. This routing is for the person waiting; the audience rule in §11.1 is what holds when a relay misroutes.
+
+### 11.6 — Plaintext answers: a closed set
+
+Runtime verbs are `state`, `model`, `tools`, `memories`, `graph`, `curious`, `forget`, `audit`, `gradient`, `reflect`, `summarize`, `approvals`, `conversations`, `runs`, `halt`, `resume`, `halt-status`. A requester seals exactly these; every other verb is answered by the relay itself in plaintext (its informational verbs, `balance`, `deposits`, `discover`, `proposals`, `mcp`).
+
+Everything a runtime returns for a runtime verb is inside `result.sealed`, error text included. The only plaintext a runtime may send is one refusal from this closed, content-free set, as `{ "refused": <code>, "summary": <fixed text> }`:
+
+| Code                  | Meaning                                                                                                                                        |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `envelope_invalid`    | The envelope did not verify, the frame's shape did not match its audience, or `sealed_args` did not open.                                      |
+| `replay`              | The envelope was already accepted on this machine.                                                                                             |
+| `no_key`              | The responder holds no key to verify the envelope or to open the command.                                                                      |
+| `requires_sealed`     | A runtime verb arrived in the plaintext shape: "this device requires sealed commands; update the requesting client". The verb is not executed. |
+| `device_needs_update` | (Relay, as a 404.) No connected runtime answers sealed commands.                                                                               |
+
+A refusal carries no text from the failure that caused it (a replay-store error, an exception message). A requester that receives a plaintext answer to a sealed request shows it only as the refusal it names, in the requester's own words, and treats any other plaintext answer as an error.
+
+Reference: `agentCommandSealedAudience`, `agentCommandRequestAad`, `agentCommandResponseAad`, `AGENT_COMMAND_REFUSALS` in `@motebit/crypto`; `deriveCommandFrameKey`, `encryptWithAad` / `decryptWithAad`, `prepareAgentCommandRequest` in `@motebit/encryption`; `answerAgentCommandFrame` in `@motebit/runtime`.

@@ -26,10 +26,13 @@
 
 import type { MotebitRuntime, StorageAdapters, PlanStepTransport } from "@motebit/runtime";
 import {
-  executeRemoteCommand,
   cmdSelfTest,
   sameRelay,
-  verifyAgentCommandEnvelope,
+  answerAgentCommandFrame,
+  CommandReplayGuard,
+  deriveCommandFrameKey,
+  AGENT_COMMAND_SEALED_CAPABILITY,
+  type AgentCommandFrame,
 } from "@motebit/runtime";
 import { DeviceCapability } from "@motebit/sdk";
 import type { TokenAudience } from "@motebit/sdk";
@@ -99,6 +102,17 @@ export interface SpatialSyncControllerDeps {
 }
 
 export class SpatialSyncController {
+  /**
+   * Remote commands are single-use on this surface: the replay guard
+   * every responder must hand `answerAgentCommandFrame`, keyed on the
+   * verified envelope's signature (a sealed envelope carries a fresh signed
+   * nonce, so each request's signature is unique). In memory, kept for twice
+   * the verifier's 300 s freshness window. Stated gap: a restart forgets
+   * it, so an envelope this process accepted can be replayed to it once
+   * after a restart while still fresh; the CLI's guard is durable and
+   * shared by `motebit run` and `motebit serve`, this one is not.
+   */
+  private readonly commandReplay = new CommandReplayGuard();
   private _syncStatus: InternalSyncStatus = "disconnected";
   private _syncStatusListeners = new Set<(status: string) => void>();
 
@@ -346,7 +360,7 @@ export class SpatialSyncController {
           url: wsUrl,
           motebitId,
           authToken,
-          capabilities: [DeviceCapability.HttpMcp],
+          capabilities: [DeviceCapability.HttpMcp, AGENT_COMMAND_SEALED_CAPABILITY],
           httpFallback: encryptedHttp,
           localStore: localEventStore ?? undefined,
           onCatchUpError,
@@ -403,53 +417,25 @@ export class SpatialSyncController {
           // Fail-closed remote ingress: only a signed-request-envelope@1.0
           // from this agent's own identity executes (daemon-desktop
           // unification, increment 4).
-          const cmdMsg = msg as unknown as {
-            id: string;
-            command: string;
-            args?: string;
-            envelope?: unknown;
-          };
+          const cmdMsg = msg as unknown as AgentCommandFrame;
           void (async () => {
-            try {
-              const verdict = await verifyAgentCommandEnvelope({
-                envelope: cmdMsg.envelope,
-                command: cmdMsg.command,
-                args: cmdMsg.args,
-                motebitId: this.deps.getMotebitId(),
-                identityPublicKey: this.deps.getPublicKey(),
-              });
-              if (!verdict.ok) {
-                currentWs.sendRaw(
-                  JSON.stringify({
-                    type: "command_response",
-                    id: cmdMsg.id,
-                    result: { summary: verdict.reason },
-                  }),
-                );
-                return;
-              }
-              // The one door for a relay frame. The envelope is the
-              // authorization; the origin is recorded, never trusted —
-              // but a command arriving over the wire and answering as
-              // if it were typed here writes a halt record saying the
-              // sovereign stopped their motebit from this machine, and
-              // lets a view that masks for the wire decide it is not on
-              // one.
-              const result = await executeRemoteCommand(rt, cmdMsg.command, cmdMsg.args);
-              currentWs.sendRaw(
-                JSON.stringify({ type: "command_response", id: cmdMsg.id, result }),
-              );
-            } catch (err: unknown) {
-              currentWs.sendRaw(
-                JSON.stringify({
-                  type: "command_response",
-                  id: cmdMsg.id,
-                  result: {
-                    summary: `Error: ${err instanceof Error ? err.message : String(err)}`,
-                  },
-                }),
-              );
-            }
+            // The one answer every responder gives
+            // (`answerAgentCommandFrame`): verify, refuse the plaintext
+            // shape, open `sealed_args`, execute through the remote door
+            // (origin recorded as remote), seal the whole answer
+            // (spec/signed-request-envelope-v1.md §11).
+            const result = await answerAgentCommandFrame(cmdMsg, {
+              runtime: rt,
+              motebitId: this.deps.getMotebitId(),
+              identityPublicKey: this.deps.getPublicKey(),
+              checkReplay: (sig) => this.commandReplay.check(sig),
+              // Read per frame: the key is erased when the relay disconnects.
+              commandKey: () => {
+                const key = this.deps.getPrivKey();
+                return key ? deriveCommandFrameKey(key) : undefined;
+              },
+            });
+            currentWs.sendRaw(JSON.stringify({ type: "command_response", id: cmdMsg.id, result }));
           })();
         };
         let unsubRelayFrame = wsAdapter.onCustomMessage(onRelayFrame);
@@ -550,7 +536,7 @@ export class SpatialSyncController {
                 url: wsUrl,
                 motebitId,
                 authToken: freshToken,
-                capabilities: [DeviceCapability.HttpMcp],
+                capabilities: [DeviceCapability.HttpMcp, AGENT_COMMAND_SEALED_CAPABILITY],
                 httpFallback: encryptedHttp,
                 localStore: localEventStore ?? undefined,
                 onCatchUpError,
