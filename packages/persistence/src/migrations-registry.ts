@@ -14,6 +14,7 @@
  */
 
 import type { Migration } from "@motebit/sqlite-migrations";
+import { DELETED_MEMORY_NODES_DDL } from "@motebit/event-log";
 
 export const PERSISTENCE_MIGRATIONS: readonly Migration[] = [
   {
@@ -776,6 +777,22 @@ export const PERSISTENCE_MIGRATIONS: readonly Migration[] = [
         public_key TEXT,
         recorded_at INTEGER NOT NULL
       )`,
+    ],
+  },
+  {
+    version: 56,
+    description:
+      "deleted_memory_nodes — the tombstone set of deleted memory nodes, keyed (motebit_id, node_id)",
+    statements: [
+      // Written by SqliteEventStore.redactMemoryContent (the signed local
+      // delete, and the relay's deletion propagation); never removed by
+      // compaction or horizon truncation. The event write path looks a
+      // carried node up here (indexed) and stores the event redacted, so a
+      // deleted memory's content cannot re-enter the log after compaction.
+      // Deletes made before this table existed have no row (their content
+      // was never redacted locally either). @motebit/event-log
+      // deleted-memory.ts.
+      DELETED_MEMORY_NODES_DDL,
     ],
   },
 ];

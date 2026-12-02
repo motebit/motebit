@@ -5,7 +5,7 @@
  * memory edges, identities, devices, and audit log.
  */
 
-const DB_VERSION = 10;
+const DB_VERSION = 11;
 
 export function openMotebitDB(dbName = "motebit"): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -193,6 +193,14 @@ export function openMotebitDB(dbName = "motebit"): Promise<IDBDatabase> {
       // the mobile migration.
       if (!db.objectStoreNames.contains("plan_step_relays")) {
         db.createObjectStore("plan_step_relays", { keyPath: "step_id" });
+      }
+      // The tombstone set of deleted memory nodes (v11; @motebit/event-log
+      // deleted-memory.ts): keyed [motebit_id, node_id], written by
+      // IdbEventStore.redactMemoryContent, never removed by compaction. The
+      // event write path looks a carried node up here and stores the event
+      // redacted. Sibling of persistence migration #56.
+      if (!db.objectStoreNames.contains("deleted_memory_nodes")) {
+        db.createObjectStore("deleted_memory_nodes", { keyPath: ["motebit_id", "node_id"] });
       }
     };
 
