@@ -187,6 +187,23 @@ function normalizeDeletionReason(deletedBy: string): DeletionReason {
   }
 }
 
+/**
+ * A memory delete refused because the event store cannot redact the
+ * node's content from its event log (`EventStoreAdapter.redactMemoryContent`
+ * absent). Thrown before anything is written: no `DeleteRequested`, no
+ * certificate, no erase — a signed certificate would claim content gone
+ * that the log still holds.
+ */
+export class MemoryRedactionUnavailableError extends Error {
+  readonly code = "MEMORY_REDACTION_UNAVAILABLE" as const;
+  constructor(readonly nodeId: string) {
+    super(
+      `Memory delete refused: the event store cannot redact memory content (node ${nodeId}); no certificate signed`,
+    );
+    this.name = "MemoryRedactionUnavailableError";
+  }
+}
+
 export class DeleteManager {
   constructor(
     private memoryGraph: MemoryGraph,
@@ -197,23 +214,49 @@ export class DeleteManager {
     private conversationStore: ConversationStoreAdapter | null = null,
   ) {}
 
+  /** Redact `nodeId`'s content from the event log; fail closed when the store cannot. */
+  private async redactEventContent(nodeId: string): Promise<void> {
+    const result = await this.eventStore.redactMemoryEvents(this.motebitId, nodeId);
+    if (!result.supported) throw new MemoryRedactionUnavailableError(nodeId);
+  }
+
   /**
-   * Erase a memory and emit a signed `mutable_pruning` deletion
-   * certificate. Decision 7: the underlying storage operation is
-   * physical erase, not tombstone. Decision 5: the cert is signed by
-   * the subject motebit's identity key.
+   * Delete a memory and emit a signed `mutable_pruning` deletion
+   * certificate. Decision 7: the node is removed through the storage
+   * adapter's erase (a row delete), not a soft tombstone. Decision 5: the
+   * cert is signed by the subject motebit's identity key.
    *
-   * Order: emit `DeleteRequested` (intent) → sign cert (completion
-   * receipt) → erase bytes → audit. The intent event is the user-
-   * facing audit row "I asked"; the cert is the cryptographic receipt
-   * "it was done." Both axes survive memory erasure because they live
-   * in `append_only_horizon` space.
+   * What is claimed is LOGICAL removal: no read through the stores returns
+   * the node or its content. Physical erasure is not claimed — a SQLite file
+   * can keep the old bytes in freed pages and `-wal` copies, and other
+   * backing stores can too (secure erasure is a separate design).
+   *
+   * Order: redact the node's content from the event log (which also puts
+   * the node in the store's tombstone set) → emit `DeleteRequested`
+   * (intent) → sign cert (completion receipt) → erase the node → audit.
+   * The intent event is the user-facing audit row "I asked"; the cert is
+   * the cryptographic receipt "it was done." Both axes survive memory
+   * erasure because they live in `append_only_horizon` space.
+   *
+   * The event log carries the node's content too (`memory_formed.content`,
+   * `memory_consolidated.reason`), so it is logically redacted BEFORE the
+   * cert is signed. The redaction is also the capability probe — an event
+   * store that cannot redact fails the delete closed with
+   * `MemoryRedactionUnavailableError` before anything is written (no
+   * intent, no cert, no erase). From the redaction on, the store's
+   * tombstone set redacts any event carrying this node's content at write
+   * time (a concurrent writer, a sync pull, a replay after compaction).
+   * Not reached: text of the memory in events that do not name the node
+   * (`tool_used.result_summary`, `memory_audit.turn_message`,
+   * `reflection_completed`) — see `MEMORY_CONTENT_EVENT_TYPES`.
    */
   async deleteMemory(nodeId: string, deletedBy: string): Promise<DeletionCertificate> {
     const node = await this.memoryGraph.getNode(nodeId);
     const sensitivity = node?.sensitivity ?? SensitivityLevel.None; // write-tier-gate: exempt tier label on a deletion intent
     const reason = normalizeDeletionReason(deletedBy);
     const deletedAt = Date.now();
+
+    await this.redactEventContent(nodeId);
 
     await this.eventStore.appendWithClock({
       event_id: crypto.randomUUID(),
@@ -238,6 +281,7 @@ export class DeleteManager {
     );
 
     // Erase the memory (row removal, not tombstone) per decision 7.
+    // Logical removal: physical erasure of the store's old bytes is not claimed.
     await this.memoryGraph.deleteMemory(nodeId);
 
     // Audit trail. Events live in append_only_horizon space and survive

@@ -36,6 +36,13 @@ import {
 } from "@motebit/sdk";
 import type { PlanStoreAdapter } from "@motebit/planner";
 import type { EventStoreAdapter, EventFilter } from "@motebit/event-log";
+import {
+  CONTENT_EVENTS_SQL,
+  DELETED_MEMORY_NODES_DDL,
+  DELETED_NODE_INSERT_SQL,
+  redactPayloadForDeletedNode,
+  storedPayloadSql,
+} from "@motebit/event-log";
 import type { MemoryStorageAdapter, MemoryQuery } from "@motebit/memory-graph";
 import { computeDecayedConfidence } from "@motebit/memory-graph";
 import type { IdentityStorage, DeviceRegistration } from "@motebit/core-identity";
@@ -129,19 +136,87 @@ function rowToEvent(row: EventRow): EventLogEntry {
 export const SKIPPED_SYNC_EVENTS_KEPT = 1000;
 
 export class TauriEventStore implements EventStoreAdapter {
-  constructor(private invoke: InvokeFn) {}
+  /**
+   * The tombstone table, ensured at construction (idempotent CREATE TABLE IF
+   * NOT EXISTS; its composite PRIMARY KEY is the lookup index) and awaited
+   * before its first use. The desktop migration v11 creates it too, but the
+   * desktop shares `~/.motebit/motebit.db` with the CLI, whose persistence
+   * ladder sets a higher `user_version` (55+) — a desktop booting on that
+   * file skips its own v11, so the migration alone cannot be relied on.
+   *
+   * A failed ensure (e.g. SQLITE_BUSY on the shared file) is never cached:
+   * the use that sees it fails, and the next use tries again.
+   */
+  private tombstoneTable: Promise<unknown> | null = null;
+
+  constructor(private invoke: InvokeFn) {
+    // Started now; a failure surfaces at first use, never as an unhandled rejection.
+    this.ensureTombstoneTable().catch(() => undefined);
+  }
+
+  private ensureTombstoneTable(): Promise<unknown> {
+    if (this.tombstoneTable === null) {
+      const attempt = dbExecute(this.invoke, DELETED_MEMORY_NODES_DDL, []);
+      this.tombstoneTable = attempt;
+      attempt.catch(() => {
+        if (this.tombstoneTable === attempt) this.tombstoneTable = null;
+      });
+    }
+    return this.tombstoneTable;
+  }
+
+  async redactMemoryContent(motebitId: string, nodeId: string): Promise<number> {
+    await this.ensureTombstoneTable();
+    // Deletion redaction: record the node in the tombstone set FIRST, then
+    // erase the content it left in this log (memory_formed.content,
+    // memory_consolidated.reason), keeping the envelope, ids and
+    // version_clock. Every event INSERT decides its payload against the
+    // tombstone set inside one statement (storedPayloadSql), so an append
+    // racing this delete is either already in the table when the SELECT
+    // below runs, or is written redacted. LIKE prefilter; the JS rule
+    // decides. Logical redaction only — physical erasure not claimed.
+    await dbExecute(this.invoke, DELETED_NODE_INSERT_SQL, [motebitId, nodeId]);
+    const rows = await dbQuery<{ event_id: string; event_type: string; payload: string }>(
+      this.invoke,
+      CONTENT_EVENTS_SQL,
+      [motebitId, nodeId],
+    );
+    let changed = 0;
+    for (const row of rows) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload);
+      } catch {
+        continue;
+      }
+      const redacted = redactPayloadForDeletedNode(row.event_type, payload, nodeId);
+      if (redacted === null) continue;
+      await dbExecute(
+        this.invoke,
+        "UPDATE events SET payload = ? WHERE event_id = ? AND motebit_id = ?",
+        [JSON.stringify(redacted), row.event_id, motebitId],
+      );
+      changed++;
+    }
+    return changed;
+  }
 
   async append(entry: EventLogEntry): Promise<void> {
+    // One IPC, one statement: the tombstone lookup (indexed EXISTS in
+    // deleted_memory_nodes) and the write are atomic, so no delete can land
+    // between a check and the INSERT (deleted-memory.ts in @motebit/event-log).
+    const payload = storedPayloadSql(entry);
+    if (payload.expr !== "?") await this.ensureTombstoneTable();
     await dbExecute(
       this.invoke,
       `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ${payload.expr}, ?, ?, ?)`,
       [
         entry.event_id,
         entry.motebit_id,
         entry.device_id ?? null,
         entry.event_type,
-        JSON.stringify(entry.payload),
+        ...payload.params,
         entry.version_clock,
         entry.timestamp,
         entry.tombstoned ? 1 : 0,
