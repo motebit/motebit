@@ -39,11 +39,10 @@ env:
   TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
   TURBO_TEAM: ${{ vars.TURBO_TEAM }}
   TURBO_REMOTE_CACHE_SIGNATURE_KEY: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
-  # Surfaced so a step-level `if` can gate the GitHub App token step on the
-  # App actually being configured. `secrets` can't be read in `if`, but `env`
-  # (which may reference secrets) can — so this maps the secret's presence
-  # into the `env` context the conditional can see.
-  RELEASE_APP_ID: ${{ secrets.APP_ID }}
+  # No GitHub App credential at workflow level: workflow env reaches every job,
+  # the npm-publish ones included. RELEASE_APP_ID is the `release` job's own
+  # env, below, and the App key lives in the `automation` environment
+  # (scripts/__tests__/workflow-credential-confinement.test.ts).
 
 # Least privilege: read-only by default; the release job grants its own
 # writes (below), so a job added later does not inherit them.
@@ -60,48 +59,56 @@ jobs:
   release:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    # The App key (APP_ID, APP_PRIVATE_KEY) lives in this environment, whose
+    # deployment policy admits only main
+    # (scripts/__tests__/workflow-credential-confinement.test.ts).
+    environment: automation
     concurrency:
       group: release-prepare-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
+    # Job-level, never workflow-level: workflow env reaches every job,
+    # including the npm-publish ones. `secrets` can't be read in a step `if`,
+    # but `env` can, so the guard below reads the App id from here.
+    env:
+      RELEASE_APP_ID: ${{ secrets.APP_ID }}
     outputs:
       state: ${{ steps.pending.outputs.state }}
       ahead: ${{ steps.ahead.outputs.count }}
     steps:
       # Durable release token — mint a short-lived GitHub App installation
       # token at runtime instead of a yearly-expiring fine-grained PAT
-      # (CHANGESETS_TOKEN). Activate by creating a GitHub App with Contents +
-      # Pull-requests write, installing it on this repo, and setting repo
-      # secrets APP_ID + APP_PRIVATE_KEY. `continue-on-error` + the
-      # `app-token || GITHUB_TOKEN` fallback chain below make this a NO-OP
-      # until those secrets exist (falls back to the prior GITHUB_TOKEN
-      # behavior), so it ships safely ahead of setup. It retires the
-      # expired-prone CHANGESETS_TOKEN — that secret is deliberately dropped
-      # from the chain because an expired-but-present PAT would be selected by
-      # `||` (non-empty) and break checkout. The App token (unlike GITHUB_TOKEN) authors the
-      # Version-Packages PR + pushes tags AND lets the PR's required checks run
-      # without the action_required gate — replacing the manual PAT renewal.
-      # Gated on the App being configured. Without `if`, this step throws a red
-      # `##[error]` annotation on every release ("'client-id'/'app-id' must be
-      # non-empty") while `APP_ID`/`APP_PRIVATE_KEY` are unset — alarming noise
-      # on a step that is a deliberate no-op until then. The `if` makes it
-      # cleanly absent (its outputs empty) so the `app-token || GITHUB_TOKEN`
-      # fallback chain below selects GITHUB_TOKEN with no error surfaced.
+      # (CHANGESETS_TOKEN, retired). The App token (unlike GITHUB_TOKEN)
+      # authors the Version-Packages PR AND lets the PR's required checks run
+      # without the action_required gate.
+      #
+      # FAIL-CLOSED, no GITHUB_TOKEN fallback. An earlier revision fell back to
+      # GITHUB_TOKEN when the App was unset ("ships safely ahead of setup",
+      # "keeps forks working"). That fallback is the silent failure the
+      # 2026-05 stall below describes: a GITHUB_TOKEN-authored Version
+      # Packages PR never gets its required checks and sits BLOCKED while the
+      # run reports green. The App is configured now, so a missing App id means
+      # the credential did not reach this job (e.g. the job is not in the
+      # `automation` environment, or the run is not on main): fail loudly with
+      # the repair instead (release-branch authority boundary design, F4).
+      - name: Require the release GitHub App
+        if: env.RELEASE_APP_ID == ''
+        run: |
+          echo "::error title=Release GitHub App not available::APP_ID is empty in the release job. The App key (APP_ID, APP_PRIVATE_KEY) must be secrets of the 'automation' environment, this job must declare 'environment: automation', and the run must be on main (the environment's branch policy). Without the App token the Version Packages PR's required checks never run, so this job refuses to fall back to GITHUB_TOKEN."
+          exit 1
+
       - name: Generate GitHub App token
         id: app-token
-        if: env.RELEASE_APP_ID != ''
-        continue-on-error: true
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
-      # Checkout with the release token so the persisted git credentials the
-      # direct-publish step pushes tags with are the App token (when set),
-      # not the default GITHUB_TOKEN — the App token's pushes fire downstream
-      # workflows where GITHUB_TOKEN's don't.
+      # Checkout with the App token so the persisted git credentials are the
+      # App's, not the default GITHUB_TOKEN — the App token's pushes fire
+      # downstream workflows where GITHUB_TOKEN's don't.
       #
       # NB: an earlier revision blamed the unpushed-tags bug on this token
       # choice. That was a misdiagnosis — the 2026-06-06T12:23 release ran
@@ -115,7 +122,7 @@ jobs:
           # `git push origin --tags` reported "Everything up-to-date" and pushed
           # nothing, so every GitHub Release was skipped by its `--verify-tag`.
           fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
 
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v4
 
@@ -184,16 +191,13 @@ jobs:
       # internally.
       # State 3 (all-ignored): skipped — direct-publish handles it
       # below as a no-op (workspace versions match npm).
-      # Token selection (App token || GITHUB_TOKEN). Preferred: the GitHub
-      # App installation token from the step above (durable — no expiry,
-      # replaces the yearly-expiring CHANGESETS_TOKEN PAT). Fallback:
-      # GITHUB_TOKEN (the prior behavior — works, but its PRs hit the
-      # action_required gate and its pushes don't fire downstream workflows).
-      # With the App token the Version Packages PR is authored by a
+      # Token: the GitHub App installation token from the step above, alone
+      # (durable — no expiry, replaces the yearly-expiring CHANGESETS_TOKEN
+      # PAT). With the App token the Version Packages PR is authored by a
       # non-github-actions[bot] identity, so CI on that PR fires
       # without GitHub's `action_required` approval gate, which the
       # default GITHUB_TOKEN-authored PRs trigger to prevent recursive
-      # workflow exploits. Without the PAT, the Version Packages PR
+      # workflow exploits. Authored by GITHUB_TOKEN, the Version Packages PR
       # sits BLOCKED in branch protection forever because the 6
       # required status checks never get a chance to run.
       #
@@ -202,11 +206,9 @@ jobs:
       # Tuesday (2026-05-05, 2026-05-12) because the PR's checks were
       # `action_required` with 0s duration. Diagnosed 2026-05-13.
       #
-      # Fallback to GITHUB_TOKEN keeps forks and pre-App-setup boots
-      # working — same graceful-degradation pattern the TURBO_TOKEN
-      # block above uses. The fallback path still has the
-      # action_required gate; configuring the GitHub App (APP_ID +
-      # APP_PRIVATE_KEY) is what removes it.
+      # That is why there is no GITHUB_TOKEN fallback here any more: the
+      # fallback produced exactly that stuck PR while the run stayed green.
+      # The guard step at the top of this job fails the run instead.
       - name: Create or update the Version Packages PR
         id: changesets
         if: steps.pending.outputs.state == 'version-mode'
@@ -217,7 +219,7 @@ jobs:
           title: "Version Packages"
           commit: "Version Packages"
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
 
       # The claim the "Nothing to publish" branch above makes — "every
       # workspace package.json matches npm" — verified against the registry,
@@ -259,40 +261,15 @@ jobs:
       contents: write
       id-token: write
     steps:
-      # Durable release token — mint a short-lived GitHub App installation
-      # token at runtime instead of a yearly-expiring fine-grained PAT
-      # (CHANGESETS_TOKEN). Activate by creating a GitHub App with Contents +
-      # Pull-requests write, installing it on this repo, and setting repo
-      # secrets APP_ID + APP_PRIVATE_KEY. `continue-on-error` + the
-      # `app-token || GITHUB_TOKEN` fallback chain below make this a NO-OP
-      # until those secrets exist (falls back to the prior GITHUB_TOKEN
-      # behavior), so it ships safely ahead of setup. It retires the
-      # expired-prone CHANGESETS_TOKEN — that secret is deliberately dropped
-      # from the chain because an expired-but-present PAT would be selected by
-      # `||` (non-empty) and break checkout. The App token (unlike GITHUB_TOKEN) authors the
-      # Version-Packages PR + pushes tags AND lets the PR's required checks run
-      # without the action_required gate — replacing the manual PAT renewal.
-      # Gated on the App being configured. Without `if`, this step throws a red
-      # `##[error]` annotation on every release ("'client-id'/'app-id' must be
-      # non-empty") while `APP_ID`/`APP_PRIVATE_KEY` are unset — alarming noise
-      # on a step that is a deliberate no-op until then. The `if` makes it
-      # cleanly absent (its outputs empty) so the `app-token || GITHUB_TOKEN`
-      # fallback chain below selects GITHUB_TOKEN with no error surfaced.
-      - name: Generate GitHub App token
-        id: app-token
-        if: env.RELEASE_APP_ID != ''
-        continue-on-error: true
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
-      # Checkout with the release token so the persisted git credentials the
-      # direct-publish step pushes tags with are the App token (when set),
-      # not the default GITHUB_TOKEN — the App token's pushes fire downstream
-      # workflows where GITHUB_TOKEN's don't.
+      # No GitHub App token in this job: the npm-publish environment holds no
+      # secret, and the App key lives only in `automation` (the `release` job
+      # above). Checkout, the per-tag push and `gh release` in Direct publish
+      # use the job's own GITHUB_TOKEN (contents: write, above). Nothing
+      # triggers on `motebit@*` / `@motebit/*` tags or on `release` events, so
+      # a GITHUB_TOKEN-created tag or Release loses nothing (release-branch
+      # authority boundary design, F1).
       #
-      # NB: an earlier revision blamed the unpushed-tags bug on this token
+      # NB: an earlier revision blamed the unpushed-tags bug on the token
       # choice. That was a misdiagnosis — the 2026-06-06T12:23 release ran
       # GITHUB_TOKEN on *both* checkout and env and tags still didn't push.
       # The real causes were the shallow clone and bulk `git push --tags`
@@ -305,7 +282,7 @@ jobs:
           # nothing, so every GitHub Release was skipped by its `--verify-tag`.
           ref: ${{ github.sha }}
           fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v4
 
@@ -474,7 +451,7 @@ jobs:
           fi
         env:
           NPM_CONFIG_PROVENANCE: true
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # Poll npm until every publishable workspace package's package.json
       # version is visible on the registry. Replaces a fixed `sleep 10`

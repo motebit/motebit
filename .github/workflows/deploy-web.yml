@@ -43,6 +43,9 @@ jobs:
     timeout-minutes: 30
     # workflow_dispatch can run on any ref; only main deploys production.
     if: github.ref == 'refs/heads/main'
+    # VERCEL_* live in this environment, whose deployment policy admits only
+    # main (scripts/__tests__/workflow-credential-confinement.test.ts).
+    environment: deploy
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
