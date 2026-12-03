@@ -18,7 +18,12 @@
  *   (2) no workflow-level key (top-level `env:`, or anything else outside
  *       `jobs:`) references a listed name — workflow env reaches every job;
  *   (3) a job in `environment: npm-publish` references no `secrets.` other
- *       than GITHUB_TOKEN (npm publishes by OIDC; that environment holds none);
+ *       than GITHUB_TOKEN (npm publishes by OIDC; that environment holds none).
+ *       Aperture: this reads the job's OWN text only. A workflow-level `env:`
+ *       the job inherits is not covered by this rule (a LISTED name there is
+ *       refused by rule (2); an unlisted one is not) — today release.yml's TURBO_TOKEN /
+ *       TURBO_REMOTE_CACHE_SIGNATURE_KEY reach train-publish that way
+ *       (unlisted per F5; security-publish blanks them in its own env);
  *   (4) every `actions/create-github-app-token` step is fail-closed: no
  *       `continue-on-error`, no `if:` that could skip it, its job has no
  *       `continue-on-error`, a step before it fails the job with a repair
