@@ -55,12 +55,6 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
-# Surfaced so the App-token step's `if` can gate on the App being configured.
-# `secrets` can't be read in `if`, but `env` (which may reference secrets) can —
-# mirrors release.yml's pattern.
-env:
-  RELEASE_APP_ID: ${{ secrets.APP_ID }}
-
 # Least privilege: read-only by default; the merge job grants its own writes
 # (below), so a job added later does not inherit them.
 permissions:
@@ -69,10 +63,18 @@ permissions:
 jobs:
   merge-version-packages-pr:
     runs-on: ubuntu-latest
+    # The App key (APP_ID, APP_PRIVATE_KEY) lives in this environment, whose
+    # deployment policy admits only main
+    # (scripts/__tests__/workflow-credential-confinement.test.ts).
+    environment: automation
     timeout-minutes: 5
     permissions:
       contents: write
       pull-requests: write
+    # Job-level, never workflow-level (workflow env reaches every job).
+    # `secrets` can't be read in a step `if`, but `env` can.
+    env:
+      RELEASE_APP_ID: ${{ secrets.APP_ID }}
     steps:
       # Mint a GitHub App installation token so the PR merge below is authored by
       # the App, not GITHUB_TOKEN. This is load-bearing: a merge pushed with
@@ -80,13 +82,18 @@ jobs:
       # guard), so release.yml's publish step never fired and a merged release
       # sat unpublished on main (witnessed 2026-06-20: had to re-trigger the
       # publish with a manual empty commit). The App token's push DOES fire
-      # release.yml. Gated + continue-on-error + the `app-token || GITHUB_TOKEN`
-      # fallback below make this a no-op if the App is ever unconfigured (degrades
-      # to the prior behavior, no error surfaced). Same step as release.yml.
+      # release.yml. FAIL-CLOSED: an earlier revision fell back to GITHUB_TOKEN
+      # when the App was unset, which reproduces exactly that silent stall, so a
+      # missing App id now fails the run with the repair instead (release-branch
+      # authority boundary design, F4). Same handling as release.yml.
+      - name: Require the release GitHub App
+        if: env.RELEASE_APP_ID == ''
+        run: |
+          echo "::error title=Release GitHub App not available::APP_ID is empty in the release train job. The App key (APP_ID, APP_PRIVATE_KEY) must be secrets of the 'automation' environment, this job must declare 'environment: automation', and the run must be on main (the environment's branch policy). A merge pushed with GITHUB_TOKEN never triggers release.yml, so this job refuses to fall back to it."
+          exit 1
+
       - name: Generate GitHub App token
         id: app-token
-        if: env.RELEASE_APP_ID != ''
-        continue-on-error: true
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -232,11 +239,10 @@ jobs:
 
       - name: Merge the PR
         if: steps.find.outputs.found == 'true'
-        # App token (when configured) so the merge push triggers release.yml's
-        # publish; falls back to GITHUB_TOKEN (which won't trigger it — the gap
-        # this fixes) only if the App is unset.
+        # App token, alone, so the merge push triggers release.yml's publish
+        # (GITHUB_TOKEN's would not — the gap the App closes).
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           PR="${{ steps.find.outputs.number }}"

@@ -121,6 +121,9 @@ jobs:
   deploy:
     needs: gate
     runs-on: ubuntu-latest
+    # FLY_API_TOKEN lives in this environment, whose deployment policy admits
+    # only main (scripts/__tests__/workflow-credential-confinement.test.ts).
+    environment: deploy
     # The Fly remote build gets the whole budget, not what the gate left over.
     timeout-minutes: 30
 

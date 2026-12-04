@@ -221,7 +221,7 @@ function main(): void {
     if (REQUIRE_TOKEN) {
       console.error("check-deploy-freshness: FLY_API_TOKEN is not set.");
       console.error(
-        "Fix: set the FLY_API_TOKEN repository secret. This gate is meaningless without live fleet access, and a skipped external gate is a dormant one (docs/doctrine/composition-preserves-enforcement.md) — that is the exact failure class it exists to catch, so a missing token is RED, never a silent pass.",
+        "Fix: set the FLY_API_TOKEN secret in the `deploy` environment (the job must declare `environment: deploy` and run on main; during the credential-confinement transition the repository copy also serves). This gate is meaningless without live fleet access, and a skipped external gate is a dormant one (docs/doctrine/composition-preserves-enforcement.md) — that is the exact failure class it exists to catch, so a missing token is RED, never a silent pass.",
       );
       process.exit(1);
     }
