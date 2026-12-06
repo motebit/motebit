@@ -33,6 +33,10 @@ permissions:
 jobs:
   build-mobile:
     runs-on: ubuntu-latest
+    # EXPO_TOKEN lives in this environment, whose deployment policy admits
+    # only main and mobile-v* tags
+    # (scripts/__tests__/workflow-credential-confinement.test.ts).
+    environment: mobile-release
     timeout-minutes: 60
 
     steps:

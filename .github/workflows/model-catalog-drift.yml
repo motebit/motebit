@@ -37,6 +37,9 @@ permissions:
 jobs:
   drift:
     runs-on: ubuntu-latest
+    # The model keys live in this environment, whose deployment policy admits
+    # only main (scripts/__tests__/workflow-credential-confinement.test.ts).
+    environment: automation
     timeout-minutes: 10
     permissions:
       contents: read
