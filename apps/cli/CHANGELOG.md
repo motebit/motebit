@@ -1,5 +1,325 @@
 # motebit CLI Changelog
 
+## 3.0.0
+
+### Major Changes
+
+- 00778d1: The CLI sends a relay's operator (master) token only to the relay URL you bound it to. It used to send it to whatever relay URL a command resolved.
+
+  An operator token is one relay's master credential: the relay compares it as an opaque string, and nothing in it says which relay it is for. The CLI read it from `--sync-token`, `MOTEBIT_API_TOKEN` or `MOTEBIT_SYNC_TOKEN` and paired it with the relay URL of the invocation, which arrives by a separate route (`--sync-url`, `MOTEBIT_SYNC_URL`, the saved `sync_url`). With relay A's token exported and the URL naming relay B — a different flag, a changed variable, a `motebit sync enable <url>` — B received A's master token, and B's operator, or anyone who can read B's request logs, could then act as A's operator.
+
+  Now a token is sent to a relay only when you have recorded that it belongs to that relay:
+
+  ```bash
+  MOTEBIT_API_TOKEN=<that relay's token> motebit relay bind-token --sync-url <url>
+  ```
+
+  `motebit relay bind-token` writes `relay-operator-tokens.json` in the config directory (mode 0600): one SHA-256 hash per relay URL, never the token. The URL must be given with `--sync-url` in that command; `MOTEBIT_SYNC_URL`, the saved `sync_url` and `--sync` are refused, because the pairing has to be stated in the command. The token comes from `--sync-token`, then `MOTEBIT_API_TOKEN`, then `MOTEBIT_SYNC_TOKEN`; the command prints which one it used and six characters of the hash. It replaces an existing entry for that relay (a rotated token) and says so, says when the same token is already bound to another relay, and says when the two variables are both set and differ. It makes no network request and does not check the token against the relay.
+
+  Every site that sent the token now asks one module (`apps/cli/src/relay-operator-token.ts`) for the token of the relay it is about to contact: the subcommands (`delegate`, `balance`, `withdraw`, `fund`, `discover`, `credentials`, `ledger`, `export`, `migrate`, `federation peers / peer / peer-remove / mesh`, `smoke reconciliation`, `doctor`), the REPL (startup sync and discovery, and the slash commands), and the daemons (`motebit run`, `motebit serve`: event sync, the WebSocket, the task-receipt POST). A token that is set but not bound to that relay is not sent: the command prints one line on stderr naming the source, the relay and the bind command (never the token), and behaves exactly as it does with no operator token set. Each site still reads the same sources, in the same order, as before; none reads a variable it ignored before.
+
+  Also in this release:
+
+  - `motebit federation mesh <url1> … <urlN>` sends the configured token only to the URLs it is bound to; the others get the device token. `MOTEBIT_MESH_TOKENS` (one token per URL, in order) and `MOTEBIT_PEER_API_TOKEN` are unchanged: each is already a pairing typed in the command.
+  - `motebit credentials` and `motebit export` with no relay URL no longer resolve any credential (for `credentials`, no passphrase prompt on a local-only run).
+  - `/connect` still refuses whenever an operator token is set, bound or not.
+  - `motebit relay up` prints the bind command beside the export hint.
+  - A relay that redirects: the token is not forwarded to another origin (the platform drops `Authorization` on a cross-origin redirect); a relay that redirects to another path on its own origin carries it there.
+
+  Two sites have no behavioural test because nothing reaches them: `motebit run`'s plan-delegation token factory and `motebit serve --self-test`'s token fallback. Both go through the same module and are held by the `check-cli-operator-token-reader` gate alone.
+
+  Not covered: the desktop app, which keeps one master-token slot and sends it to whatever relay is configured. The record ties a token to a URL you named; it does not prove the relay is honest or that the URL still reaches the same operator.
+
+  ## Migration
+
+  Everyone who uses a relay operator token with the CLI is affected. After upgrading, the first command prints the withheld line and behaves as if no operator token were set, until the token is bound.
+
+  **Before:**
+
+  ```bash
+  export MOTEBIT_API_TOKEN=<relay token>
+  motebit smoke reconciliation --sync-url https://relay.example.com    # sent the token
+  ```
+
+  **After:** bind once, then nothing else changes.
+
+  ```bash
+  export MOTEBIT_API_TOKEN=<relay token>
+  motebit relay bind-token --sync-url https://relay.example.com    # once
+  motebit smoke reconciliation --sync-url https://relay.example.com    # sends the token
+  ```
+
+  The bind is **per relay**, **per config directory** (an agent scaffolded with its own `MOTEBIT_CONFIG_DIR` has its own record) and **per URL spelling**: host case, a default port and trailing slashes are unified, but the path is kept, and `http://localhost:3000` and `http://127.0.0.1:3000` are different entries. Bind the spelling you use.
+
+  What each group sees until it binds, and its remedy:
+
+  **1. Admin commands that need the master token** — `motebit smoke reconciliation`, `motebit federation peer / peer-remove / mesh`, the treasury probe in `motebit doctor`. (`motebit federation peers` reads a route the relay registers without a token check, so it should keep working; it no longer attaches the token to a relay it is not bound to.) `smoke reconciliation` refuses locally ("requires a master token"); the federation commands are refused by the relay (401 or 403, `operator-confirm` for `peer` and `mesh`); `doctor` reports the probe as skipped and says the token is set but not bound. Remedy: `motebit relay bind-token --sync-url <url>`. For `federation mesh` over several relays sharing one token, bind each URL, or pass `MOTEBIT_MESH_TOKENS` for that command.
+
+  **2. Commands with a device-token path** — `balance`, `withdraw`, `fund`, `ledger`, `credentials`, `export`, `discover`, `delegate`, `migrate`, REPL sync and the slash commands. They run as this device's identity instead of as the operator. For your own identity the result is usually the same; a query about another identity is refused. Remedy: bind, if you meant to act as the operator.
+
+  **3. A passphrase prompt in scripts.** Every subcommand that falls back to the device token unlocks the identity key, which prompts for the passphrase. A scripted operator command that never prompted will now wait on a prompt, or read stdin. The withheld line is printed before the prompt. Remedy: bind the token (no fallback, no prompt), or set `MOTEBIT_PASSPHRASE`.
+
+  **4. Relays that turn device auth off** (`MOTEBIT_ENABLE_DEVICE_AUTH=false`). There every device-token fallback is refused, so every command in groups 1 and 2 fails until the token is bound. Remedy: bind.
+
+  **5. Daemons holding a token and no device key** — `motebit run` or `motebit serve` whose identity key did not open, or whose config has no `device_id`. Sync, the WebSocket and task receipts stop authenticating. Remedy: bind the token in the daemon's config directory. `motebit run` reads `--sync-token` then `MOTEBIT_SYNC_TOKEN`; `motebit serve` reads `--sync-token` then `MOTEBIT_API_TOKEN`; bind the value the daemon reads. A daemon resolves its token once, when it starts: restart it after binding. (A REPL's slash commands pick a new bind up at the next command; its background sync at the next start.)
+
+  **5a. A daemon with a device key, on a relay with device auth off.** `motebit run` or `motebit serve` whose key opened used to send the operator token first for event sync and task receipts. With the token unbound it now signs as the device, which such a relay refuses, so sync and receipts stop authenticating there too. Remedy: bind the token in the daemon's config directory and restart it.
+
+  **6. A REPL started with a token and no device key.** It gets no delegation wiring at all (it used to delegate with the operator token). Remedy: bind.
+
+  **7. A scaffolded agent or a second config directory.** The record lives in the config directory, so each one binds for itself: `MOTEBIT_CONFIG_DIR=<dir> motebit relay bind-token --sync-url <url>`.
+
+  **8. A relay URL that cannot be bound.** A URL that is not `http` or `https`, does not parse, or contains `@`, `?`, `#`, a backslash, whitespace or a control character has no entry and never gets a token. There is no remedy other than naming the relay by a plain URL without those. For such a URL the withheld line, `smoke reconciliation` and `doctor` say that it cannot have a token bound to it, and print no bind command.
+
+  **9. A damaged `relay-operator-tokens.json`.** A file that does not parse, has another version or holds a non-string entry means no token is sent to any relay; every command says so once and continues. `bind-token` refuses to overwrite it. Remedy: move the file aside and bind again.
+
+  **Why:** a credential must be sent only to the party it was issued for, and an operator token cannot say who that is. The pairing therefore has to be recorded by the owner, once, in a command that shows both halves. The lighter rule — honour a token whenever `--sync-token` and `--sync-url` are flags of the same command — was not taken: two ways to pair doubles what has to be reviewed, and one command per relay is a small cost for a relay operator.
+
+- 99e2137: The CLI uses a relay key only for the relay URL that key signs. It used to hold one relay key (`relay_public_key`) for every relay and pass it for whichever relay a session named.
+
+  With relay A's key held and a session on a second relay B, a paid peer-to-peer delegation (`motebit delegate --sovereign`, or paid delegation from the REPL) was a wrong payment in the ordinary case. A current relay answers the payment pre-flight (`p2p-eligibility`) with the amounts to pay, and with those amounts the client builds the payment without reading any signed relay document: it broadcast one payment whose fee leg went to the treasury derived from A's key, and B then refused the task. The owner had paid a worker, and A's fee, for nothing. That happened whether B served its own signed documents or none at all, and also when B served copies of A's documents or redirected the metadata read to a copy that verifies under A's key.
+
+  The client stopped before paying only when both of these held: the pre-flight answer carried no amounts (an older relay), and the relay's metadata did not verify under the key the client held, because the relay served its own signed documents or none. With no amounts the client reads the fee rate from the relay's signed metadata, which must verify under the held key, and it refused (`relay_fee_rate_unverified`). With no amounts and metadata that did verify under A's key — B serving copies of A's documents, or redirecting the metadata read to such a copy — it built the same wrong payment.
+
+  After this release none of these builds a payment, because the key is not passed at all: a key is recorded for a URL only when the relay's signed metadata names that URL (read without following redirects), its signed transparency declaration names the same key and relay id, and that key is the one this install already holds.
+
+  The CLI now keeps one key per relay URL in `relay-pins.json` (in the config directory, mode 0600). REPL startup, `motebit delegate --sovereign` and the `--grant` pre-flight read only that record, decided once per process, and never fall back to `relay_public_key`. An entry is written only when the relay proves the key for the URL you name it by (its signed metadata names that URL, and its signed transparency declaration names the same key and relay id) and that key is the one this install already holds. `motebit register` writes the entry after everything it does today; an existing install gets its entry on the next start with no action, when its relay signs its URL. An entry is never replaced.
+
+  `motebit register` keeps its order, its messages, the legacy `relay_public_key` field and its existing PIN MISMATCH rule, and gains two exits with code 1:
+
+  - **a damaged `relay-pins.json`**: `register` exits 1 naming the file as its first act, before the passphrase prompt and before any request;
+  - **a per-relay PIN MISMATCH**: after the bootstrap and the existing legacy pin step have run, when `relay-pins.json` already holds an entry for this relay under a different key than the one the relay just proved (and that proved key is the install's legacy key), `register` exits 1 naming the file and the entry to remove after out-of-band verification. The registration itself has already succeeded by then, and if the legacy key was unset the existing step has already written it.
+
+  Every other outcome of the added step (no key established, the legacy key not matching, the record locked or unwritable) is a warning with the exit code `register` had before. `motebit verify-release` and `create-motebit rotate` are unchanged. The implementation half in `@motebit/runtime` is in the sibling changeset `cli-relay-pin-per-relay-ignored.md`.
+
+  ## Migration
+
+  Four groups stop getting a relay key until the remedy is applied. Without a key, paid peer-to-peer is off: REPL delegation runs relay-mode, `motebit delegate --sovereign` exits 1 naming the remedy, and the `--grant` pre-flight reports the relay pin as a blocker. Nothing is paid.
+
+  **1. A relay that signs no URL** — a `motebit relay up` started without `--federation-url`, a `pnpm run dev` relay, or a self-hosted relay without the endpoint variable.
+
+  **Before:**
+
+  ```bash
+  motebit relay up
+  motebit register --sync-url http://localhost:3000   # pinned; --sovereign worked
+  ```
+
+  **After:** start the relay so that it signs its URL, then register against exactly that URL.
+
+  ```bash
+  motebit relay up --federation-url http://localhost:3000
+  # or, for the relay service:
+  MOTEBIT_FEDERATION_ENDPOINT_URL=http://localhost:3000 MOTEBIT_FEDERATION_ENABLED=false pnpm run dev
+
+  motebit register --sync-url http://localhost:3000
+  ```
+
+  `--federation-url` turns federation on for that relay; `MOTEBIT_FEDERATION_ENABLED=false` keeps it off for the relay service.
+
+  **2. An install whose saved relay URL is an alias** of the URL its relay signs (for example an old default hostname). The message names the URL the relay signs.
+
+  **After:**
+
+  ```bash
+  motebit register --sync-url <the URL the relay signs>
+  # and change the flag, MOTEBIT_SYNC_URL or the saved sync_url to that URL
+  ```
+
+  **3. A second relay.** `motebit register` against a relay whose key differs from `relay_public_key` still exits 1 with PIN MISMATCH, as before. What changes: a session that names that second relay anyway now gets no key instead of the first relay's key. That is the fix. The remedy is the one PIN MISMATCH already gives: verify the relay's key out of band, remove `relay_public_key` from `config.json`, and run `motebit register --sync-url <relay>`. One install still holds a legacy key for one relay at a time.
+
+  **4. A first start that cannot reach the relay**, reaches it more slowly than five seconds, or names it by a URL that redirects — and a relay URL written with a backslash, a tab or newline, `?`, `#` or `@`. The entry is attempted once per process, so that session runs without a key; the next start tries again. Until an install has its entry, a start can wait up to about ten seconds on the two requests, and five more on the record's lock.
+
+  **After:** for a relay that was unreachable, the entry is attempted again on the next start and by `motebit register --sync-url <relay>`. For a relay that answers more slowly than five seconds there is no remedy on the client in this release: the next start and `register` both retry, each with the same five-second limit on each request, and there is no longer-timeout path. Name a redirecting relay by the address it redirects to; name the relay by a plain `http(s)` address. A relay whose real path contains `@` has no remedy in this release.
+
+  If `relay-pins.json` is damaged, no key is used and `motebit register` exits 1 before prompting. When the file was written by a newer version, upgrade the CLI. Otherwise move the file aside, and keep it (do not delete it) so its entries can be inspected. Moving it aside does not restore the record. An entry is re-established one relay at a time, and only when both of these hold at that moment: the relay still passes the full check (its signed metadata names the URL you name it by, and its signed transparency declaration names the same key and relay id), and the key it proves is the one this install holds as its legacy `relay_public_key`. For the relay whose key is the legacy key, that happens on the next start that names it (the REPL, or `motebit delegate --sovereign`) or on `motebit register --sync-url <that relay>`. Entries the file held for any other relay are lost: one comes back, by the same two routes (a later start naming that relay, or `register` against it), only once the install's legacy key is that relay's key and the relay still passes the full check.
+
+  **Why:** the fee leg of a paid peer-to-peer delegation is an irreversible onchain payment to a treasury derived from the relay's key. A key recorded without the relay it belongs to cannot be used safely on any other relay, and "one key for all relays" made the wrong payment the default whenever a session named a different relay. Binding each key to the URL the relay itself signs is the smallest rule that makes the wrong payment unrepresentable; the cost is that a relay must sign its URL before the CLI will pay through it.
+
+- 9c9081e: A paid hire is ranked on, and pays, one price; the worker it pays is chosen by its owner, never by discovery order. (Published half; the runtime, planner, semiring and web half is `paid-hire-selection-ignored.md`.)
+
+  - `@motebit/protocol`: adds `MAX_ACCEPTED_FEE_RATE` (0.05), beside `PLATFORM_FEE_RATE` — the highest relay fee rate a paying client accepts from a relay's signed discovery metadata. The client-side enforcement of the 5% fee: a signed rate above it is refused before anything is priced.
+  - `motebit`: `delegate --sovereign` now requires `--target`, and refuses a target you have blocked. Both refusals happen before any key is unlocked or any request is sent. A sovereign hire also refuses an amount or fee that is not the worker's price for the exact capability (`price_mismatch`) and a relay fee rate above 5% (`relay_fee_rate_above_cap`).
+
+  ## Migration
+
+  **Before:**
+
+  ```sh
+  motebit delegate --sovereign "summarize this paper" --capability web_search
+  ```
+
+  paid whichever worker the relay's discovery listed first for the capability.
+
+  **After:**
+
+  ```sh
+  motebit                       # then, in the REPL:
+  /discover web_search          # pick a worker
+  motebit delegate --sovereign "summarize this paper" --capability web_search --target <motebit_id>
+  ```
+
+  `--target` is required. A target you have blocked is refused: unblock it first to hire it.
+
+  **Why:** discovery order, or a listing priced for another capability, chose who was paid. A worker ranked at one price could be asked for its highest price by the relay, and the one-shot CLI has no first-person ranking to choose among workers. Naming the worker makes the paid counterparty the owner's decision.
+
+### Minor Changes
+
+- 0408695: Plan steps delegated by `motebit delegate --plan` go only to the relay that command is bound to, and the daemon, `serve` and a REPL with no delegation credential read worker capabilities from the configured relay again.
+
+  - **`delegate --plan`** no longer builds its own HTTP-polling step adapter. It asks the runtime for one (`runtime.createPollingDelegationAdapter()`), built from the relay binding the command already makes. The adapter reads the relay URL and token from that binding on every request, mints a `task:submit` token for each submission (it used to mint one up front) and a `task:query` token for each poll, and sends every request through a fetch that refuses once the binding ends. A step it submits records that relay; a held step is never resubmitted or polled at another relay. `--sovereign` (still disabled) discovers through the bound relay; the runtime's sovereign factory no longer takes a URL. The 402 remedy text is unchanged (`planStep402Remedy`). A relay URL that cannot be pinned (for example one with `?`) cannot delegate plan steps, and the command says so and exits.
+  - **The daemon (`motebit run`) and `motebit serve`** bind the configured relay with no delegation tool and no tap path, so the hardware-attestation capabilities read names it (it named no relay after the single-binding change). **A REPL with neither a device key nor an operator token for its relay** does the same. Stated cost: on these three paths, retrieving a delegation result (`/result`, including its acknowledgement) now reaches the configured relay instead of answering "not connected". No money or credential moves on that path, and the relay reached is the one configured.
+  - **The daemon's plan-step adapter is removed.** It was never used: goals run on the scheduler's own plan engine, which has no adapter, so a goal step that needs a remote capability still fails "not available locally", as before.
+  - **Held steps after upgrading:** a delegated step that was already held when you upgrade has no recorded relay, so it stays held and keeps blocking new plans for its goal, even if its relay is live. It is never polled or resubmitted. It resolves only when another device that recorded it settles it and the result syncs here; an owner action to abandon a held step is not part of this release. A goal whose step is held at a relay that is gone for good stays blocked for the same reason.
+  - **`motebit goal list`** ends with the held-step record when any step is held: each held delegated step's plan, step, why it is held, the relay it waits for and since when, with guidance ("waiting for relay <pin>", or what it is waiting for). The command binds no relay, so a step is shown with the relay it waits for, never as "not the relay connected now". It lists every step the goal runner (which, like this view, has no local capabilities) blocks a goal on, so a blocked goal never shows an empty record: a Running step with a required capability, a relay row, or a relay row that cannot be read. A step with neither a relay row nor a task id says only that no relay or task was recorded for it. It offers no action that ends a step.
+  - **A step whose relay cannot be recorded** fails before it is sent, and its plan fails; the goal re-plans on its next run. Nothing is sent for it, so nothing is paid for it.
+  - **Interim limitation:** a legitimate relay key rotation strands steps held under the old key until authenticated key continuity and governed recovery exist.
+
+  The runtime half is in `runtime-plan-step-adapter-ignored.md`.
+
+- f4fbc5e: An approval recovered after a restart runs a relay-bound tool only under the relay it was approved under.
+
+  The daemon's approval queue now records, for every paused call, the relay it was decided under and whether its tool is relay-bound (migration #54, three nullable columns). Both writers — a goal turn's pause and a plan step's pause — copy these from the pause itself, never from the binding at write time. When an approval is decided after a restart, a relay-bound tool (`delegate_to_agent`, `discover_agents`, `retrieve_task_result`) runs only if the bound relay is the same relay with the same pinned key; otherwise the run ends "approved under another relay than the one bound now — not executed (relay_changed)", and nothing is sent. Rows written before this release, and rows stamped under a relay URL that cannot be pinned, are refused for relay-bound tools; a pre-release row whose tool is not registered at restart is refused as "approved before relay recording and its tool is not registered now, so it cannot be checked against the bound relay — not executed (relay_changed)". A `relay_changed` refusal the runtime itself made for a relay-bound tool is reported the same way as the drain's own and, like it, does not count as a goal failure; a tool's own failure is still a counted failure, even when its text is the refusal's text (only the runtime's own refusal paths produce the refusal the drain accepts). Each refusal says only what is known: another relay is bound, the same relay's pinned key has changed, no relay is bound, the tool is not registered under the current binding, no relay was recorded with the approval, or the runtime's relay check refused although the bound relay matches. The runtime half is in `runtime-recovered-approval-relay-ignored.md`.
+
+- f0230df: Delegation follows one relay binding, and a paid result says which relay owes it.
+
+  The REPL, `/connect`, `motebit delegate` and the molecule runtime bind the runtime's single delegation relay (`bindRelay`) instead of enabling delegation and taps separately. Paid-result records in the SQLite ledger now name their relay (a new nullable column, migration #53; existing rows read with none). `/result <task>` for a payment owed by another relay than the one this session is on answers "owed by <relay> … nothing was sent" instead of asking the current relay (which answered "not found"). The hardware-attestation capabilities read after a hire goes to the relay of that hire, and nothing is read while no delegation relay is bound. So `motebit serve`, the daemon, and a REPL that has a sync URL but no delegation binding (no device key and no bound operator token) no longer make that read. That read only adds hardware-attestation scoring to a worker's trust record — it gates nothing — and part 4b (plan-step delegation under the binding) restores it for receipts that arrive outside a delegation call.
+
+  The `--pay-new-agents` option's documentation now names the binding it is forwarded into.
+
+- a676f33: Outbound tools are refused on every path while a session is medical, financial or secret, whatever the provider (outbound-sensitivity containment, increment A0).
+
+  The refusal used to be a wrapper on the AI loop's tool registry only, and it let an on-device provider through. `invokeLocalTool`, `executeToolGated`, the approval resume, the attached surface and every serve path called the raw registry, so an outbound tool's handler ran at Medical. It is now one hook installed on the runtime's tool registry, before the money guard: effective sensitivity ≥ Medical and `outbound !== false` ⇒ refuse. The model's location and the tool's destination are independent boundaries, so the provider-sovereign carve-out stays only on the AI-call boundary.
+
+  - **Behaviour change (motebit):** on-device users lose outbound tools while elevated (web search, read_url, delegation, MCP tools), in the loop and everywhere else. A tool that does not declare `outbound` counts as outbound and is refused while elevated. External and MCP tools are always outbound, even when their definition says `false`.
+  - **`motebit serve`:** a served tool executes under the request's served principal. Every HTTP caller, including a static or pluggable bearer whose caller identity is undefined, is a foreign caller and gets a content-free refusal that never reveals the owner's tier or provider mode.
+  - The refusal is returned, never thrown, and is recorded as denied, not failed: the AI loop's and `invokeLocalTool`'s receipts, the approval resume's receipt, a `serve --direct` task receipt, and the execution ledger. A refused money tool spends no ceiling and no nonce, and a foreign caller's refusal names neither the tier nor the money meter.
+  - **`@motebit/protocol`:** the `ToolDefinition.outbound` doc now states the enforced rule (absent counts as outbound; external tools are forced to `true`). The type is unchanged; making the field required is a deferred major.
+  - **`create-motebit`:** the scaffolded `fetch_url` example declares `outbound: true` and `echo` declares `outbound: false`.
+
+- 0439665: Sealed agent commands (`spec/signed-request-envelope-v1.md` §11), and a CLI with no identity key no longer syncs at all.
+
+  - `@motebit/crypto`: a remote command for a runtime verb may now be SEALED. New exports: `agentCommandSealedAudience` (`agent-command-sealed/{motebit_id}`), `agentCommandSealedPayload` (`{command, sealed_args}`), the AAD builders `agentCommandRequestAad` / `agentCommandResponseAad`, the closed set of plaintext refusals (`AGENT_COMMAND_REFUSALS`, `agentCommandRefusal`, `readAgentCommandRefusal`, types `AgentCommandRefusal` / `AgentCommandRefusalResult`), `AGENT_COMMAND_RUNTIME_VERBS` and `AGENT_COMMAND_SEALED_CAPABILITY` (`sealed_commands`). `signAgentCommandEnvelope` takes an optional `sealedArgs` (exactly one of `args` / `sealedArgs`; a sealed command requires a `nonce`). `verifyAgentCommandEnvelope` takes an optional `sealedArgs` and accepts either shape, the envelope's audience choosing which; a frame carrying both fields, or the one its audience does not name, or a sealed envelope with no nonce, is rejected; a sealed envelope verifies as `{ ok: true, sealed: true }`. Callers that pass neither new field see no change. A verifier that predates this rejects a sealed envelope on audience.
+  - `motebit`: `halt --remote` (and every remote command the CLI sends) goes sealed: the arguments and the answer cross the relay as AES-GCM ciphertext. `motebit run` and `motebit serve` announce `sealed_commands`, answer only the sealed shape, refuse a plaintext runtime verb with "this device requires sealed commands; update the requesting client" (the verb is not executed), and seal every answer, error text included. A replay refusal no longer carries the replay store's error text.
+  - `motebit`: with no identity key (no passphrase, a failed decrypt) the CLI builds no sync transport: no event push, plan sync, conversation sync or HTTP fallback, and `motebit run` holds no relay socket. It prints "sync paused: unlock the identity to enable encrypted sync" and runs offline; goals still run locally, and a remote command is answered "nothing delivered" by the relay. Before, all of that synced in plaintext.
+
+  Behaviour change: a phone or CLI that predates this is refused by an updated runtime ("update the requesting client"), and an updated requester gets "device needs update" (nothing delivered) from the relay when the only connected runtime predates it.
+
+### Patch Changes
+
+- dfc09cc: The approval prompt no longer promises a spend ceiling that nothing enforces. When the REPL was started with `--budget`, a paid hire's approval said "Amount: the worker's listing price, capped at $X by --budget". No payment path in the REPL checks that value, so the cap did not exist. The line now reads "Amount: set by the worker's listing at hire time. --budget $X is not enforced at payment time." Without `--budget` it reads "Amount: set by the worker's listing at hire time (no --budget set)."
+
+  The `motebit delegate --budget` help text and the CLI README now say what the flag does: with `--sovereign` it is a spend ceiling, fees included, checked before payment; otherwise it is only a price hint passed to discovery (default 10) and is not checked at payment. The old text ("Max spend in USD (default: from listing price)") claimed a cap on every path and a default that does not exist.
+
+  Text only (help, README, the prompt, and a source comment that called the REPL value a ceiling). No behaviour changes.
+
+- dfc09cc: A malformed `--budget` on `motebit delegate --sovereign` now refuses instead of silently meaning "no ceiling".
+
+  - `@motebit/protocol`: new export `parseDollarsToMicro(dollars: string): number | null`. It parses an exact decimal-dollar string (digits, an optional `.` and one to six decimals; no sign, `$`, exponent, whitespace or trailing text) to integer micro-units with no float, accepting `0`. Anything else, including more than six decimals or an amount above `Number.MAX_SAFE_INTEGER` micro-units, returns `null`. Unlike `parsePositiveMicro`, it takes a string, converts exactly, and accepts `0`.
+  - `motebit`: `delegate --sovereign --budget <dollars>` is parsed with `parseDollarsToMicro` before the identity key is unlocked, a token is signed, or the relay key record is read. A value it refuses exits 1 with a message naming the value and saying nothing was unlocked or sent. Before, the flag went through `toMicro(parseFloat(...))`: `$5`, `abc` and an empty value became `NaN` and `Infinity` became `Infinity`, and both skipped the ceiling check, so the payment went ahead with no ceiling; `-1` became a negative ceiling.
+
+  Behaviour change: `5abc` and `1e3`, accepted before as $5 and $1000, now refuse, and more than six decimals refuses instead of rounding. Those old readings were already wrong. `--budget 0` is accepted and refuses any paid hire. An omitted `--budget` is still "no ceiling". Non-sovereign `--budget` (a discovery price hint) is unchanged.
+
+  The runtime side of the same fix is in `budget-ceiling-ignored.md`.
+
+- da9d87b: In the `motebit` chat REPL, `/connect <url>` no longer half-switches relays, and it never sends an operator token.
+
+  Before, in a session already using relay A, `/connect B` registered this device with B, printed "Interactive delegation enabled" and "Connected to B" while the delegation tool kept submitting to A, sent B the operator token when one was set, and overwrote the saved relay with B, so later relay commands and the next launch could use B with A's pinned key.
+
+  Now:
+
+  - In a session that is already on a relay, `/connect` sends nothing to any relay and changes nothing (no registration, no saved config, no in-memory relay). Naming another relay prints why it was refused; naming the session's own relay prints that the session is already on it.
+  - `/connect` never sends an operator token. In a session on no relay, when one is set by `--sync-token`, `MOTEBIT_API_TOKEN` or `MOTEBIT_SYNC_TOKEN`, it refuses before any request and names that source. In a session already on a relay the refusal above comes first and names no source. `/connect` is available in a session started with no relay and no operator token, where it works as before and authenticates with device-signed tokens only.
+  - `/connect /` (a URL that is empty once trimmed) prints the usage line.
+  - As before, a session that lacks a signing key or a device id is refused before any request; both halves of that check are now under test.
+
+  Given up: `/connect` on the session's own relay no longer re-reads the agent list or re-sends the device registration, and no longer writes that relay to the saved config; there is no in-session way to save a different relay for the next launch; and a session with an operator token cannot use `/connect` at all.
+
+  Not changed by this change itself: which relay key and which operator token a relay named at launch is paired with. The same release changes both, in their own entries: the relay key is kept per relay URL (`cli-relay-pin-per-relay.md`), and an operator token is sent only to a relay it was bound to with `motebit relay bind-token` (`cli-operator-token-per-relay.md`), so a relay named at launch no longer receives an operator token just because one is set in the environment.
+
+- ef107a7: `motebit --grant <id>` and `motebit serve --direct --grant <id>` no longer present a standing grant on a turn where a relay's revocation feed could not be read. A timeout, a network error, a redirect, a non-2xx answer or a body that is not the feed used to count as "nothing revoked", so a grant revoked on another machine still verified whenever the relay was unreachable. Now a failed pull presents no grant for that turn: in chat, money actions ask for approval; on a direct task they are refused. Each outage is announced once, in one line that names the failure and the relay's host (for example `HTTP 429 (relay.example)`), never a URL or an error's own text; it is announced again when a different relay starts failing, and after the relays have answered again.
+
+  Each turn the pull goes to every relay named by any source: the `--sync-url` / `--sync` flag, the `MOTEBIT_SYNC_URL` environment variable, the saved config's `sync_url` (re-read each turn), and every relay the session has used. All of them, not the winning one: a revocation posted to the config relay is seen by a session started with `--sync-url` for another relay. In chat, a session started with no relay and no operator token can name one with `/connect <url>`, which adds it to the session; in a session already on a relay `/connect` is refused, sends nothing and adds nothing. Every relay the session has used stays in the pulled set for the life of the process. If any pull fails, the grant is withheld; the records are merged. With no relay named anywhere, or when every pull succeeds, nothing changes.
+
+  Changed: `motebit grant revoke` now propagates to the relay named by `--sync-url` > `MOTEBIT_SYNC_URL` > config `sync_url`. Before, it posted to the config `sync_url`, else the environment, and ignored the flag. A CLI on another machine that has not been upgraded still pulls only its own config or environment relay, so revoke against the relay that machine uses.
+
+  The cost: a stale or unreachable relay left in the config or the environment under a flag override now withholds the grant every turn until it is removed; a relay the session connected to earlier keeps being asked until the process restarts; N relays mean N pulls per turn, each against that relay's 30 requests per minute per-address limit; and an `http://` relay URL that redirects to `https://` withholds until the URL is corrected. Not covered: a relay that omits a revocation, or a wrong relay URL (the feed is unsigned).
+
+- a9ecc98: Test-only: the p2p-eligibility fixture test registers its worker with the worker's own identity-derived wallet, matching what a relay with device-authority containment serves (a registered settlement address is served only when it is derived or written by the identity key). No published behaviour changes.
+- d307eb6: `motebit run` and `motebit serve` now meter standing-grant spending against the persistent spend store. Both daemons accept a grant this identity signed, but neither passed a `grantSpendStore`, so the runtime fell back to the in-memory store and a grant's window and lifetime ceilings reset on every daemon restart. Both now build their runtime config through `daemonRuntimeConfig`, which requires the store and is given the daemon's own database store (the same one the REPL uses). A restart no longer resets a grant's ceilings or forgets a spent token. `check-money-authority` gains assertion 7. For each `new` or `super` call whose target resolves by type to `MotebitRuntime`, it follows the config through object literals, the CLI config builders, spreads of literals, conditionals and casts. A config that sets `identityPublicKeyHex` must pass a `grantSpendStore` on every branch, and a config part it cannot follow fails the gate. It does not see every way a runtime can be constructed, and it does not check that a passed store is durable.
+- fdb71c9: Opening the database fails closed instead of silently losing data.
+
+  Before this change, when better-sqlite3 hit any error at open, the CLI fell back to the in-memory sql.js driver. That included a schema or prepare error, for example a `motebit.db` that a desktop build created first and that lacks `events.device_id`. sql.js reads only the main file and ignores the `-wal`. About a second later it wrote the whole file back, which destroyed rows that other processes (the desktop, another CLI) had committed.
+
+  Now:
+
+  - A database file is never opened with sql.js. If better-sqlite3 cannot load (the module is missing, or the native binary was built for another Node ABI), the CLI refuses with a typed `DatabaseOpenError` (`native_unavailable`). The error names both ABIs and the recovery: `npm rebuild -g motebit`, reinstall, or switch back to the Node major motebit was installed under.
+  - An open or schema failure is reported as `open_failed` or `schema_failed`, and the database handle is closed. For the desktop-first shape, the message names the exact manual repair, `ALTER TABLE events ADD COLUMN device_id TEXT`, and says to back up the file with `sqlite3 .backup` first. Nothing is repaired automatically. The recovery commands use POSIX-shell quoting; in Windows `cmd.exe`, use double quotes instead.
+  - Every command prints the error's message and exits non-zero. This includes `motebit credentials` and `motebit grant list` / `show`, which used to ignore an open failure and show relay-only credentials or a spend of 0. A database file that does not exist yet is still fine. These two commands now also fail on any database error after the open, such as a malformed stored credential row or a store read error, where they used to swallow it. This is deliberate: they fail closed rather than show a partial answer. `motebit doctor` checks the real database and fails with the cause and the repair. Its driver self-check uses only a throwaway file.
+
+- ccccb27: `@hono/node-server` ≥1.19.19 (GHSA-jpvv-r467-5p4w, fixed in 1.19.18): a backslash in the request path was parsed as a path separator, so a reverse proxy that allows or denies by path prefix could be bypassed. The upper-bounded override floor rises with it. GHSA-rmxm-3fg6-px4f (`serveStatic` decodes the path twice) is fixed only in 2.x and is not reachable: nothing in the repository uses `serveStatic`; recorded in `docs/security/dependency-triage.md`.
+- d45d46c: `motebit wallet swap` is disabled. The swap signed a transaction built by Jupiter's HTTP API with your identity key without inspecting it, so a compromised or intercepted API response could have moved funds or changed account authority. The command now refuses with "swaps are disabled until intent-bound transaction validation exists" and tells you what to do instead (fund USDC on the Solana network directly and keep at least 0.005 SOL for network fees). It refuses before asking for your passphrase and makes no network call.
+
+  The wallet no longer tops up SOL automatically by swapping USDC. A payment or transfer from a wallet holding less than 0.005 SOL is refused before anything is signed, with a message telling you to fund SOL directly. Payments from a wallet with enough SOL work exactly as before. The `motebit wallet` guidance and the grant preflight remedy no longer mention swaps or automatic gas.
+
+  The wallet-side change is in `jupiter-swaps-refused-ignored.md`.
+
+- 343559f: `/forget` (and every signed memory delete) now logically redacts the deleted
+  memory's content from the local event log before the deletion certificate is
+  signed, and keeps a tombstone set so a later sync pull or replay is stored
+  redacted. Before, the `memory_formed` event kept the content until the
+  retention horizon advanced. A store that cannot redact refuses the delete with
+  no certificate. Physical erasure of the database file's old bytes is not
+  claimed. Bundled from `@motebit/privacy-layer`, `@motebit/event-log` and
+  `@motebit/persistence` (sibling changeset).
+- a676f33: A money tool's spend is now committed at the last step before its handler runs, so a call refused after the decision spends no ceiling and no nonce (outbound-sensitivity containment, F3-core).
+
+  Before, `executeToolGated` and the AI loop charged the grant's ceiling and nonce first, then dispatched; a tier rise, an `unregister`, a definition swap, or a model or presence change in between refused a call whose authority was already spent. They now only prepare (check and dry-run), and the registry's money guard commits with the store's synchronous `tryConsumeSync` as the last step before the handler. Every refusal there is a marked refusal recorded as denied, including a SQLite `SQLITE_BUSY*` conflict between two processes sharing `motebit.db`. A decided money call never carries into a later turn: the loop's decisions are bound to the turn and grant and discarded at turn end, and a capability presented in another turn is refused as stale. The rail seam (`moneyBinding: "late"`) meters exactly as before.
+
+- f01e1f6: `motebit repo-task run` takes `--author "Name <email>"`, the git author and committer of both commits. The default is unchanged. A repository whose required checks read the commit identity (a CLA check links the email to an account) can now take a governed change: with the default, unlinked identity, such a check cannot pass. Who acted is still the signed bundle's to say, never the git author's. A value git would not record verbatim (a malformed one, one Node could not decode as UTF-8, one over 256 bytes in its name or email, or one beginning or ending with a character git strips) is refused before the first model call.
+- 483f746: `motebit repo-task run` adds a publish condition to its "To publish" output: the pull request's title and body must not contain the word "committer". GitHub's merge queue re-wraps the squash commit's message and, when it signs the commit, inserts a copy of its signature block after every line that begins with that word. The landed commit then fails its own signature, so the change can never verify offline. The `repo-task run` module also exports its `--author` parser, its rule that the output directory must not be inside the repository, and its default commit identity. The negative acceptance fixture (`scripts/governed-change-fixture.ts`, a repository script that is never published) uses these exports instead of copying the rules.
+- a9717ce: A committed key rotation now invalidates the previous seed backup. A recovery seed is one key, and `motebit rotate` mints a new random key. The backup acknowledgment (`seed_backed_up_at`) was a bare timestamp, so after a rotation `motebit seed` still said "recorded" and the startup nudge stayed silent, while the paper seed recovered only the retired key.
+
+  - **Binding.** The acknowledgment is now bound to the key and identity it covers (`seed_backed_up_key`, `seed_backed_up_motebit_id`). These are local config only, never wire.
+    - `motebit seed reveal` binds the key the revealed seed derives and the identity it was shown for.
+    - `motebit restore` binds the key the entered seed derives.
+  - **Reading it.** The CLI reader (`seedBackupPostureOf`) reads "not backed up" whenever the bound key is not `device_public_key`. Every commit path invalidates it, including an interrupted commit finished later; an abandoned or refused rotation leaves it alone.
+  - **Nothing is deleted.** The old acknowledgment stays as the record of the retired key, and `motebit seed` says the recorded seed is for a retired key and should be kept.
+  - **One notice.** `motebit rotate` says once that the seed changed.
+  - **Legacy acknowledgments now require one re-confirmation.** An acknowledgment recorded before this release (a timestamp with no key) is never honoured: `motebit seed`, `motebit doctor`, `motebit keychain` and the startup line ask the owner to re-confirm the recovery seed once with `motebit seed reveal`. Nothing on disk can prove which key such an acknowledgment covered.
+
+  The binding rule lives in `@motebit/surface-kit` (sibling: `rotation-invalidates-seed-backup-ignored.md`).
+
+- 0439665: Sealed remote commands: the command-frame key is now zeroed on every exit path. `halt --remote` zeroes the key it derived even when the request fails or signing throws, and `motebit run` / `motebit serve` zero the key they open a command with after every answer, a failed one included. The relay now reads `args: null` beside `sealed_args` as absent, the same way the runtime does.
+- 0439665: Remote-command replay guard: an envelope is now remembered by its canonical signature bytes and its signed nonce, not by the signature string that arrived. Base64url decoding accepts several spellings of one signature (trailing `==`, a final character whose unused bits differ, embedded whitespace), so a captured command re-spelled that way passed the guard as new and ran again. `motebit run` and `motebit serve` now refuse it as a replay.
+- a9717ce: A seed-backup acknowledgment is never carried onto a new identity, and the backup status never reports an old seed as covering a different key or identity.
+
+  - **Carried acknowledgments.** Some writes replace the identity in `~/.motebit/config.json`:
+    - a `motebit` first-launch mint;
+    - `motebit restore` of another identity;
+    - `create-motebit`'s "Overwrite?" path;
+    - the desktop's identity switch.
+
+    These writes move the replaced identity's acknowledgment aside into `seed_backup_prior: [{ at, key, motebit_id }]`. It is kept, never deleted, and never treated as current. A restore that records a fresh acknowledgment keeps the fresh one current and keeps the replaced one aside. A stale snapshot saved after the identity changed takes the disk's acknowledgment along with the disk's identity.
+
+  - **Legacy acknowledgments now require one re-confirmation.** An acknowledgment with no bound key is never honoured, whatever the identity file or the clock says. The owner is asked once to re-confirm the recovery seed (`motebit seed reveal`).
+  - **The identity is bound too.** A new acknowledgment also records `seed_backed_up_motebit_id`.
+    - For another identity it reads "not backed up for this identity", never "retired".
+    - "Retired key" is said only for a known earlier key of the same identity.
+  - **Reveal race.** `motebit seed reveal` re-reads the config before recording. If the identity or key changed while the seed was on screen, nothing is recorded, and it says so.
+  - **Keychain wording.** `motebit keychain enroll` uses the same wording as the other readers.
+
+  Sibling: `seed-backup-not-carried-ignored.md`.
+
+- 8680210: `motebit smoke x402` signs only the payment the smoke itself computed. The buyer signed whatever the relay's 402 asked for: any amount, `payTo`, asset, network, transfer method (including an unlimited permit2 `approve`), extensions and validity window. With `--mainnet` the buyer EOA holds real USDC, so a buggy or compromised relay, or anyone in the middle of a non-TLS relay URL, could take the whole balance.
+
+  Now a policy registered on the x402 client keeps a requirement only when it is x402 v2, scheme `exact`, on the smoke's own network and USDC contract, EIP-3009 (no permit2 or EIP-2612), with an `amount` of decimal digits at most 10526 atomic USDC ($0.010526: the relay's gross-up of the $0.01 listing at the default 5% fee, computed in integers), and an integer `maxTimeoutSeconds` in (0, 600]. A 402 that declares any extensions is refused. A relay charging more than the default fee is refused too; that is intended.
+
+  The ceiling is per run, not a wallet limit. Nothing aggregates across runs, so N runs can pay N times. The 402's `payTo` is still the relay's word; the ceiling bounds that loss to $0.010526 per run.
+
+  Failures now say which of three things happened: the smoke refused the 402 ("Nothing was signed"), the request failed before any payment was created ("Nothing was signed"), or an authorization WAS signed. The last report names the payer, nonce and expiry, says not to rerun before it expires, and points to the onchain `authorizationState` as the truth. A failure inside payment creation that comes after the signature is reported as signed too. Before this change, a failure after signing did not say that money might have moved, which invited a rerun that paid twice.
+  - @motebit/state-export-client@0.7.3
+
 ## 2.3.0
 
 ### Minor Changes
