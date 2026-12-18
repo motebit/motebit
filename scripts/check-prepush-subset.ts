@@ -99,6 +99,7 @@ import { parse as parseYaml } from "yaml";
 import { cleanEnv } from "./lib/differential-tree.js";
 import { failWithRepair } from "./lib/gate-report.js";
 import { ShParseError, parseSh, walk, type Program, type Word } from "./lib/posix-sh.js";
+import { RELEASE_BRANCH_FILTER } from "./lib/release-ref.js";
 import {
   assignShards,
   coveragePackages,
@@ -1122,6 +1123,8 @@ const STEP_ACTIONS = [
   "actions/download-artifact@",
 ];
 const WORKFLOW_KEYS = new Set(["name", "on", "concurrency", "permissions", "env", "jobs"]);
+/** ci.yml's exact `on.push`: main and the release-line filter (scripts/lib/release-ref.ts). */
+export const CI_PUSH_TRIGGER = { branches: ["main", RELEASE_BRANCH_FILTER] };
 /**
  * The turbo remote-cache block. The two secrets are granted to an ALLOWLIST of
  * events (push to main, merge_group: code that already passed the one-approval
@@ -1172,7 +1175,8 @@ export const CI_EXPRESSION_ALLOWLIST: Record<string, string> = {
   "github.ref": "concurrency.group",
   "github.event_name":
     "job if: of gate-effectiveness-shard, gate-self-tests, activation-effectiveness, github-action-smoke, sibling-audit, changeset; changes filter run; env EVENT (gate-effectiveness), DIFF_BASE (github-action-smoke, desktop-rust, sibling-audit), CHANGESET_BASE_REF",
-  "github.base_ref": "changes filter run; env DIFF_BASE (github-action-smoke, desktop-rust)",
+  "github.base_ref":
+    "changes filter run; env DIFF_BASE (github-action-smoke, desktop-rust, sibling-audit), CHANGESET_BASE_REF",
   "github.event.merge_group.base_sha":
     "changes filter run; env DIFF_BASE (github-action-smoke, desktop-rust, sibling-audit), CHANGESET_BASE_REF",
   // A commit SHA (the push's previous tip), not a credential.
@@ -1206,7 +1210,7 @@ export const CI_EXPRESSION_FUNCTIONS: Record<string, string> = {
   success: "steps of python-conformance, python-receipt-verifier-conformance",
   failure: "e2e screenshot-upload step",
   format:
-    "env DIFF_BASE of github-action-smoke + desktop-rust (`format('origin/{0}', github.base_ref)`)",
+    "env DIFF_BASE of github-action-smoke + desktop-rust + sibling-audit, CHANGESET_BASE_REF (`format('origin/{0}', github.base_ref)`)",
   // A hash of files in the checkout (the cargo cache key); reads no context.
   hashfiles:
     "desktop-rust cache `with.key` (`hashFiles('apps/desktop/src-tauri/Cargo.lock')`); e2e apt cache `with.key` (`hashFiles('pnpm-lock.yaml')`)",
@@ -1569,9 +1573,12 @@ export function evaluateCi(
       );
   }
   const on = wf.on as Record<string, unknown> | undefined;
-  if (JSON.stringify(on?.push) !== JSON.stringify({ branches: ["main"] })) {
+  // Every push to main, and to each maintenance release line (the one anchored
+  // rule, scripts/lib/release-ref.ts; design: release-branch security-publish
+  // rev 2.1 §4), with no other filter.
+  if (JSON.stringify(on?.push) !== JSON.stringify(CI_PUSH_TRIGGER)) {
     violations.push(
-      `${CI} \`on.push\` must be exactly \`{ branches: [main] }\` (every push to main, no paths/branches filter); got ${JSON.stringify(on?.push)}`,
+      `${CI} \`on.push\` must be exactly ${JSON.stringify(CI_PUSH_TRIGGER)} (every push to main and to a release line, no paths/branches filter beyond that); got ${JSON.stringify(on?.push)}`,
     );
   }
   // The merge queue is the other half of "CI is the authority": its required

@@ -156,9 +156,21 @@ export function parsePendingHours(
   return { ok: true, hours };
 }
 
-/** What the registry said about one package name. */
+/**
+ * What the registry said about one package name. `latest` is
+ * `dist-tags.latest`, the only field the freshness check and main's security
+ * publish read. `versions` (every version npm has, or null when the document
+ * did not list them) and `distTags` (every string dist-tag) are read only by a
+ * security publish from a release line (`scripts/lib/security-publish.ts`),
+ * which refuses a null `versions` as an unclean answer.
+ */
 export type RegistryAnswer =
-  | { kind: "published"; latest: string }
+  | {
+      kind: "published";
+      latest: string;
+      versions: readonly string[] | null;
+      distTags: Readonly<Record<string, string>>;
+    }
   | { kind: "absent" }
   | { kind: "unreachable"; detail: string };
 
@@ -199,11 +211,18 @@ export function readRegistryDocument(status: number, body: string): RegistryAnsw
   if (status === 404) return { kind: "absent" };
   if (status !== 200) return { kind: "unreachable", detail: `HTTP ${status}` };
   try {
-    const doc = JSON.parse(body) as { "dist-tags"?: { latest?: unknown } };
-    const latest = doc["dist-tags"]?.latest;
+    const doc = JSON.parse(body) as { "dist-tags"?: Record<string, unknown>; versions?: unknown };
+    const tags = doc["dist-tags"];
+    const latest = tags?.latest;
     if (typeof latest !== "string" || latest === "")
       return { kind: "unreachable", detail: "document carries no dist-tags.latest" };
-    return { kind: "published", latest };
+    const distTags: Record<string, string> = {};
+    for (const [tag, v] of Object.entries(tags ?? {})) if (typeof v === "string") distTags[tag] = v;
+    const versions =
+      doc.versions !== null && typeof doc.versions === "object" && !Array.isArray(doc.versions)
+        ? Object.keys(doc.versions)
+        : null;
+    return { kind: "published", latest, versions, distTags };
   } catch (err) {
     return {
       kind: "unreachable",

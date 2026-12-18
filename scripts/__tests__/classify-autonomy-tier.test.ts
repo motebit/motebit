@@ -1229,6 +1229,7 @@ describe("the boundary is owned", () => {
   for (const p of [
     "scripts/classify-autonomy-tier.ts",
     "scripts/autonomy-tier-verdict.ts",
+    "scripts/lib/release-ref.ts",
     ".github/workflows/autonomy-tier.yml",
     ".github/CODEOWNERS",
     "scripts/lib/codeowners.ts",

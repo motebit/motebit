@@ -45,6 +45,8 @@ const FETCHED = FORK(
 );
 const STORE = '"$GITHUB_WORKSPACE/subject.git"';
 const PR_TYPES = "opened, synchronize, reopened, ready_for_review, edited";
+// pull_request_target's branches: main and the release-line filter (scripts/lib/release-ref.ts).
+const PRT_BRANCHES = '[main, "release/motebit-[0-9]+.[0-9]+.x"]';
 // The per-event policy revision expression, as the workflow spells it (checkout ref and verdict env).
 const POLICY_REF =
   "${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'pull_request_target' && github.sha || (github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.sha || 'no-policy-revision-for-this-event' }}";
@@ -469,7 +471,7 @@ const TAMPERS = [
   ...[
     [
       "pull_request_target",
-      `  pull_request_target:\n    branches: [main]\n    types: [${PR_TYPES}]\n`,
+      `  pull_request_target:\n    branches: ${PRT_BRANCHES}\n    types: [${PR_TYPES}]\n`,
     ],
     ["merge_group", "  merge_group:\n    types: [checks_requested]\n"],
   ].map(([event, block]) => ({
@@ -491,9 +493,8 @@ const TAMPERS = [
   {
     name: "workflow: a push is no longer re-judged on pull_request_target",
     file: WORKFLOW,
-    text: `  pull_request_target:\n    branches: [main]\n    types: [${PR_TYPES}]\n`,
-    replacement:
-      "  pull_request_target:\n    branches: [main]\n    types: [opened, reopened, ready_for_review, edited]\n",
+    text: `  pull_request_target:\n    branches: ${PRT_BRANCHES}\n    types: [${PR_TYPES}]\n`,
+    replacement: `  pull_request_target:\n    branches: ${PRT_BRANCHES}\n    types: [opened, reopened, ready_for_review, edited]\n`,
     red: "the autonomy-tier workflow's triggers pull_request_target covers every PR-side change into main; the queue is judged",
     test: WORKFLOW_TEST,
   },
@@ -691,8 +692,8 @@ const TAMPERS = [
   {
     name: "provenance: the ancestry is assumed, not checked",
     file: VERDICT,
-    text: "ANCESTRY_CHECKED_EVENTS.has(eventName) ? onMain(policyRoot, policySha) : null,",
-    replacement: "ANCESTRY_CHECKED_EVENTS.has(eventName) ? true : null,",
+    text: "      ? onBase(policyRoot, policySha, ancestry)\n",
+    replacement: "      ? true\n",
     red: E2E("fails policy-provenance on a PR event when the policy commit is not on main"),
     test: WORKFLOW_TEST,
   },

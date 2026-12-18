@@ -1,10 +1,13 @@
 name: CI
 
 on:
+  # main, and every maintenance release line (release/motebit-<major>.<minor>.x;
+  # the anchored rule is scripts/lib/release-ref.ts, which check-prepush-subset
+  # holds this filter equal to).
   push:
-    branches: [main]
+    branches: [main, "release/motebit-[0-9]+.[0-9]+.x"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/motebit-[0-9]+.[0-9]+.x"]
   # The merge queue (docs/ops/merge-queue.md). Every required check (check,
   # format, e2e, sibling-audit, changeset) must REPORT on this event or the
   # queue waits forever — and must run for real: the queue exists to test the
@@ -956,7 +959,7 @@ jobs:
 
       - name: Sibling boundary audit
         env:
-          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}
+          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref) }}
         run: |
           set -o pipefail
           git diff --name-only "$DIFF_BASE...HEAD" | npx tsx scripts/check-sibling-boundaries.ts
@@ -1220,5 +1223,5 @@ jobs:
         # a changeset — docs/test/service/CI-only PRs pass. Derives the published
         # set from package.json (no hardcoded list). See the script header.
         env:
-          CHANGESET_BASE_REF: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}
+          CHANGESET_BASE_REF: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref) }}
         run: npx tsx scripts/check-changeset-required.ts

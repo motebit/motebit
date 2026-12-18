@@ -11,6 +11,7 @@
  * imported by check-prepush-subset.test.ts (and runnable against any version
  * of the gate's `evaluate`).
  */
+import { RELEASE_BRANCH_FILTER } from "../lib/release-ref.js";
 
 export interface Inputs {
   hook: string;
@@ -46,6 +47,8 @@ const runner =
   (id: string, from: string | RegExp, to: string) =>
   (i: Inputs): Inputs => ({ ...i, shardRunner: sub(i.shardRunner, from, to, id) });
 
+/** ci.yml's push trigger: main and the release-line filter (scripts/lib/release-ref.ts). */
+const PUSH = `  push:\n    branches: [main, "${RELEASE_BRANCH_FILTER}"]\n`;
 const BUILD = '  run_phase "build" pnpm build\n';
 const before = (id: string, line: string) => hook(id, BUILD, `${line}\n${BUILD}`);
 const CHECK = 'run_phase "gates (pnpm check)" pnpm check\n';
@@ -68,7 +71,7 @@ const job = (id: string, checkout: string, run: string) =>
 const FULL = "\n        with:\n          fetch-depth: 0";
 /** Append one env line to sibling-audit's audit step (an unpinned job). */
 const SA_ENV =
-  "          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}\n";
+  "      - name: Sibling boundary audit\n        env:\n          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref) }}\n";
 const stepEnv = (id: string, line: string) => ci(id, SA_ENV, `${SA_ENV}          ${line}\n`);
 
 export const MUTANTS: Edit[] = [
@@ -112,11 +115,7 @@ export const MUTANTS: Edit[] = [
   m(
     "R9",
     "ci: push to main limited by a paths filter",
-    ci(
-      "R9",
-      "  push:\n    branches: [main]\n",
-      '  push:\n    branches: [main]\n    paths: ["packages/**"]\n',
-    ),
+    ci("R9", PUSH, `${PUSH}    paths: ["packages/**"]\n`),
   ),
   m(
     "R10",
@@ -243,11 +242,21 @@ export const MUTANTS: Edit[] = [
     "ci: working-directory on the counterpart",
     ci("S24", COV, `${COV}        working-directory: packages/protocol\n`),
   ),
-  m("S25", "ci: push trigger removed", ci("S25", "  push:\n    branches: [main]\n", "")),
+  m("S25", "ci: push trigger removed", ci("S25", PUSH, "")),
   m(
     "S26",
     "ci: push filtered to another branch",
-    ci("S26", "  push:\n    branches: [main]\n", "  push:\n    branches: [release]\n"),
+    ci("S26", PUSH, "  push:\n    branches: [release]\n"),
+  ),
+  m(
+    "S26b",
+    "ci: push drops main, keeping only the release lines",
+    ci("S26b", PUSH, `  push:\n    branches: ["${RELEASE_BRANCH_FILTER}"]\n`),
+  ),
+  m(
+    "S26c",
+    "ci: push widened from the anchored release-line filter to every release/** branch",
+    ci("S26c", PUSH, '  push:\n    branches: [main, "release/**"]\n'),
   ),
   m(
     "S43",
@@ -729,11 +738,7 @@ export const MUTANTS: Edit[] = [
   m(
     "P12",
     "ci: a step hands github.token to a script",
-    ci(
-      "P12",
-      "          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}\n",
-      "          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}\n          GH_TOKEN: ${{ github.token }}\n",
-    ),
+    ci("P12", SA_ENV, `${SA_ENV}          GH_TOKEN: \${{ github.token }}\n`),
   ),
   // The cold review's bypasses of the first (pattern-matching) scan: each must
   // be RED under the deny-by-default expression allowlist.

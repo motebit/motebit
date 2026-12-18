@@ -46,6 +46,9 @@
 /scripts/classify-autonomy-tier.ts @hakimlabs
 /scripts/autonomy-tier-verdict.ts @hakimlabs
 /.github/workflows/autonomy-tier.yml @hakimlabs
+# The one release-line rule: which PR bases the verdict accepts, and which refs
+# may dispatch a security publish (design: release-branch security-publish rev 2.1).
+/scripts/lib/release-ref.ts @hakimlabs
 /.motebit/repo-path-policy.json @hakimlabs
 # The pinned operator signing keys (spec/repo-change-v1.md §9.1): the trust decision
 # for when a governed change landed. A key retires by closing its window here.

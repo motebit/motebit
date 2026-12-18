@@ -5,13 +5,19 @@
  * list publishable.
  *
  *   plan    PACKAGES (env) → <out>/plan.json, or exit 1 with every refusal.
+ *           GITHUB_REF must be refs/heads/main or a release line
+ *           (scripts/lib/release-ref.ts); a release line plans by its own
+ *           rules (scripts/lib/security-publish.ts) and prints the dist-tag.
  *   pack    <out>/plan.json → one tarball per package + <out>/artifacts.json
  *           (name, version, tarball, sha512 integrity). Refuses a tarball whose
  *           manifest is not the planned name@version or still says `workspace:`.
  *   publish <out>/artifacts.json → `npm publish` each tarball in order with
  *           provenance; DRY_RUN=true adds `--dry-run` and skips a version npm
  *           already has (npm refuses that even in a dry run). Writes
- *           <out>/publish.md for the run summary.
+ *           <out>/publish.md for the run summary. From a release line it
+ *           first asks the registry again, recomputes the dist-tag, passes
+ *           `--tag <tag>`, skips (dry run) by membership in npm's versions,
+ *           and publishes nothing when the registry does not answer.
  *   ahead   → `count=<n>` in $GITHUB_OUTPUT: public packages on main ahead of
  *           npm. Exit 1 if the registry does not answer for every package.
  *   first-publish
@@ -52,9 +58,12 @@ import {
   planSecurityPublish,
   publishSteps,
   registryQuestions,
+  releasePublishSteps,
   type PackedArtifact,
   type PlannedPackage,
+  type PublishStep,
 } from "./lib/security-publish.js";
+import { publishRef, RELEASE_REF_SOURCE, type PublishRef } from "./lib/release-ref.js";
 
 const REPO_ROOT = resolve(new URL(".", import.meta.url).pathname, "..");
 const REGISTRY = "https://registry.npmjs.org";
@@ -72,20 +81,42 @@ function outDir(): string {
   return resolve(dir);
 }
 
+/**
+ * The dispatched ref: main, or a release line (`./lib/release-ref.ts`, the one
+ * anchored rule). Every other ref exits 1 before anything is asked or done.
+ */
+function dispatchedRef(): PublishRef {
+  const ref = publishRef(process.env.GITHUB_REF);
+  if (ref === null)
+    fail([
+      `GITHUB_REF ${JSON.stringify(process.env.GITHUB_REF ?? "")} is neither refs/heads/main nor a release line (${RELEASE_REF_SOURCE}); refusing`,
+    ]);
+  return ref;
+}
+
 async function plan(out: string): Promise<void> {
+  const ref = dispatchedRef();
   const requested = parsePackageList(process.env.PACKAGES ?? "");
   const workspace = publishablePackages(REPO_ROOT, workspaceGlobs(REPO_ROOT));
   const registry = new Map<string, RegistryAnswer>();
   for (const name of registryQuestions(requested, workspace))
     registry.set(name, await askRegistry(REGISTRY, name, fetch));
   const rehearsal = process.env.DRY_RUN === "true";
-  if (rehearsal) console.log("Dry run: a version equal to the registry's latest is accepted.");
-  const result = planSecurityPublish(requested, workspace, registry, { rehearsal });
+  if (rehearsal)
+    console.log(
+      ref.kind === "main"
+        ? "Dry run: a version equal to the registry's latest is accepted."
+        : `Dry run: a version equal to the highest npm has in ${ref.line.major}.${ref.line.minor}.z is accepted.`,
+    );
+  const result = planSecurityPublish(requested, workspace, registry, { rehearsal, ref });
   if (!result.ok) {
     console.error(`Refusing to publish ${requested.join(" ") || "(nothing)"}:`);
     fail(result.refusals);
   }
-  for (const p of result.packages) console.log(`  ✓ ${p.name} ${p.previous} → ${p.version}`);
+  for (const p of result.packages)
+    console.log(
+      `  ✓ ${p.name} ${p.previous} → ${p.version}${p.tag === undefined ? "" : ` (dist-tag ${p.tag}, recomputed before publishing)`}`,
+    );
   writeFileSync(join(out, "plan.json"), JSON.stringify(result.packages, null, 2));
 }
 
@@ -160,20 +191,41 @@ function pack(out: string): void {
   writeFileSync(join(out, "artifacts.json"), JSON.stringify(artifacts, null, 2));
 }
 
-function publish(out: string): void {
+async function publish(out: string): Promise<void> {
+  const ref = dispatchedRef();
   const artifacts = JSON.parse(
     readFileSync(join(out, "artifacts.json"), "utf8"),
   ) as PackedArtifact[];
   const dryRun = process.env.DRY_RUN === "true";
+  let steps: PublishStep[];
+  if (ref.kind === "main") {
+    steps = publishSteps(artifacts, dryRun);
+  } else {
+    // Recompute the tag (and what npm already has) from the registry NOW,
+    // immediately before publishing; no clean answer, no publish.
+    const registry = new Map<string, RegistryAnswer>();
+    for (const a of artifacts) registry.set(a.name, await askRegistry(REGISTRY, a.name, fetch));
+    const result = releasePublishSteps(artifacts, dryRun, ref.line, registry);
+    if (!result.ok) {
+      console.error("Refusing to publish (nothing was published):");
+      fail(result.refusals);
+    }
+    steps = result.steps;
+  }
   const lines: string[] = [];
-  for (const step of publishSteps(artifacts, dryRun)) {
+  for (const step of steps) {
+    const tag = step.tag === undefined ? "" : ` (dist-tag ${step.tag})`;
     if (step.kind === "skip") {
-      console.log(`  - skipped ${step.reason}`);
-      lines.push(`- \`${step.name}@${step.version}\` skipped: already on npm`);
+      console.log(`  - skipped ${step.reason}${tag}`);
+      lines.push(`- \`${step.name}@${step.version}\` skipped: already on npm${tag}`);
       continue;
     }
+    if (step.tag !== undefined)
+      console.log(`  → ${step.name}@${step.version} with --tag ${step.tag}`);
     execFileSync("npm", step.args, { stdio: "inherit" });
-    lines.push(`- \`${step.name}@${step.version}\` ${dryRun ? "dry run passed" : "published"}`);
+    lines.push(
+      `- \`${step.name}@${step.version}\` ${dryRun ? "dry run passed" : "published"}${tag}`,
+    );
   }
   if (dryRun)
     lines.push(
@@ -251,7 +303,7 @@ async function main(): Promise<void> {
   else if (mode === "pack") pack(out);
   else if (mode === "ahead") await ahead();
   else if (mode === "first-publish") await firstPublish();
-  else if (mode === "publish") publish(out);
+  else if (mode === "publish") await publish(out);
   else if (mode === "verify") await verify(out);
   else
     fail([
