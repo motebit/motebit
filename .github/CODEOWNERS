@@ -49,6 +49,11 @@
 # The one release-line rule: which PR bases the verdict accepts, and which refs
 # may dispatch a security publish (design: release-branch security-publish rev 2.1).
 /scripts/lib/release-ref.ts @hakimlabs
+# The security-publish plan, publish and verify (what may reach npm, under which
+# dist-tag, and what the provenance must name), and the registry reader it trusts.
+/scripts/lib/security-publish.ts @hakimlabs
+/scripts/security-publish.ts @hakimlabs
+/scripts/lib/publish-freshness.ts @hakimlabs
 /.motebit/repo-path-policy.json @hakimlabs
 # The pinned operator signing keys (spec/repo-change-v1.md §9.1): the trust decision
 # for when a governed change landed. A key retires by closing its window here.
