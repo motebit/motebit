@@ -557,7 +557,11 @@ release branch, never from main (design: release-branch security-publish rev 2.1
 - **Environment.** The `npm-publish` environment's branch rule for `release/motebit-X.Y.x` is
   added by the founder only after PR-A (the enablement cherry-pick) has merged into the release
   branch, the `release-protection` ruleset is active and the branch is verified at its cut SHA.
-  Until then a dispatch from the branch fails at the environment, safely.
+  A further precondition (design F5): on npmjs.com, `motebit`'s trusted publisher must pin
+  motebit/motebit, `release.yml` AND environment `npm-publish`; without that pin the branch
+  rule protects nothing. The founder confirmed the pin on 2026-12-18 for all 13 public
+  packages; re-check it before adding the rule. Until then a dispatch from the branch fails at
+  the environment, safely.
 - **Train.** `release` and `train-publish` run only on `refs/heads/main`; nothing on the release
   branch versions or publishes changesets.
 
