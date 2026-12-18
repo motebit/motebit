@@ -46,7 +46,180 @@ const ANCESTRY =
 const TIER_E2E = "the contract script end to end: a PR into a release line";
 const PR_BASE = "format('origin/{0}', github.base_ref) }}";
 
+const C1 = "a release line reads only strict SemVer from the registry (cold review C1)";
+const FRESHLIB = "scripts/lib/publish-freshness.ts";
+const off = (cond: string) => `(false as boolean) && ${cond}`;
+
 const TAMPERS: TamperEntry[] = [
+  // ── Cold review: C1, P1, item 3, L1 ──
+  {
+    name: "C1: a malformed version key is not refused (NaN decides the line's top)",
+    edits: [
+      { file: LIB, from: "  if (bad.length > 0)\n", to: `  if (${off("bad.length > 0")})\n` },
+    ],
+    test: T_RELEASE,
+    red: `${C1} a malformed version key first, in the middle or last refuses the plan and the publish step`,
+  },
+  {
+    name: "C1: a malformed dist-tags.latest is not refused",
+    edits: [
+      {
+        file: LIB,
+        from: "  if (!STRICT_SEMVER.test(answer.latest))\n",
+        to: `  if (${off("!STRICT_SEMVER.test(answer.latest)")})\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: `${C1} a malformed dist-tags.latest refuses`,
+  },
+  {
+    name: "P1(a): the tag trusts dist-tags.latest alone",
+    edits: [
+      {
+        file: LIB,
+        from: '  return aboveLatest && aboveAll ? "latest" : legacyTag(line);\n',
+        to: '  return aboveLatest ? "latest" : legacyTag(line);\n',
+      },
+    ],
+    test: T_RELEASE,
+    red: "the tag never trusts a lagging dist-tags.latest (cold review P1(a)) latest only above the highest NON-pre-release npm has in any line, and above dist-tags.latest",
+  },
+  {
+    name: "P1(b): the publish step's recompute reads the cacheable abbreviated document",
+    edits: [
+      {
+        file: CLI,
+        from: "      registry.set(a.name, await askRegistry(REGISTRY, a.name, fetch, 20_000, { fresh: true }));\n",
+        to: "      registry.set(a.name, await askRegistry(REGISTRY, a.name, fetch, 20_000));\n",
+      },
+    ],
+    test: T_RELEASE,
+    red: `${E2E_CLI} the publish step's recompute bypasses caches: the full document, no-cache, a URL no cache has seen`,
+  },
+  {
+    name: "P1(b): a fresh read uses the plain URL (a CDN cache hit)",
+    edits: [
+      {
+        file: FRESHLIB,
+        from: "  const url = options.fresh\n",
+        to: "  const url = (false as boolean)\n",
+      },
+    ],
+    test: T_RELEASE,
+    red: `${E2E_CLI} the publish step's recompute bypasses caches: the full document, no-cache, a URL no cache has seen`,
+  },
+  {
+    name: "P1(c): checkTagReadback never calls latest-moved wrong",
+    edits: [
+      {
+        file: LIB,
+        from: "  if (distTags.latest === version)\n",
+        to: `  if (${off("distTags.latest === version")})\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: "checkTagReadback (cold review P1(c)) legacy: ok when the tag is ours and latest is not; wrong at once when latest moved to us; pending otherwise",
+  },
+  {
+    name: "P1(c): verify does not read the dist-tags back",
+    edits: [
+      {
+        file: CLI,
+        from: '  if (ref.kind === "release") {\n',
+        to: `  if (${off('ref.kind === "release"')}) {\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: `${E2E_CLI} verify fails loudly when latest moved to the version it published under legacy-2-3`,
+  },
+  {
+    name: "P1(c): verify treats a wrong read-back as pending",
+    edits: [
+      {
+        file: CLI,
+        from: '          if (r.state === "wrong")\n',
+        to: `          if (${off('r.state === "wrong"')})\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: `${E2E_CLI} verify fails loudly when latest moved to the version it published under legacy-2-3`,
+  },
+  {
+    name: "item 3: a line of only pre-releases counts as published",
+    edits: [
+      {
+        file: LIB,
+        from: "  return inLine(versions, line).some(isRelease)\n",
+        to: "  return inLine(versions, line).length > 0\n",
+      },
+    ],
+    test: T_RELEASE,
+    red: "a line of only pre-releases is not a published line (cold review item 3) refuses a line whose only versions are pre-releases, in the plan and the publish step",
+  },
+  {
+    name: "L1: verify does not check the provenance claims",
+    edits: [
+      {
+        file: CLI,
+        from: "      const claims = await provenanceClaimProblems(a, dist.attestationsUrl);\n",
+        to: "      const claims: string[] = [];\n",
+      },
+    ],
+    test: T_RELEASE,
+    red: `${E2E_CLI} verify fails closed on provenance that does not name this ref, workflow file and commit; passes when it does, on main too`,
+  },
+  {
+    name: "L1: provenance workflow.ref is not compared",
+    edits: [
+      {
+        file: LIB,
+        from: "  if (wf?.ref !== expected.ref)\n",
+        to: `  if (${off("wf?.ref !== expected.ref")})\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: "provenanceProblems (design rev 2.1 §8, L1) fails on each mismatched field",
+  },
+  {
+    name: "L1: provenance gitCommit is not compared",
+    edits: [
+      {
+        file: LIB,
+        from: "  if (commit !== expected.commit)\n",
+        to: `  if (${off("commit !== expected.commit")})\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: "provenanceProblems (design rev 2.1 §8, L1) fails on each mismatched field",
+  },
+  // ── Cold review: L-c (owners), L-a (TURBO on a release-line push) ──
+  ...(
+    [
+      "scripts/lib/security-publish.ts",
+      "scripts/security-publish.ts",
+      "scripts/lib/publish-freshness.ts",
+      "scripts/lib/release-ref.ts",
+    ] as const
+  ).map((p): TamperEntry => ({
+    name: `CODEOWNERS: ${p} is no longer owned`,
+    edits: [{ file: ".github/CODEOWNERS", from: `/${p} @hakimlabs\n`, to: "" }],
+    test: "scripts/__tests__/classify-autonomy-tier.test.ts",
+    red: `the boundary is owned ${p} is owned by @hakimlabs`,
+    only: true,
+  })),
+  {
+    name: "ci.yml: TURBO_TOKEN granted on any push again (a release-line push writes main's cache)",
+    edits: [
+      {
+        file: CI_YML,
+        from: "  TURBO_TOKEN: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && secrets.TURBO_TOKEN || '' }}\n",
+        to: "  TURBO_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && secrets.TURBO_TOKEN || '' }}\n",
+      },
+    ],
+    test: T_PREPUSH,
+    red: "least privilege: the token grant and the turbo secrets the real ci.yml grants the secrets to push / merge_group only, and contents: read",
+    only: true,
+  },
   // ── The one rule ──
   {
     name: "release-ref: the rule is not anchored at the end (release/motebit-2.3.x/evil passes)",
@@ -175,8 +348,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: LIB,
-        from: "    } else if (compareVersions(pkg.version, top) <= 0) {\n      refusals.push(\n        `${name}@${pkg.version} is not above the highest version npm has in its line",
-        to: "    } else if ((false as boolean) && compareVersions(pkg.version, top) <= 0) {\n      refusals.push(\n        `${name}@${pkg.version} is not above the highest version npm has in its line",
+        from: "    } else if (cmp > 0) {\n      previous = top;\n",
+        to: "    } else if (cmp > 0 || (true as boolean)) {\n      previous = top;\n",
       },
     ],
     test: T_RELEASE,
@@ -199,8 +372,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: LIB,
-        from: "    } else if (options.rehearsal && compareVersions(pkg.version, top) === 0) {\n",
-        to: "    } else if ((false as boolean) && options.rehearsal && compareVersions(pkg.version, top) === 0) {\n",
+        from: "    } else if (options.rehearsal && cmp === 0) {\n",
+        to: "    } else if ((false as boolean) && options.rehearsal && cmp === 0) {\n",
       },
     ],
     test: T_RELEASE,
@@ -212,7 +385,7 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: LIB,
-        from: '  return compareVersions(version, latest) > 0 ? "latest" : legacyTag(line);\n',
+        from: '  return aboveLatest && aboveAll ? "latest" : legacyTag(line);\n',
         to: '  return "latest";\n',
       },
     ],
@@ -248,8 +421,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: LIB,
-        from: "    if (!clean.ok) {\n      refusals.push(clean.reason);\n      continue;\n    }\n    const tag",
-        to: "    if (!clean.ok) {\n      continue;\n    }\n    const tag",
+        from: "    if (!clean.ok) {\n      refusals.push(clean.reason);\n      continue;\n    }\n    const noLine",
+        to: "    if (!clean.ok) {\n      continue;\n    }\n    const noLine",
       },
     ],
     test: T_RELEASE,
@@ -260,8 +433,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: LIB,
-        from: "    if (top === null || compareVersions(a.version, top) <= 0) {\n",
-        to: "    if ((false as boolean) && (top === null || compareVersions(a.version, top) <= 0)) {\n",
+        from: "    if (!(top !== null && compareVersions(a.version, top) > 0)) {\n",
+        to: "    if ((false as boolean) && !(top !== null && compareVersions(a.version, top) > 0)) {\n",
       },
     ],
     test: T_RELEASE,
