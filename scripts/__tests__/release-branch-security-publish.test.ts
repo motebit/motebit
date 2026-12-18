@@ -612,6 +612,40 @@ describe("a line of only pre-releases is not a published line (cold review item 
 });
 
 describe("checkTagReadback (cold review P1(c))", () => {
+  it("never ok on a read-back the publish step would refuse: no versions, ours missing, or a key outside strict SemVer (delta review)", () => {
+    for (const tag of ["latest", "legacy-2-3"]) {
+      const tags = { latest: tag === "latest" ? "2.3.1" : "3.0.0", "legacy-2-3": "2.3.1" };
+      for (const versions of [
+        null,
+        [],
+        ["2.3.0"],
+        ["2.3.1", "v3.0.0"],
+        ["2.3.1", "3.0.0.1"],
+        ["2.3.1", "2.3"],
+        ["2.3.1", "03.0.0"],
+      ])
+        expect(
+          checkTagReadback("2.3.1", tag, tags, versions).state,
+          `${tag} ${JSON.stringify(versions)}`,
+        ).toBe("pending");
+      // Control: the same tags over a clean list that includes ours.
+      expect(checkTagReadback("2.3.1", tag, tags, ["2.3.0", "2.3.1"]).state, tag).toBe("ok");
+    }
+  });
+
+  it("latest: wrong at once for a released version above ours in the same major, ordered numerically (delta review)", () => {
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1" }, ["2.3.1", "2.4.0"]).state).toBe(
+      "wrong",
+    );
+    expect(
+      checkTagReadback("2.9.6", "latest", { latest: "2.9.6" }, ["2.9.6", "2.10.0"]).state,
+    ).toBe("wrong");
+    // Control: only lower versions (2.9.6 is below 2.10.1 numerically, not as text).
+    expect(
+      checkTagReadback("2.10.1", "latest", { latest: "2.10.1" }, ["2.9.6", "2.10.0", "2.10.1"]),
+    ).toEqual({ state: "ok" });
+  });
+
   const V = ["2.3.0", "2.3.1", "3.0.0"];
   const LINE_ONLY = ["2.2.9", "2.3.0", "2.3.1", "3.0.0-rc.1"];
   it("legacy: ok when the tag is ours and latest is not; wrong at once when latest moved to us; pending otherwise", () => {
@@ -640,6 +674,11 @@ describe("checkTagReadback (cold review P1(c))", () => {
     expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1", next: "3.0.0" }, V)).toEqual({
       state: "wrong",
       reason: "published under latest, but npm has the released 3.0.0 above 2.3.1",
+    });
+    // Build metadata does not make a pre-release (SemVer §10; cleanAnswer accepts it too).
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1" }, ["2.3.1", "3.0.0+b"])).toEqual({
+      state: "wrong",
+      reason: "published under latest, but npm has the released 3.0.0+b above 2.3.1",
     });
     // A pre-release above ours is not a release: still ok.
     expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1" }, LINE_ONLY).state).toBe("ok");

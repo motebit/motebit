@@ -169,8 +169,15 @@ export const STRICT_SEMVER =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
 /** A strict SemVer version with no pre-release and no build metadata. */
+/**
+ * A strict SemVer version that is not a pre-release. Build metadata does not
+ * make a version a pre-release (SemVer §10: it does not affect precedence, so
+ * `3.0.0+b` ranks as 3.0.0), and `cleanAnswer` accepts it as well-formed, so
+ * it counts as released here too: the two readers agree on the grammar.
+ */
 function isRelease(v: string): boolean {
-  return STRICT_SEMVER.test(v) && !v.includes("-") && !v.includes("+");
+  const m = STRICT_SEMVER.exec(v);
+  return m !== null && m[4] === undefined;
 }
 
 /** Every version npm has in `line` (`<major>.<minor>.*`). */
@@ -508,13 +515,31 @@ export function checkTagReadback(
   distTags: Readonly<Record<string, string>>,
   versions: readonly string[] | null,
 ): TagReadback {
+  // Wrong whatever else the document says: a legacy publish that took latest.
+  if (tag !== "latest" && distTags.latest === version)
+    return {
+      state: "wrong",
+      reason: `published under ${tag}, but dist-tags.latest moved to ${version}`,
+    };
+  // Never ok on a document the publish step would have refused: it must list
+  // its versions, every key strict SemVer (cleanAnswer's grammar), and ours
+  // among them. Such a read is not yet evidence, so it is pending (and a
+  // failure if it never becomes clean).
+  if (versions === null)
+    return { state: "pending", reason: "the read-back document lists no versions" };
+  const malformed = versions.filter((v) => !STRICT_SEMVER.test(v));
+  if (malformed.length > 0)
+    return {
+      state: "pending",
+      reason: `the read-back lists version key(s) ${malformed.map((v) => JSON.stringify(v)).join(", ")} that are not strict SemVer`,
+    };
+  if (!versions.includes(version))
+    return { state: "pending", reason: `the read-back's versions do not yet include ${version}` };
   if (tag === "latest") {
     // Not only "npm did what the step asked": the choice itself must still be
     // right. A released version above ours (a 3.0.0 the recompute missed)
     // means `latest` now points backwards. Read directly, never via
     // releaseTag (after the publish it always says legacy).
-    if (versions === null)
-      return { state: "pending", reason: "the read-back document lists no versions" };
     const above = versions.filter((v) => isRelease(v) && compareVersions(v, version) > 0);
     if (above.length > 0)
       return {
@@ -529,11 +554,6 @@ export function checkTagReadback(
           state: "pending",
           reason: `published under latest, but dist-tags.latest is ${JSON.stringify(distTags.latest ?? null)}, not ${version}`,
         };
-  if (distTags.latest === version)
-    return {
-      state: "wrong",
-      reason: `published under ${tag}, but dist-tags.latest moved to ${version}`,
-    };
   return distTags[tag] === version
     ? { state: "ok" }
     : {

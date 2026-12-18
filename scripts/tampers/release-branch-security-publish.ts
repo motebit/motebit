@@ -47,6 +47,7 @@ const TIER_E2E = "the contract script end to end: a PR into a release line";
 const PR_BASE = "format('origin/{0}', github.base_ref) }}";
 
 const C1 = "a release line reads only strict SemVer from the registry (cold review C1)";
+const READBACK = "checkTagReadback (cold review P1(c))";
 const FRESHLIB = "scripts/lib/publish-freshness.ts";
 const off = (cond: string) => `(false as boolean) && ${cond}`;
 
@@ -113,8 +114,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: LIB,
-        from: "  if (distTags.latest === version)\n",
-        to: `  if (${off("distTags.latest === version")})\n`,
+        from: '  if (tag !== "latest" && distTags.latest === version)\n',
+        to: `  if (${off('tag !== "latest" && distTags.latest === version')})\n`,
       },
     ],
     test: T_RELEASE,
@@ -246,6 +247,55 @@ const TAMPERS: TamperEntry[] = [
     edits: [{ file: CLI, from: "const POLL_ATTEMPTS = 100;\n", to: "const POLL_ATTEMPTS = 3;\n" }],
     test: T_RELEASE,
     red: `${E2E_CLI} verify fails closed when the attestations never answer, only after the bound`,
+  },
+  // ── Delta review: read-back strictness, C-1 coverage ──
+  {
+    name: "C-1: a released version above ours counts only from another major",
+    edits: [
+      {
+        file: LIB,
+        from: "    const above = versions.filter((v) => isRelease(v) && compareVersions(v, version) > 0);\n",
+        to: '    const above = versions.filter(\n      (v) => isRelease(v) && compareVersions(v, version) > 0 && v.split(".")[0] !== version.split(".")[0],\n    );\n',
+      },
+    ],
+    test: T_RELEASE,
+    red: `${READBACK} latest: wrong at once for a released version above ours in the same major, ordered numerically (delta review)`,
+  },
+  {
+    name: "C-1: 'above' compared as text (2.10.0 sorts below 2.9.6)",
+    edits: [
+      {
+        file: LIB,
+        from: "    const above = versions.filter((v) => isRelease(v) && compareVersions(v, version) > 0);\n",
+        to: "    const above = versions.filter((v) => isRelease(v) && v > version);\n",
+      },
+    ],
+    test: T_RELEASE,
+    red: `${READBACK} latest: wrong at once for a released version above ours in the same major, ordered numerically (delta review)`,
+  },
+  {
+    name: "read-back: ok without the published version in the versions list",
+    edits: [
+      {
+        file: LIB,
+        from: "  if (!versions.includes(version))\n",
+        to: `  if (${off("!versions.includes(version)")})\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: `${READBACK} never ok on a read-back the publish step would refuse: no versions, ours missing, or a key outside strict SemVer (delta review)`,
+  },
+  {
+    name: "read-back: ok over a version key outside strict SemVer",
+    edits: [
+      {
+        file: LIB,
+        from: "  if (malformed.length > 0)\n",
+        to: `  if (${off("malformed.length > 0")})\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: `${READBACK} never ok on a read-back the publish step would refuse: no versions, ours missing, or a key outside strict SemVer (delta review)`,
   },
   // ── Cold review: L-c (owners), L-a (TURBO on a release-line push) ──
   ...(
