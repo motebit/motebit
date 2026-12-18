@@ -168,7 +168,6 @@ export const RELEASE_LINE_PACKAGE = "motebit";
 export const STRICT_SEMVER =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
-/** A strict SemVer version with no pre-release and no build metadata. */
 /**
  * A strict SemVer version that is not a pre-release. Build metadata does not
  * make a version a pre-release (SemVer §10: it does not affect precedence, so
