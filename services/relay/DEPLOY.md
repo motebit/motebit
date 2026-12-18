@@ -46,7 +46,7 @@ curl https://relay.motebit.com/health
 
 The workflow at `.github/workflows/deploy-sync.yml` auto-deploys on push to `main` when files in `services/relay/` or dependent packages change.
 
-**Required GitHub secret:** `FLY_API_TOKEN` — generate via `flyctl tokens create deploy`.
+**Required GitHub secret:** `FLY_API_TOKEN`, held only as a secret of the `deploy` environment (whose deployment policy admits only `main`), with no repository-level copy. It is an org-scoped Fly token, generated with `fly tokens create org`, so its reach is every app in that Fly organization.
 
 ## Environment Variables
 
