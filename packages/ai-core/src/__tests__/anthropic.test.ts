@@ -313,6 +313,9 @@ describe("modelRejectsSamplingParams — Opus 4.7+/Claude-5 request-shape guard"
       // Haiku 5.5 — the picker's fast tier; unlike Haiku 4.5 it 400s on
       // non-default sampling values and `budget_tokens`.
       "claude-haiku-5-5",
+      // Fable 5.2 — reported missing by the catalog-drift gate (#1250);
+      // same Fable family as 5 / 5.1 (regex unchanged).
+      "claude-fable-5-2",
     ]) {
       expect(modelRejectsSamplingParams(m)).toBe(true);
     }

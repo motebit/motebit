@@ -35,6 +35,22 @@ describe("ANTHROPIC_PICKER (#654)", () => {
   });
 });
 
+describe("ANTHROPIC_MODELS tracks the live catalog (#1250)", () => {
+  // The scheduled check-model-catalog-drift run 49482694933 (2026-12-15)
+  // reported both rows below. Pinned so a revert cannot pass offline.
+  it("carries the live claude-fable-5-2, selectable by id but off the curated rows", () => {
+    expect((ANTHROPIC_MODELS as readonly string[]).includes("claude-fable-5-2")).toBe(true);
+    expect(providerAcceptsModel("anthropic", "claude-fable-5-2")).toBe(true);
+    expect(ANTHROPIC_PICKER.some((o) => o.id === "claude-fable-5-2")).toBe(false);
+  });
+
+  it("no longer offers the retired claude-sonnet-4-5-20250929 (it would 404 a real user)", () => {
+    expect((ANTHROPIC_MODELS as readonly string[]).includes("claude-sonnet-4-5-20250929")).toBe(
+      false,
+    );
+  });
+});
+
 describe("pickerOptionsWithStored", () => {
   it("selects the default row when nothing is stored", () => {
     for (const stored of [undefined, null, "", "   "]) {
