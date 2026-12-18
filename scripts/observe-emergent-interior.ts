@@ -29,7 +29,7 @@
  *
  * Usage (2 + N real billed calls, small):
  *   ANTHROPIC_API_KEY=sk-... npx tsx scripts/observe-emergent-interior.ts
- *   OBSERVE_MODEL=claude-sonnet-4-5-20250929 (default) to override.
+ *   OBSERVE_MODEL=claude-sonnet-4-6 (default) to override.
  *
  * Precedent: scripts/validate-extended-thinking-live.ts (env key, real
  * calls, console report, exit codes).
@@ -56,7 +56,7 @@ if (!API_KEY) {
   console.error("ANTHROPIC_API_KEY not set — this harness makes real billed calls.");
   process.exit(1);
 }
-const MODEL = process.env["OBSERVE_MODEL"] ?? "claude-sonnet-4-5-20250929";
+const MODEL = process.env["OBSERVE_MODEL"] ?? "claude-sonnet-4-6";
 const MOTE = "mote-observe";
 
 // ── The seeded interior ─────────────────────────────────────────────
