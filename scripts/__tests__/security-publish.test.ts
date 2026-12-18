@@ -35,7 +35,13 @@ const sdk = pkg("@m/sdk", "2.10.0");
 const cli = pkg("cli", "2.2.2", { "@m/verifier": "workspace:^", "@m/sdk": "workspace:*" });
 const workspace = [crypto, verifier, sdk, cli];
 
-const published = (latest: string): RegistryAnswer => ({ kind: "published", latest });
+// Main reads only `latest`: these answers list no versions, and main must not need them.
+const published = (latest: string): RegistryAnswer => ({
+  kind: "published",
+  latest,
+  versions: null,
+  distTags: { latest },
+});
 const registry = new Map<string, RegistryAnswer>([
   ["@m/crypto", published("4.0.0")],
   ["@m/verifier", published("1.14.1")],
@@ -331,12 +337,25 @@ describe("publish authority across every workflow", () => {
   });
 
   it("a push runs prepare, which cannot publish; train-publish follows it, never in version mode", () => {
-    expect(jobs.release!.if).toBe("github.event_name == 'push'");
+    expect(jobs.release!.if).toBe("github.event_name == 'push' && github.ref == 'refs/heads/main'");
     expect(canPublish(jobs.release!, release.doc)).toEqual([]);
     expect(jobs["train-publish"]!.needs).toBe("release");
     expect(jobs["train-publish"]!.if).toBe(
-      "needs.release.outputs.state != 'version-mode' && needs.release.outputs.ahead != '0'",
+      "github.ref == 'refs/heads/main' && needs.release.outputs.state != 'version-mode' && needs.release.outputs.ahead != '0'",
     );
+  });
+
+  it("the train (release, train-publish) runs only on refs/heads/main, whatever a branch copy's triggers", () => {
+    // rev 2.1 §4: the release line carries this file; its copy must never run
+    // the train. The main-only conjunct leads each `if` (no `||` anywhere).
+    for (const j of ["release", "train-publish"]) {
+      const cond = jobs[j]!.if ?? "";
+      expect(cond, j).not.toMatch(/\|\|/);
+      expect(
+        cond.split("&&").map((c) => c.trim()),
+        j,
+      ).toContain("github.ref == 'refs/heads/main'");
+    }
   });
 
   it("a dispatch runs only security-publish, read-only on contents", () => {
@@ -358,12 +377,14 @@ describe("publish authority across every workflow", () => {
       expect(c(j)).toEqual({ group: "npm-publish", "cancel-in-progress": false });
   });
 
-  it("security-publish re-reads main's head immediately before publishing", () => {
+  it("security-publish re-reads the dispatched branch's head immediately before publishing", () => {
     const names = (jobs["security-publish"]!.steps ?? []).map((s) => s.name);
     const publish = names.indexOf("Publish (dependency order)");
-    expect(names[publish - 1]).toBe("Main is still the authorized commit");
+    expect(names[publish - 1]).toBe("The dispatched branch is still at the authorized commit");
     const check = jobs["security-publish"]!.steps![publish - 1]!.run ?? "";
-    expect(check).toMatch(/git ls-remote [^\n]* refs\/heads\/main/);
+    // $GITHUB_REF, the dispatched branch (main or a release line), never a hard-coded main.
+    expect(check).toMatch(/git ls-remote [^\n]* "\$GITHUB_REF" \| cut -f1\)/);
+    expect(check).not.toMatch(/refs\/heads\/main/);
     expect(check).toMatch(/\[ "\$HEAD" = "\$INPUT_SHA" \] \|\| \{[^}]*exit 1; \}/);
   });
 

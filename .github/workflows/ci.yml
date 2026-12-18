@@ -1,10 +1,13 @@
 name: CI
 
 on:
+  # main, and every maintenance release line (release/motebit-<major>.<minor>.x;
+  # the anchored rule is scripts/lib/release-ref.ts, which check-prepush-subset
+  # holds this filter equal to).
   push:
-    branches: [main]
+    branches: [main, "release/motebit-[0-9]+.[0-9]+.x"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/motebit-[0-9]+.[0-9]+.x"]
   # The merge queue (docs/ops/merge-queue.md). Every required check (check,
   # format, e2e, sibling-audit, changeset) must REPORT on this event or the
   # queue waits forever — and must run for real: the queue exists to test the
@@ -32,8 +35,10 @@ permissions:
 # when absent the cache silently no-ops and CI falls back to local build,
 # so forks / first-boot runs degrade gracefully.
 #
-# The two secrets are granted only on push-to-main and merge_group runs. On
-# every other event (pull_request included) they are '' and turbo reports
+# The two secrets are granted only on push-to-main (github.ref ==
+# refs/heads/main, so not on a push to a release/motebit-<major>.<minor>.x line,
+# whose build must never write the cache main restores) and merge_group runs.
+# On every other event (pull_request included) they are '' and turbo reports
 # "Remote caching disabled", so PR code that does not edit ci.yml (install
 # lifecycle scripts, tests) never receives the Turbo secrets and cannot upload
 # artifacts a later main / merge-queue build restores. What this does NOT stop:
@@ -46,9 +51,9 @@ permissions:
 # secrets in a branch-restricted environment) is deferred. The cost: a
 # same-repo PR run builds without the remote cache, as fork PRs always have.
 env:
-  TURBO_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && secrets.TURBO_TOKEN || '' }}
+  TURBO_TOKEN: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && secrets.TURBO_TOKEN || '' }}
   TURBO_TEAM: ${{ vars.TURBO_TEAM }}
-  TURBO_REMOTE_CACHE_SIGNATURE_KEY: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY || '' }}
+  TURBO_REMOTE_CACHE_SIGNATURE_KEY: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY || '' }}
 
 jobs:
   # `check` is a REQUIRED status check (branch protection + the merge queue,
@@ -905,7 +910,7 @@ jobs:
 
       - name: Sibling boundary audit
         env:
-          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}
+          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref) }}
         run: |
           set -o pipefail
           git diff --name-only "$DIFF_BASE...HEAD" | npx tsx scripts/check-sibling-boundaries.ts
@@ -1169,5 +1174,5 @@ jobs:
         # a changeset — docs/test/service/CI-only PRs pass. Derives the published
         # set from package.json (no hardcoded list). See the script header.
         env:
-          CHANGESET_BASE_REF: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}
+          CHANGESET_BASE_REF: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref) }}
         run: npx tsx scripts/check-changeset-required.ts

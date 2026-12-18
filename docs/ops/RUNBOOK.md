@@ -421,7 +421,10 @@ publish carries no provenance.
 4. **Publish at once.** As soon as the PR merges, dispatch again with the merge commit's SHA and
    `dry-run` off, and approve. The job refuses unless each version is strictly ahead of npm. It
    publishes the packed tarballs in order, checks that the registry serves each with the packed
-   sha512 and a provenance attestation, and runs `npm audit signatures` on a clean install.
+   sha512 and a provenance attestation whose SLSA claims name this build (`workflow.ref` is the
+   dispatched ref, `workflow.path` is `.github/workflows/release.yml`, `gitCommit` is the
+   authorized SHA; anything missing or different fails the run), and runs
+   `npm audit signatures` on a clean install.
    Just before publishing, the job re-reads main's head and refuses if anything merged after
    the dispatch; dispatch again for the new head.
    If the merge's own push also asks for `train-publish` approval (main ahead of npm, no
@@ -437,6 +440,46 @@ The job refuses before building when: main has moved past the SHA; a package is 
 twice; a version is behind npm, a first publish, or (outside a dry run) equal to npm's; a
 dependency is listed after its dependent; or an unlisted public dependency is not on the
 registry. The rules are in `scripts/lib/security-publish.ts`.
+
+#### From a maintenance release line (`release/motebit-X.Y.x`)
+
+A fix for an older CLI line (for example 2.3.x after 3.0.0 shipped) is published from its
+release branch, never from main (design: release-branch security-publish rev 2.1).
+
+- **Dispatch** Actions → Release → Run workflow on the branch `release/motebit-X.Y.x` itself,
+  with that branch's head SHA. The ref must match `^release/motebit-[0-9]+\.[0-9]+\.x$` exactly
+  (`scripts/lib/release-ref.ts`); any other ref, including `release/motebit-X.Y.x/<anything>`,
+  is refused. Just before publishing the job re-reads that branch's head (`$GITHUB_REF`), not
+  main's.
+- **Only `motebit`.** The package list must be exactly `motebit`, at a plain `X.Y.z` in the
+  branch's own line.
+- **Line rules** (instead of "strictly ahead of npm's latest"): npm must already have a released
+  (non-pre-release) `X.Y.z`; the version must not be on npm and must be above every version npm
+  has in `X.Y.*`; every public workspace dependency's pinned version must be one npm has (not
+  necessarily its latest). A registry document with any version key or `dist-tags.latest` that
+  is not strict SemVer is refused as unclean.
+- **Tag.** The job chooses, never the operator: `latest` when the version is above npm's
+  `dist-tags.latest` AND above every released version npm has, otherwise `legacy-X-Y`. The
+  Publish step recomputes it from a fresh registry read (full document, no-cache, a unique URL)
+  immediately before `npm publish --tag <tag>`; if the registry does not answer, nothing
+  publishes. After a real publish, verify reads the dist-tags back and fails loudly if `latest`
+  moved to the new version when the tag was `legacy-X-Y`, or never moved when it was `latest`;
+  then move the tags by hand (`npm dist-tag add`).
+- **Rehearsals.** A dry run also accepts a version equal to the highest npm has in the line, so
+  rehearsal 1 runs on the branch at the released version; the Publish step skips any version npm
+  already has (by membership in its versions, not by comparison with `latest`), and a new
+  version runs `npm publish --dry-run --tag <tag>`. Every refusal (ref, package, line,
+  dependency) is the same as in a real run. The tag is printed either way.
+- **Environment.** The `npm-publish` environment's branch rule for `release/motebit-X.Y.x` is
+  added by the founder only after PR-A (the enablement cherry-pick) has merged into the release
+  branch, the `release-protection` ruleset is active and the branch is verified at its cut SHA.
+  A further precondition (design F5): on npmjs.com, `motebit`'s trusted publisher must pin
+  motebit/motebit, `release.yml` AND environment `npm-publish`; without that pin the branch
+  rule protects nothing. The founder confirmed the pin on 2026-12-18 for all 13 public
+  packages; re-check it before adding the rule. Until then a dispatch from the branch fails at
+  the environment, safely.
+- **Train.** `release` and `train-publish` run only on `refs/heads/main`; nothing on the release
+  branch versions or publishes changesets.
 
 ---
 
