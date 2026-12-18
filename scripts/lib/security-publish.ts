@@ -506,7 +506,22 @@ export function checkTagReadback(
   version: string,
   tag: string,
   distTags: Readonly<Record<string, string>>,
+  versions: readonly string[] | null,
 ): TagReadback {
+  if (tag === "latest") {
+    // Not only "npm did what the step asked": the choice itself must still be
+    // right. A released version above ours (a 3.0.0 the recompute missed)
+    // means `latest` now points backwards. Read directly, never via
+    // releaseTag (after the publish it always says legacy).
+    if (versions === null)
+      return { state: "pending", reason: "the read-back document lists no versions" };
+    const above = versions.filter((v) => isRelease(v) && compareVersions(v, version) > 0);
+    if (above.length > 0)
+      return {
+        state: "wrong",
+        reason: `published under latest, but npm has the released ${above.join(", ")} above ${version}`,
+      };
+  }
   if (tag === "latest")
     return distTags.latest === version
       ? { state: "ok" }

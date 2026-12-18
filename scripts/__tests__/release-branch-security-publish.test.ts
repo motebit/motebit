@@ -612,20 +612,37 @@ describe("a line of only pre-releases is not a published line (cold review item 
 });
 
 describe("checkTagReadback (cold review P1(c))", () => {
+  const V = ["2.3.0", "2.3.1", "3.0.0"];
+  const LINE_ONLY = ["2.2.9", "2.3.0", "2.3.1", "3.0.0-rc.1"];
   it("legacy: ok when the tag is ours and latest is not; wrong at once when latest moved to us; pending otherwise", () => {
     expect(
-      checkTagReadback("2.3.1", "legacy-2-3", { latest: "3.0.0", "legacy-2-3": "2.3.1" }),
+      checkTagReadback("2.3.1", "legacy-2-3", { latest: "3.0.0", "legacy-2-3": "2.3.1" }, V),
     ).toEqual({ state: "ok" });
     expect(
-      checkTagReadback("2.3.1", "legacy-2-3", { latest: "2.3.1", "legacy-2-3": "2.3.1" }).state,
+      checkTagReadback("2.3.1", "legacy-2-3", { latest: "2.3.1", "legacy-2-3": "2.3.1" }, V).state,
     ).toBe("wrong");
-    expect(checkTagReadback("2.3.1", "legacy-2-3", { latest: "3.0.0" }).state).toBe("pending");
+    expect(checkTagReadback("2.3.1", "legacy-2-3", { latest: "3.0.0" }, V).state).toBe("pending");
   });
 
   it("latest: ok only when latest is ours, pending (then a failure) when it never becomes ours", () => {
-    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1" })).toEqual({ state: "ok" });
-    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.0" }).state).toBe("pending");
-    expect(checkTagReadback("2.3.1", "latest", {}).state).toBe("pending");
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1" }, LINE_ONLY)).toEqual({
+      state: "ok",
+    });
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.0" }, LINE_ONLY).state).toBe(
+      "pending",
+    );
+    expect(checkTagReadback("2.3.1", "latest", {}, LINE_ONLY).state).toBe("pending");
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1" }, null).state).toBe("pending");
+  });
+
+  it("latest: wrong at once when npm has a released version above ours, even if npm did what the step asked (round-2 C-1)", () => {
+    // The probe: npm moved latest to 2.3.1 as asked, but 3.0.0 is published.
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1", next: "3.0.0" }, V)).toEqual({
+      state: "wrong",
+      reason: "published under latest, but npm has the released 3.0.0 above 2.3.1",
+    });
+    // A pre-release above ours is not a release: still ok.
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1" }, LINE_ONLY).state).toBe("ok");
   });
 });
 
@@ -677,7 +694,10 @@ describe("security-publish.ts from a release line, end to end (stubbed registry 
       status: number;
       dryRun: boolean;
       doc?: unknown;
+      /** The attestations body: an object (served as JSON) or raw text. */
       attestations?: unknown;
+      /** Attestation reads that fail first (alternating 503 and a thrown network error). */
+      attestationFailures?: number;
       tags?: { name: string; version: string; tag: string }[];
       inputSha?: string;
     },
@@ -703,10 +723,17 @@ describe("security-publish.ts from a release line, end to end (stubbed registry 
       stub,
       [
         `import { appendFileSync } from "node:fs";`,
+        `let attestationCalls = 0;`,
         `globalThis.fetch = async (url, init = {}) => {`,
         `  appendFileSync(${JSON.stringify(reqLog)}, JSON.stringify({ url: String(url), headers: init.headers ?? {} }) + "\\n");`,
-        `  if (String(url).includes("/-/npm/v1/attestations/"))`,
-        `    return new Response(${JSON.stringify(JSON.stringify(o.attestations ?? {}))}, { status: 200 });`,
+        `  if (String(url).includes("/-/npm/v1/attestations/")) {`,
+        `    attestationCalls++;`,
+        `    if (attestationCalls <= ${o.attestationFailures ?? 0}) {`,
+        `      if (attestationCalls % 2 === 0) throw new Error("socket hang up");`,
+        `      return new Response("upstream", { status: 503 });`,
+        `    }`,
+        `    return new Response(${JSON.stringify(typeof o.attestations === "string" ? o.attestations : JSON.stringify(o.attestations ?? {}))}, { status: 200 });`,
+        `  }`,
         `  return new Response(${JSON.stringify(JSON.stringify(doc))}, { status: ${o.status} });`,
         `};`,
         "",
@@ -829,11 +856,28 @@ describe("security-publish.ts from a release line, end to end (stubbed registry 
       status: 200,
       dryRun: false,
       tags: LATEST,
-      doc: tagsDoc({ latest: "2.3.0" }),
+      // No release above 2.3.1 (the line is still the newest): only latest never arrives.
+      doc: { "dist-tags": { latest: "2.3.0" }, versions: { "2.3.0": {}, "2.3.1": {} } },
       attestations: good(),
     });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/dist-tags\.latest is "2\.3\.0", not 2\.3\.1 after 100 reads/);
+  });
+
+  it("verify fails at once when a latest publish sits below a released version npm has (round-2 C-1)", () => {
+    const r = run("verify", {
+      ref: RELEASE_REF,
+      status: 200,
+      dryRun: false,
+      tags: LATEST,
+      doc: tagsDoc({ latest: "2.3.1", next: "3.0.0" }),
+      attestations: good(),
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(
+      "published under latest, but npm has the released 3.0.0 above 2.3.1",
+    );
+    expect(r.requests.filter((q) => q.url.includes("motebit-fresh="))).toHaveLength(1);
   });
 
   it("verify fails closed on provenance that does not name this ref, workflow file and commit; passes when it does, on main too", () => {
@@ -868,6 +912,50 @@ describe("security-publish.ts from a release line, end to end (stubbed registry 
     });
     expect(main.status, main.stderr).toBe(0);
     expect(main.npm).toMatch(/audit signatures/);
+  });
+
+  // Round-2 P-1: the attestation can lag the publish; main's verify must not go red on a blip.
+  const MAIN = "refs/heads/main";
+  const attestationReads = (r: { requests: { url: string }[] }) =>
+    r.requests.filter((q) => q.url.includes("/-/npm/v1/attestations/")).length;
+
+  it("verify polls the attestations: transient 5xx / network failures, then the right claims → passes", () => {
+    const r = run("verify", {
+      ref: MAIN,
+      status: 200,
+      dryRun: false,
+      attestations: attestations(slsa({ ref: MAIN })),
+      attestationFailures: 5,
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(attestationReads(r)).toBe(6);
+    expect(r.npm).toMatch(/audit signatures/);
+  });
+
+  it("verify fails closed when the attestations never answer, only after the bound", () => {
+    const r = run("verify", {
+      ref: MAIN,
+      status: 200,
+      dryRun: false,
+      attestations: attestations(slsa({ ref: MAIN })),
+      attestationFailures: 1000,
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/attestations unreadable after 100 reads/);
+    expect(attestationReads(r)).toBe(100);
+    expect(r.npm ?? "").not.toMatch(/audit signatures/);
+  });
+
+  it("verify fails at once on mismatched claims or a body that is not JSON (no retry)", () => {
+    for (const [what, body] of [
+      ["mismatch", attestations(slsa({ ref: RELEASE_REF }))],
+      ["garbage", "<html>not json</html>"],
+    ] as const) {
+      const r = run("verify", { ref: MAIN, status: 200, dryRun: false, attestations: body });
+      expect(r.status, what).toBe(1);
+      expect(r.stderr, what).toMatch(/provenance: /);
+      expect(attestationReads(r), what).toBe(1);
+    }
   });
 
   it("publish recomputes the tag from the registry and runs npm publish --dry-run --tag legacy-2-3", () => {

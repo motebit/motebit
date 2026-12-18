@@ -192,6 +192,61 @@ const TAMPERS: TamperEntry[] = [
     test: T_RELEASE,
     red: "provenanceProblems (design rev 2.1 §8, L1) fails on each mismatched field",
   },
+  // ── Round-2 cold review: C-1 (read-back judges the choice), P-1 (attestation polling) ──
+  {
+    name: "C-1: a latest publish below a released version npm has reads back ok",
+    edits: [
+      {
+        file: LIB,
+        from: "    if (above.length > 0)\n",
+        to: `    if (${off("above.length > 0")})\n`,
+      },
+    ],
+    test: T_RELEASE,
+    red: "checkTagReadback (cold review P1(c)) latest: wrong at once when npm has a released version above ours, even if npm did what the step asked (round-2 C-1)",
+  },
+  {
+    name: "P-1: a non-2xx attestations answer fails at once (no retry)",
+    edits: [
+      {
+        file: CLI,
+        from: "      last = `HTTP ${res.status}`;\n      continue;\n",
+        to: "      return [`${a.name}@${a.version} provenance: HTTP ${res.status}`];\n",
+      },
+    ],
+    test: T_RELEASE,
+    red: `${E2E_CLI} verify polls the attestations: transient 5xx / network failures, then the right claims → passes`,
+  },
+  {
+    name: "P-1: a network error on the attestations fails at once (no retry)",
+    edits: [
+      {
+        file: CLI,
+        from: "      last = err instanceof Error ? err.message : String(err);\n      continue;\n",
+        to: "      return [`${a.name}@${a.version} provenance: ${String(err)}`];\n",
+      },
+    ],
+    test: T_RELEASE,
+    red: `${E2E_CLI} verify polls the attestations: transient 5xx / network failures, then the right claims → passes`,
+  },
+  {
+    name: "P-1: a body that is not JSON is retried instead of failing at once",
+    edits: [
+      {
+        file: CLI,
+        from: "      return [`${a.name}@${a.version} provenance: the attestations document is not JSON`];\n",
+        to: '      last = "not JSON";\n      continue;\n',
+      },
+    ],
+    test: T_RELEASE,
+    red: `${E2E_CLI} verify fails at once on mismatched claims or a body that is not JSON (no retry)`,
+  },
+  {
+    name: "P-1: the attestation poll gives up before its bound",
+    edits: [{ file: CLI, from: "const POLL_ATTEMPTS = 100;\n", to: "const POLL_ATTEMPTS = 3;\n" }],
+    test: T_RELEASE,
+    red: `${E2E_CLI} verify fails closed when the attestations never answer, only after the bound`,
+  },
   // ── Cold review: L-c (owners), L-a (TURBO on a release-line push) ──
   ...(
     [

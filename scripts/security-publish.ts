@@ -77,6 +77,9 @@ const REPO_ROOT = resolve(new URL(".", import.meta.url).pathname, "..");
 const REGISTRY = "https://registry.npmjs.org";
 /** The workflow file npm trusts (motebit/motebit + this file + environment npm-publish). */
 const WORKFLOW_PATH = ".github/workflows/release.yml";
+/** verify's registry polls: this many reads, this far apart (about 300 s in all). */
+const POLL_ATTEMPTS = 100;
+const POLL_MS = Number(process.env.SECURITY_PUBLISH_POLL_MS ?? "3000");
 
 function fail(lines: string[]): never {
   for (const line of lines) console.error(`  ✗ ${line}`);
@@ -285,22 +288,38 @@ async function provenanceClaimProblems(
   const commit = process.env.INPUT_SHA;
   if (!ref || !commit) return [`${a.name}@${a.version}: GITHUB_REF or INPUT_SHA is unset`];
   if (!attestationsUrl) return [`${a.name}@${a.version}: the registry names no attestations url`];
-  let doc: unknown;
-  try {
-    const res = await fetch(attestationsUrl, { signal: AbortSignal.timeout(20_000) });
-    if (!res.ok) return [`${a.name}@${a.version}: attestations: HTTP ${res.status}`];
-    doc = await res.json();
-  } catch (err) {
-    return [
-      `${a.name}@${a.version}: attestations unreadable: ${err instanceof Error ? err.message : String(err)}`,
-    ];
+  // Polled like the integrity check: a transient error or a non-2xx (the
+  // attestation can lag the publish) is retried up to the bound, then fails
+  // closed. A 2xx answer is judged at once: a body that is not JSON, or
+  // claims that do not name this build, fail immediately.
+  let last = "never asked";
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, POLL_MS));
+    let res: Response;
+    try {
+      res = await fetch(attestationsUrl, { signal: AbortSignal.timeout(20_000) });
+    } catch (err) {
+      last = err instanceof Error ? err.message : String(err);
+      continue;
+    }
+    if (!res.ok) {
+      last = `HTTP ${res.status}`;
+      continue;
+    }
+    let doc: unknown;
+    try {
+      doc = JSON.parse(await res.text());
+    } catch {
+      return [`${a.name}@${a.version} provenance: the attestations document is not JSON`];
+    }
+    return provenanceProblems(doc, { ref, path: WORKFLOW_PATH, commit }).map(
+      (p) => `${a.name}@${a.version} provenance: ${p}`,
+    );
   }
-  return provenanceProblems(doc, { ref, path: WORKFLOW_PATH, commit }).map(
-    (p) => `${a.name}@${a.version} provenance: ${p}`,
-  );
+  return [
+    `${a.name}@${a.version} provenance: attestations unreadable after ${POLL_ATTEMPTS} reads (${last})`,
+  ];
 }
-
-const POLL_MS = Number(process.env.SECURITY_PUBLISH_POLL_MS ?? "3000");
 
 async function verify(out: string): Promise<void> {
   const ref = dispatchedRef();
@@ -350,7 +369,7 @@ async function verify(out: string): Promise<void> {
       for (let attempt = 0; attempt < 100 && !settled; attempt++) {
         const answer = await askRegistry(REGISTRY, t.name, fetch, 20_000, { fresh: true });
         if (answer.kind === "published") {
-          const r = checkTagReadback(t.version, t.tag, answer.distTags);
+          const r = checkTagReadback(t.version, t.tag, answer.distTags, answer.versions);
           if (r.state === "wrong")
             fail([`${t.name}@${t.version}: ${r.reason}`, "Fix: move npm's dist-tags by hand now"]);
           if (r.state === "ok") settled = true;
