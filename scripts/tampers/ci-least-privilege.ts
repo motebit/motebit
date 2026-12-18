@@ -33,7 +33,8 @@ interface Tamper {
   edits: Edit[];
 }
 
-const ALLOW = "(github.event_name == 'push' || github.event_name == 'merge_group')";
+const ALLOW =
+  "((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group')";
 
 const TAMPERS: Tamper[] = [
   {

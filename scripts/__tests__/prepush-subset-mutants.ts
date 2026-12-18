@@ -709,6 +709,15 @@ export const MUTANTS: Edit[] = [
     ci("P8", /  TURBO_TOKEN: .*\n/, "  TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}\n"),
   ),
   m(
+    "P8b",
+    "ci: TURBO_TOKEN reaches a push to a release line (any push, not only main's)",
+    ci(
+      "P8b",
+      /  TURBO_TOKEN: .*\n/,
+      "  TURBO_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && secrets.TURBO_TOKEN || '' }}\n",
+    ),
+  ),
+  m(
     "P9",
     "ci: the signature key reaches every event again",
     ci(

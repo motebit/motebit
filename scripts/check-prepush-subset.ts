@@ -1127,8 +1127,10 @@ const WORKFLOW_KEYS = new Set(["name", "on", "concurrency", "permissions", "env"
 export const CI_PUSH_TRIGGER = { branches: ["main", RELEASE_BRANCH_FILTER] };
 /**
  * The turbo remote-cache block. The two secrets are granted to an ALLOWLIST of
- * events (push to main, merge_group: code that already passed the one-approval
- * ruleset) and resolve to '' on every other event, `pull_request` included.
+ * events (a push to refs/heads/main, merge_group: code that already passed the
+ * one-approval ruleset) and resolve to '' on every other event, `pull_request`
+ * and a push to a release line (CI_PUSH_TRIGGER) included: a release line's
+ * build never writes the cache main restores.
  * PR-head code (install lifecycle scripts, tests) runs in these jobs and could
  * otherwise read the token and upload artifacts a later main / merge-queue
  * build restores. turbo treats an empty TURBO_TOKEN as "Remote caching
@@ -1141,10 +1143,10 @@ export const CI_PUSH_TRIGGER = { branches: ["main", RELEASE_BRANCH_FILTER] };
  */
 export const WORKFLOW_ENV: Record<string, string> = {
   TURBO_TOKEN:
-    "${{ (github.event_name == 'push' || github.event_name == 'merge_group') && secrets.TURBO_TOKEN || '' }}",
+    "${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && secrets.TURBO_TOKEN || '' }}",
   TURBO_TEAM: "${{ vars.TURBO_TEAM }}",
   TURBO_REMOTE_CACHE_SIGNATURE_KEY:
-    "${{ (github.event_name == 'push' || github.event_name == 'merge_group') && secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY || '' }}",
+    "${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY || '' }}",
 };
 /**
  * The GITHUB_TOKEN's whole authority in ci.yml. No CI job calls the GitHub API,
