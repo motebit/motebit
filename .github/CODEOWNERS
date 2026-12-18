@@ -48,6 +48,14 @@
 /.github/workflows/autonomy-tier.yml @hakimlabs
 /scripts/__tests__/autonomy-tier-workflow.test.ts @hakimlabs
 /scripts/__tests__/autonomy-tier.tampers.mjs @hakimlabs
+# The one release-line rule: which PR bases the verdict accepts, and which refs
+# may dispatch a security publish (design: release-branch security-publish rev 2.1).
+/scripts/lib/release-ref.ts @hakimlabs
+# The security-publish plan, publish and verify (what may reach npm, under which
+# dist-tag, and what the provenance must name), and the registry reader it trusts.
+/scripts/lib/security-publish.ts @hakimlabs
+/scripts/security-publish.ts @hakimlabs
+/scripts/lib/publish-freshness.ts @hakimlabs
 /.motebit/repo-path-policy.json @hakimlabs
 # The wire contract (protocol primacy): the spec and the protocol types define what
 # every implementer must do, so a change here is constitutional (founder decision 2026-10-11).

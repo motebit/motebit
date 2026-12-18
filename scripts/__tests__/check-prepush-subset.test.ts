@@ -158,6 +158,7 @@ describe("least privilege: the token grant and the turbo secrets", () => {
     P6: /job `check-static` declares its own `permissions:`/,
     P7: /job `sibling-audit` declares its own `permissions:`/,
     P8: /workflow `env:` must be exactly/,
+    P8b: /workflow `env:` must be exactly/,
     P9: /workflow `env:` must be exactly/,
     P10: /workflow `env:` must be exactly/,
     P11: /`jobs\.sibling-audit\.env\.TURBO_TOKEN` references `secrets\.turbo_token`/,
@@ -200,9 +201,10 @@ describe("least privilege: the token grant and the turbo secrets", () => {
   it("the real ci.yml grants the secrets to push / merge_group only, and contents: read", () => {
     const wf = parseYaml(REAL.ci) as { permissions: unknown; env: Record<string, string> };
     expect(wf.permissions).toEqual({ contents: "read" });
+    // A push to main only: a push to a release line gets '' (it never writes the cache main restores).
     for (const k of ["TURBO_TOKEN", "TURBO_REMOTE_CACHE_SIGNATURE_KEY"])
       expect(wf.env[k]).toBe(
-        `\${{ (github.event_name == 'push' || github.event_name == 'merge_group') && secrets.${k} || '' }}`,
+        `\${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && secrets.${k} || '' }}`,
       );
   });
 });

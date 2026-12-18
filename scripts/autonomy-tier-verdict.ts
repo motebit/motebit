@@ -71,8 +71,10 @@
  * skip it), catching an honest policy running in the wrong place. This
  * script and the classifier must be the revision the workflow selected for the
  * event from GitHub-set event fields (`EXPECTED_POLICY_SHA`, re-derived here by
- * `eventPolicyRef`), and on the PR events that revision must be on main's
- * history. Otherwise the run FAILS with reason `policy-provenance`. Each run
+ * `eventPolicyRef`), and on the PR events that revision must be on the
+ * history of the PR's base branch, which must be main or a release line
+ * (`ancestryBase`; any other base fails). Otherwise the run FAILS with reason
+ * `policy-provenance`. Each run
  * logs one `autonomy-tier: provenance {json}` line with the policy sha, the
  * heads read from the API and the review snapshot judged.
  *
@@ -88,6 +90,7 @@ import { fileURLToPath } from "node:url";
 
 import { classifyRevisions, type Classification } from "./classify-autonomy-tier.js";
 import { cleanEnv } from "./lib/differential-tree.js";
+import { isReleaseBranch, RELEASE_BRANCH_SOURCE } from "./lib/release-ref.js";
 
 export const MACHINE_REVIEWER = "motebit-reviewer";
 export const FOUNDER = "hakimlabs";
@@ -311,7 +314,7 @@ function git(repo: string, args: string[]): string {
 }
 
 export interface EventPayload {
-  pull_request?: { number: number; head: { sha: string }; base: { sha: string } };
+  pull_request?: { number: number; head: { sha: string }; base: { sha: string; ref?: string } };
   merge_group?: { base_sha: string; head_sha: string; head_ref: string };
 }
 
@@ -409,8 +412,17 @@ export interface Provenance {
   expected_policy_sha: string | null;
   /** The same ref, re-derived by this script from the event (`eventPolicyRef`). */
   event_policy_ref: string | null;
-  /** `git merge-base --is-ancestor policy_sha origin/main`; null when not checked (merge_group). */
+  /**
+   * `git merge-base --is-ancestor policy_sha <ancestry_base>`; null when not
+   * checked (merge_group). The name predates release lines and is kept for
+   * log continuity: for a PR into a release line it is ancestry against that
+   * line, never main.
+   */
   policy_on_main: boolean | null;
+  /** The PR's base branch from the event payload (`pull_request.base.ref`); null on merge_group. */
+  base_ref: string | null;
+  /** What ancestry was checked against (`ancestryBase(base_ref)`): `origin/main`, `origin/<release line>`, or null. */
+  ancestry_base: string | null;
   /** The head the workflow saw (`EVENT_HEAD_SHA`). */
   event_head_sha: string | null;
   /** The head in the event payload. */
@@ -458,6 +470,19 @@ export const ANCESTRY_CHECKED_EVENTS: ReadonlySet<string> = new Set([
   "pull_request_target",
 ]);
 
+/**
+ * The remote-tracking branch a PR event's policy commit must descend from:
+ * `origin/main` for a PR into main, `origin/<branch>` for a PR into a release
+ * line (`release/motebit-<major>.<minor>.x`, the anchored rule in
+ * `./lib/release-ref.ts`; design: release-branch security-publish rev 2.1 §4,
+ * H2). Any other base, a near-miss of the pattern included, is null: refused.
+ */
+export function ancestryBase(baseRef: string | null | undefined): string | null {
+  if (baseRef === "main") return "origin/main";
+  if (typeof baseRef === "string" && isReleaseBranch(baseRef)) return `origin/${baseRef}`;
+  return null;
+}
+
 /** Every reason the policy that judged cannot be shown to be the authorized base (empty: provenance holds). */
 export function provenanceFailures(p: Provenance): string[] {
   const out: string[] = [];
@@ -485,11 +510,21 @@ export function provenanceFailures(p: Provenance): string[] {
       `expected_policy_sha ${String(p.expected_policy_sha)} is not the ${p.event} event's trusted ref ${String(p.event_policy_ref)}`,
     );
   }
-  // PR events: the policy commit is on main's history. merge_group is not
-  // checked: its base can be the previous queue entry, not yet on main.
+  // PR events: the policy commit is on the history of the PR's base branch,
+  // which must be main or a release line. merge_group is not checked: its
+  // base can be the previous queue entry, not yet on main.
+  const allowedBase = ancestryBase(p.base_ref);
+  if (
+    ANCESTRY_CHECKED_EVENTS.has(p.event) &&
+    (allowedBase === null || p.ancestry_base !== allowedBase)
+  ) {
+    out.push(
+      `base ref ${JSON.stringify(p.base_ref)} is neither main nor a release line (${RELEASE_BRANCH_SOURCE}), or ancestry was checked against ${String(p.ancestry_base)} instead of ${String(allowedBase)}`,
+    );
+  }
   if (ANCESTRY_CHECKED_EVENTS.has(p.event) && p.policy_on_main !== true) {
     out.push(
-      `policy_sha ${String(policy)} is not an ancestor of origin/main (${p.policy_on_main === null ? "not checked" : "not on main"})`,
+      `policy_sha ${String(policy)} is not an ancestor of ${allowedBase ?? "an allowed base"} (${p.policy_on_main === null ? "not checked" : `not on ${allowedBase ?? "it"}`})`,
     );
   }
 
@@ -543,11 +578,15 @@ function argValue(argv: readonly string[], flag: string): string | undefined {
   return i >= 0 ? argv[i + 1] : undefined;
 }
 
-/** True iff `sha` is on `origin/main` in `root` (exit 0 of `merge-base --is-ancestor`); any error is false. */
-function onMain(root: string, sha: string | null): boolean {
-  if (sha === null || !FULL_SHA.test(sha)) return false;
+/**
+ * True iff `sha` is on `base` (`origin/main` or `origin/<release line>`, from
+ * `ancestryBase`) in `root` (exit 0 of `merge-base --is-ancestor`); a null
+ * base and any error are false.
+ */
+function onBase(root: string, sha: string | null, base: string | null): boolean {
+  if (sha === null || !FULL_SHA.test(sha) || base === null) return false;
   try {
-    execFileSync("git", ["merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], {
+    execFileSync("git", ["merge-base", "--is-ancestor", sha, `refs/remotes/${base}`], {
       cwd: root,
       env: cleanEnv(),
       stdio: "ignore",
@@ -592,13 +631,19 @@ export async function main(
   } catch {
     policySha = null; // unreadable: provenanceFailures fails it
   }
+  const baseRef = event.pull_request?.base?.ref ?? null;
+  const ancestry = ANCESTRY_CHECKED_EVENTS.has(eventName) ? ancestryBase(baseRef) : null;
   const prov: Provenance = {
     event: eventName,
     phase: MIGRATION_PHASE,
     policy_sha: policySha,
     expected_policy_sha: env.EXPECTED_POLICY_SHA ?? null,
     event_policy_ref: eventPolicyRef(eventName, event, env.GITHUB_SHA),
-    policy_on_main: ANCESTRY_CHECKED_EVENTS.has(eventName) ? onMain(policyRoot, policySha) : null,
+    policy_on_main: ANCESTRY_CHECKED_EVENTS.has(eventName)
+      ? onBase(policyRoot, policySha, ancestry)
+      : null,
+    base_ref: baseRef,
+    ancestry_base: ancestry,
     event_head_sha: env.EVENT_HEAD_SHA ?? null,
     payload_head_sha: event.pull_request?.head?.sha ?? event.merge_group?.head_sha ?? null,
     evaluated_head_shas: [],
