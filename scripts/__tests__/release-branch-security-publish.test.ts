@@ -32,7 +32,9 @@ import {
   type PublishRef,
 } from "../lib/release-ref.js";
 import {
+  checkTagReadback,
   planSecurityPublish,
+  provenanceProblems,
   publishSteps,
   releasePublishSteps,
   type PackedArtifact,
@@ -40,6 +42,50 @@ import {
 
 const ROOT = join(__dirname, "..", "..");
 const WF = join(ROOT, ".github", "workflows");
+const SHA = "a".repeat(40);
+const WF_PATH = ".github/workflows/release.yml";
+const SLSA = "https://slsa.dev/provenance/v1";
+
+/** An npm attestations document around one DSSE payload (base64 text). */
+function attestationsRaw(payload: string): unknown {
+  return {
+    attestations: [
+      { predicateType: "https://github.com/npm/attestation/tree/main/specs/publish/v0.1" },
+      {
+        predicateType: SLSA,
+        bundle: { dsseEnvelope: { payload, payloadType: "application/vnd.in-toto+json" } },
+      },
+    ],
+  };
+}
+/** A SLSA v1 in-toto statement as GitHub Actions trusted publishing shapes it. */
+function slsa(o: { ref: string; path?: string; commit?: string }): unknown {
+  return {
+    _type: "https://in-toto.io/Statement/v1",
+    predicateType: SLSA,
+    predicate: {
+      buildDefinition: {
+        buildType: "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1",
+        externalParameters: {
+          workflow: {
+            ref: o.ref,
+            repository: "https://github.com/motebit/motebit",
+            path: o.path ?? WF_PATH,
+          },
+        },
+        resolvedDependencies: [
+          {
+            uri: `git+https://github.com/motebit/motebit@${o.ref}`,
+            digest: { gitCommit: o.commit ?? SHA },
+          },
+        ],
+      },
+    },
+  };
+}
+function attestations(statement: unknown): unknown {
+  return attestationsRaw(Buffer.from(JSON.stringify(statement)).toString("base64"));
+}
 
 // ── The one rule ─────────────────────────────────────────────────────────────
 
@@ -278,7 +324,9 @@ describe("planSecurityPublish from a release line (rev 2.1 §1.3, §3)", () => {
     );
     expect(refusalsOf(plan(["motebit"], { v: "3.0.1" }))[0]).toMatch(/not in .*'s line/);
     const reg = registry({ motebit: answer("3.0.0", ["2.2.9", "3.0.0"]) });
-    expect(refusalsOf(plan(["motebit"], { reg })).join()).toMatch(/npm has no 2\.3\.z version/);
+    expect(refusalsOf(plan(["motebit"], { reg })).join()).toMatch(
+      /npm has no released 2\.3\.z version/,
+    );
   });
 
   it("refuses any package list but exactly motebit", () => {
@@ -476,30 +524,212 @@ describe("releasePublishSteps: the tag recomputed immediately before publishing 
   });
 });
 
+// ── Cold review C1: a malformed registry key never decides a publish ─────────
+
+describe("a release line reads only strict SemVer from the registry (cold review C1)", () => {
+  // The exploit: "2.3.junk" compares as NaN; were it the line's top, 2.3.1 would
+  // publish below 2.3.5. Any malformed key refuses the whole answer.
+  const withKeys = (keys: string[], latest = "3.0.0") =>
+    registry({ motebit: answer(latest, keys) });
+  const BAD = "2.3.junk";
+  const cases: [string, string[]][] = [
+    ["first", [BAD, "2.3.0", "2.3.5", "3.0.0"]],
+    ["middle", ["2.3.0", BAD, "2.3.5", "3.0.0"]],
+    ["last", ["2.3.0", "2.3.5", "3.0.0", BAD]],
+  ];
+
+  it("a malformed version key first, in the middle or last refuses the plan and the publish step", () => {
+    for (const [where, keys] of cases) {
+      expect(refusalsOf(plan(["motebit"], { reg: withKeys(keys) })).join(), where).toMatch(
+        /version key\(s\) "2\.3\.junk" not strict SemVer/,
+      );
+      for (const dry of [false, true])
+        expect(releasePublishSteps([art("2.3.1")], dry, line, withKeys(keys)).ok, where).toBe(
+          false,
+        );
+    }
+    for (const bad of ["02.3.0", "2.3", "2.3.0.1", "v2.3.0", "2.3.0-", "2.3.0-01", ""])
+      expect(plan(["motebit"], { reg: withKeys(["2.3.0", bad]) }).ok, bad).toBe(false);
+  });
+
+  it("a malformed dist-tags.latest refuses", () => {
+    for (const latest of ["3.x", "latest", "3.0", "NaN"]) {
+      const reg = withKeys(["2.3.0", "3.0.0"], latest);
+      expect(refusalsOf(plan(["motebit"], { reg })).join(), latest).toMatch(
+        /dist-tags\.latest .* is not strict SemVer/,
+      );
+      expect(releasePublishSteps([art("2.3.1")], false, line, reg).ok, latest).toBe(false);
+    }
+  });
+
+  it("control: the same documents without the malformed key: 2.3.1 is refused below 2.3.5, 2.3.6 is accepted", () => {
+    const reg = withKeys(["2.3.0", "2.3.5", "3.0.0", "3.1.0-rc.1", "2.3.5+build.7"]);
+    expect(refusalsOf(plan(["motebit"], { reg })).join()).toMatch(
+      /not above the highest version npm has in its line \(2\.3\.5/,
+    );
+    expect(plan(["motebit"], { reg, v: "2.3.6" }).ok).toBe(true);
+    expect(releasePublishSteps([art("2.3.1")], false, line, reg).ok).toBe(false);
+    expect(releasePublishSteps([art("2.3.6")], false, line, reg).ok).toBe(true);
+  });
+});
+
+describe("the tag never trusts a lagging dist-tags.latest (cold review P1(a))", () => {
+  it("latest only above the highest NON-pre-release npm has in any line, and above dist-tags.latest", () => {
+    // A cached document whose latest still says 2.3.0 although 3.0.0 is listed.
+    const lagging = registry({ motebit: answer("2.3.0", ["2.3.0", "3.0.0"]) });
+    expect(releasePublishSteps([art("2.3.1")], false, line, lagging)).toMatchObject({
+      ok: true,
+      steps: [{ tag: "legacy-2-3" }],
+    });
+    expect(plan(["motebit"], { reg: lagging })).toMatchObject({
+      ok: true,
+      packages: [{ tag: "legacy-2-3" }],
+    });
+    // A pre-release of the next major does not take latest away from the line.
+    const rc = registry({ motebit: answer("2.3.0", ["2.3.0", "3.0.0-rc.1"]) });
+    expect(releasePublishSteps([art("2.3.1")], false, line, rc)).toMatchObject({
+      ok: true,
+      steps: [{ tag: "latest" }],
+    });
+  });
+});
+
+describe("a line of only pre-releases is not a published line (cold review item 3)", () => {
+  it("refuses a line whose only versions are pre-releases, in the plan and the publish step", () => {
+    const reg = registry({ motebit: answer("3.0.0", ["2.3.0-rc.1", "2.3.0-rc.2", "3.0.0"]) });
+    expect(refusalsOf(plan(["motebit"], { reg, v: "2.3.0" })).join()).toMatch(
+      /npm has no released 2\.3\.z version \(pre-releases do not count\)/,
+    );
+    expect(plan(["motebit"], { reg, v: "2.3.0", rehearsal: true }).ok).toBe(false);
+    for (const dry of [false, true])
+      expect(releasePublishSteps([art("2.3.0")], dry, line, reg).ok).toBe(false);
+    // Control: one released version in the line makes it patchable.
+    const released = registry({
+      motebit: answer("3.0.0", ["2.3.0-rc.1", "2.3.0", "3.0.0"]),
+    });
+    expect(plan(["motebit"], { reg: released }).ok).toBe(true);
+  });
+});
+
+describe("checkTagReadback (cold review P1(c))", () => {
+  it("legacy: ok when the tag is ours and latest is not; wrong at once when latest moved to us; pending otherwise", () => {
+    expect(
+      checkTagReadback("2.3.1", "legacy-2-3", { latest: "3.0.0", "legacy-2-3": "2.3.1" }),
+    ).toEqual({ state: "ok" });
+    expect(
+      checkTagReadback("2.3.1", "legacy-2-3", { latest: "2.3.1", "legacy-2-3": "2.3.1" }).state,
+    ).toBe("wrong");
+    expect(checkTagReadback("2.3.1", "legacy-2-3", { latest: "3.0.0" }).state).toBe("pending");
+  });
+
+  it("latest: ok only when latest is ours, pending (then a failure) when it never becomes ours", () => {
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.1" })).toEqual({ state: "ok" });
+    expect(checkTagReadback("2.3.1", "latest", { latest: "2.3.0" }).state).toBe("pending");
+    expect(checkTagReadback("2.3.1", "latest", {}).state).toBe("pending");
+  });
+});
+
+describe("provenanceProblems (design rev 2.1 §8, L1)", () => {
+  const want = { ref: "refs/heads/release/motebit-2.3.x", path: WF_PATH, commit: SHA };
+
+  it("passes when the SLSA statement names the ref, the workflow file and the commit", () => {
+    expect(provenanceProblems(attestations(slsa({ ref: want.ref })), want)).toEqual([]);
+  });
+
+  it("fails on each mismatched field", () => {
+    expect(provenanceProblems(attestations(slsa({ ref: "refs/heads/main" })), want).join()).toMatch(
+      /workflow\.ref is "refs\/heads\/main"/,
+    );
+    expect(
+      provenanceProblems(attestations(slsa({ ref: want.ref, path: "x.yml" })), want).join(),
+    ).toMatch(/workflow\.path is "x\.yml"/);
+    expect(
+      provenanceProblems(
+        attestations(slsa({ ref: want.ref, commit: "c".repeat(40) })),
+        want,
+      ).join(),
+    ).toMatch(/gitCommit is "c+"/);
+  });
+
+  it("fails closed on a missing field, an unreadable payload, or not exactly one SLSA attestation", () => {
+    const stmt = (s: unknown) => attestationsRaw(Buffer.from(JSON.stringify(s)).toString("base64"));
+    expect(provenanceProblems(stmt({ predicateType: SLSA }), want).length).toBe(3);
+    expect(provenanceProblems(attestationsRaw("%%%not base64 json"), want)).toEqual([
+      "the SLSA attestation's payload is not base64 JSON",
+    ]);
+    expect(provenanceProblems({ attestations: [] }, want).join()).toMatch(/found 0/);
+    const one = attestations(slsa({ ref: want.ref })) as { attestations: unknown[] };
+    expect(
+      provenanceProblems({ attestations: [...one.attestations, ...one.attestations] }, want).join(),
+    ).toMatch(/found 2/);
+    expect(provenanceProblems(null, want)).not.toEqual([]);
+    expect(provenanceProblems({}, want)).not.toEqual([]);
+  });
+});
+
 // ── The CLI: the recompute runs in the publish step, before npm ──────────────
 
 describe("security-publish.ts from a release line, end to end (stubbed registry and npm)", () => {
   function run(
-    mode: "plan" | "publish",
-    o: { ref: string; status: number; dryRun: boolean; doc?: unknown },
-  ): { status: number | null; stderr: string; stdout: string; npm: string | null } {
+    mode: "plan" | "publish" | "verify",
+    o: {
+      ref: string;
+      status: number;
+      dryRun: boolean;
+      doc?: unknown;
+      attestations?: unknown;
+      tags?: { name: string; version: string; tag: string }[];
+      inputSha?: string;
+    },
+  ): {
+    status: number | null;
+    stderr: string;
+    stdout: string;
+    npm: string | null;
+    requests: { url: string; headers: Record<string, string> }[];
+  } {
     const dir = mkdtempSync(join(tmpdir(), "release-publish-"));
     const out = join(dir, "out");
     mkdirSync(out);
     writeFileSync(join(out, "artifacts.json"), JSON.stringify([art("2.3.1")]));
+    if (o.tags) writeFileSync(join(out, "tags.json"), JSON.stringify(o.tags));
     const stub = join(dir, "fetch-stub.mjs");
+    const reqLog = join(dir, "requests.jsonl");
     const doc = o.doc ?? {
       "dist-tags": { latest: "3.0.0" },
       versions: { "2.3.0": {}, "3.0.0": {} },
     };
     writeFileSync(
       stub,
-      `globalThis.fetch = async () => new Response(${JSON.stringify(JSON.stringify(doc))}, { status: ${o.status} });\n`,
+      [
+        `import { appendFileSync } from "node:fs";`,
+        `globalThis.fetch = async (url, init = {}) => {`,
+        `  appendFileSync(${JSON.stringify(reqLog)}, JSON.stringify({ url: String(url), headers: init.headers ?? {} }) + "\\n");`,
+        `  if (String(url).includes("/-/npm/v1/attestations/"))`,
+        `    return new Response(${JSON.stringify(JSON.stringify(o.attestations ?? {}))}, { status: 200 });`,
+        `  return new Response(${JSON.stringify(JSON.stringify(doc))}, { status: ${o.status} });`,
+        `};`,
+        "",
+      ].join("\n"),
     );
     const bin = join(dir, "bin");
     mkdirSync(bin);
     const npmLog = join(dir, "npm.log");
-    writeFileSync(join(bin, "npm"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${npmLog}'\n`);
+    const distFile = join(dir, "dist.json");
+    writeFileSync(
+      distFile,
+      JSON.stringify({
+        integrity: "sha512-x",
+        attestations: {
+          url: "https://registry.npmjs.org/-/npm/v1/attestations/motebit@2.3.1",
+          provenance: { predicateType: "https://slsa.dev/provenance/v1" },
+        },
+      }),
+    );
+    writeFileSync(
+      join(bin, "npm"),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${npmLog}'\nif [ "$1" = view ]; then cat '${distFile}'; fi\n`,
+    );
     chmodSync(join(bin, "npm"), 0o755);
     const r = spawnSync(
       join(ROOT, "node_modules/.bin/tsx"),
@@ -513,6 +743,8 @@ describe("security-publish.ts from a release line, end to end (stubbed registry 
           GITHUB_REF: o.ref,
           DRY_RUN: o.dryRun ? "true" : "false",
           PACKAGES: "motebit",
+          INPUT_SHA: o.inputSha ?? SHA,
+          SECURITY_PUBLISH_POLL_MS: "1",
         },
       },
     );
@@ -521,8 +753,122 @@ describe("security-publish.ts from a release line, end to end (stubbed registry 
       stderr: r.stderr,
       stdout: r.stdout,
       npm: existsSync(npmLog) ? readFileSync(npmLog, "utf8") : null,
+      requests: existsSync(reqLog)
+        ? readFileSync(reqLog, "utf8")
+            .trim()
+            .split("\n")
+            .map((l) => JSON.parse(l) as { url: string; headers: Record<string, string> })
+        : [],
     };
   }
+
+  const RELEASE_REF = "refs/heads/release/motebit-2.3.x";
+
+  it("the publish step's recompute bypasses caches: the full document, no-cache, a URL no cache has seen", () => {
+    const a = run("publish", { ref: RELEASE_REF, status: 200, dryRun: true });
+    const b = run("publish", { ref: RELEASE_REF, status: 200, dryRun: true });
+    expect(a.status, a.stderr).toBe(0);
+    expect(a.requests).toHaveLength(1);
+    const [req] = a.requests;
+    expect(req!.url).toMatch(/^https:\/\/registry\.npmjs\.org\/motebit\?motebit-fresh=\S+$/);
+    expect(req!.headers).toEqual({
+      accept: "application/json",
+      "cache-control": "no-cache",
+      pragma: "no-cache",
+    });
+    expect(b.requests[0]!.url).not.toBe(req!.url);
+  });
+
+  it("the tag from a cached document whose latest lags a just-published 3.0.0 is still legacy-2-3", () => {
+    const stale = { "dist-tags": { latest: "2.3.0" }, versions: { "2.3.0": {}, "3.0.0": {} } };
+    const r = run("publish", { ref: RELEASE_REF, status: 200, dryRun: true, doc: stale });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.npm).toMatch(/--tag legacy-2-3 --dry-run\n$/);
+  });
+
+  const LEGACY = [{ name: "motebit", version: "2.3.1", tag: "legacy-2-3" }];
+  const LATEST = [{ name: "motebit", version: "2.3.1", tag: "latest" }];
+  const tagsDoc = (distTags: Record<string, string>) => ({
+    "dist-tags": distTags,
+    versions: { "2.3.0": {}, "2.3.1": {}, "3.0.0": {} },
+  });
+  const good = (ref = RELEASE_REF) => attestations(slsa({ ref }));
+
+  it("verify reads the dist-tags back: the legacy tag holds and latest did not move → passes", () => {
+    const r = run("verify", {
+      ref: RELEASE_REF,
+      status: 200,
+      dryRun: false,
+      tags: LEGACY,
+      doc: tagsDoc({ latest: "3.0.0", "legacy-2-3": "2.3.1" }),
+      attestations: good(),
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("motebit@2.3.1 is dist-tag legacy-2-3 on npm, as chosen");
+  });
+
+  it("verify fails loudly when latest moved to the version it published under legacy-2-3", () => {
+    const r = run("verify", {
+      ref: RELEASE_REF,
+      status: 200,
+      dryRun: false,
+      tags: LEGACY,
+      doc: tagsDoc({ latest: "2.3.1", "legacy-2-3": "2.3.1" }),
+      attestations: good(),
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("published under legacy-2-3, but dist-tags.latest moved to 2.3.1");
+    // At once, on the first read: wrong is never pending.
+    expect(r.stderr).not.toMatch(/after 100 reads/);
+    expect(r.requests.filter((q) => q.url.includes("motebit-fresh="))).toHaveLength(1);
+  });
+
+  it("verify fails when the version published under latest never becomes latest (vice versa)", () => {
+    const r = run("verify", {
+      ref: RELEASE_REF,
+      status: 200,
+      dryRun: false,
+      tags: LATEST,
+      doc: tagsDoc({ latest: "2.3.0" }),
+      attestations: good(),
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/dist-tags\.latest is "2\.3\.0", not 2\.3\.1 after 100 reads/);
+  });
+
+  it("verify fails closed on provenance that does not name this ref, workflow file and commit; passes when it does, on main too", () => {
+    for (const [what, attest, ref] of [
+      ["ref", attestations(slsa({ ref: "refs/heads/main" })), RELEASE_REF],
+      [
+        "path",
+        attestations(slsa({ ref: RELEASE_REF, path: ".github/workflows/other.yml" })),
+        RELEASE_REF,
+      ],
+      ["commit", attestations(slsa({ ref: RELEASE_REF, commit: "b".repeat(40) })), RELEASE_REF],
+      ["none", { attestations: [] }, RELEASE_REF],
+      ["main ref", attestations(slsa({ ref: RELEASE_REF })), "refs/heads/main"],
+    ] as const) {
+      const r = run("verify", {
+        ref,
+        status: 200,
+        dryRun: false,
+        tags: LEGACY,
+        doc: tagsDoc({ latest: "3.0.0", "legacy-2-3": "2.3.1" }),
+        attestations: attest,
+      });
+      expect(r.status, what).toBe(1);
+      expect(r.stderr, what).toMatch(/provenance: /);
+      expect(r.npm ?? "", what).not.toMatch(/audit signatures/);
+    }
+    const main = run("verify", {
+      ref: "refs/heads/main",
+      status: 200,
+      dryRun: false,
+      attestations: attestations(slsa({ ref: "refs/heads/main" })),
+    });
+    expect(main.status, main.stderr).toBe(0);
+    expect(main.npm).toMatch(/audit signatures/);
+  });
 
   it("publish recomputes the tag from the registry and runs npm publish --dry-run --tag legacy-2-3", () => {
     const r = run("publish", {

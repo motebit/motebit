@@ -307,16 +307,37 @@ export interface RunResult {
   pending: number;
 }
 
+/**
+ * Ask the registry about one name. By default the abbreviated install
+ * document, which the registry's CDN may serve from cache for a few minutes.
+ *
+ * `fresh: true` (a release line's recompute immediately before
+ * `npm publish`, and its dist-tag read-back) asks so that a cached copy is
+ * not what decides the tag: the FULL document (`accept: application/json`, a
+ * different cache entry from the abbreviated one), `cache-control: no-cache`
+ * and `pragma: no-cache` (honoured by HTTP caches that honour request
+ * directives), and a unique `?motebit-fresh=<nonce>` query, because a CDN
+ * keys its cache on the full URL, so a URL no one has asked for cannot be a
+ * cache hit. If the registry ever refused that query, the answer is not
+ * clean and the release-line step refuses (no publish), never guesses.
+ */
 export async function askRegistry(
   registry: string,
   name: string,
   fetchImpl: RunOptions["fetch"],
   timeoutMs = 20_000,
+  options: { fresh?: boolean; nonce?: string } = {},
 ): Promise<RegistryAnswer> {
-  const url = `${registry.replace(/\/+$/, "")}/${name.replace("/", "%2F")}`;
+  const base = `${registry.replace(/\/+$/, "")}/${name.replace("/", "%2F")}`;
+  const url = options.fresh
+    ? `${base}?motebit-fresh=${encodeURIComponent(options.nonce ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`)}`
+    : base;
+  const headers: Record<string, string> = options.fresh
+    ? { accept: "application/json", "cache-control": "no-cache", pragma: "no-cache" }
+    : { accept: "application/vnd.npm.install-v1+json" };
   try {
     const res = await fetchImpl(url, {
-      headers: { accept: "application/vnd.npm.install-v1+json" },
+      headers,
       signal: AbortSignal.timeout(timeoutMs),
     });
     return readRegistryDocument(res.status, await res.text());

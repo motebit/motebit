@@ -157,28 +157,67 @@ export function planSecurityPublish(
 /** The one package a release line may publish. */
 export const RELEASE_LINE_PACKAGE = "motebit";
 
-/** The highest version npm has in `line` (`<major>.<minor>.*`, pre-releases included), or null. */
-export function highestInLine(versions: readonly string[], line: ReleaseLine): string | null {
+/**
+ * Strict SemVer 2.0.0 (semver.org's own regular expression): numeric
+ * identifiers without leading zeros, dot-separated pre-release and build
+ * identifiers. A release line reads the registry's version keys and
+ * `dist-tags.latest` only through this: `compareVersions` gives NaN for a
+ * non-numeric core (`2.3.junk`), and a NaN comparison must never decide a
+ * publish, so any key outside this grammar refuses the whole answer.
+ */
+export const STRICT_SEMVER =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+
+/** A strict SemVer version with no pre-release and no build metadata. */
+function isRelease(v: string): boolean {
+  return STRICT_SEMVER.test(v) && !v.includes("-") && !v.includes("+");
+}
+
+/** Every version npm has in `line` (`<major>.<minor>.*`). */
+function inLine(versions: readonly string[], line: ReleaseLine): string[] {
   const prefix = `${line.major}.${line.minor}.`;
+  return versions.filter((v) => v.startsWith(prefix));
+}
+
+/** The highest of `versions` (each strict SemVer, checked by `cleanAnswer`), or null. */
+function highest(versions: readonly string[]): string | null {
   let top: string | null = null;
-  for (const v of versions)
-    if (v.startsWith(prefix) && (top === null || compareVersions(v, top) > 0)) top = v;
+  for (const v of versions) if (top === null || compareVersions(v, top) > 0) top = v;
   return top;
 }
 
+/** The highest version npm has in `line` (`<major>.<minor>.*`, pre-releases included), or null. */
+export function highestInLine(versions: readonly string[], line: ReleaseLine): string | null {
+  return highest(inLine(versions, line));
+}
+
 /**
- * The dist-tag a release-line version publishes under: `latest` when it is
- * above npm's `latest` (the line is still the newest), else
- * `legacy-<major>-<minor>` (D4). Never chosen by the operator.
+ * The dist-tag a release-line version publishes under: `latest` only when it
+ * is above BOTH npm's `dist-tags.latest` and the highest non-pre-release npm
+ * has in any line (so a document whose `latest` lags a just-published major
+ * still yields legacy), else `legacy-<major>-<minor>` (D4). Never chosen by
+ * the operator. Positive guard: a comparison that is not > 0 (NaN included)
+ * is legacy.
  */
-export function releaseTag(version: string, latest: string, line: ReleaseLine): string {
-  return compareVersions(version, latest) > 0 ? "latest" : legacyTag(line);
+export function releaseTag(
+  version: string,
+  answer: { latest: string; versions: readonly string[] },
+  line: ReleaseLine,
+): string {
+  const topRelease = highest(answer.versions.filter(isRelease));
+  const aboveLatest = compareVersions(version, answer.latest) > 0;
+  const aboveAll = topRelease === null || compareVersions(version, topRelease) > 0;
+  return aboveLatest && aboveAll ? "latest" : legacyTag(line);
 }
 
 type CleanAnswer =
   { ok: true; latest: string; versions: readonly string[] } | { ok: false; reason: string };
 
-/** The clean answer a release-line rule needs, or the refusal (fail closed). */
+/**
+ * The clean answer a release-line rule needs, or the refusal (fail closed): a
+ * published document that lists its versions, with `dist-tags.latest` and
+ * EVERY version key strict SemVer.
+ */
 function cleanAnswer(name: string, answer: RegistryAnswer | undefined): CleanAnswer {
   if (!answer || answer.kind === "unreachable")
     return {
@@ -195,7 +234,34 @@ function cleanAnswer(name: string, answer: RegistryAnswer | undefined): CleanAns
       ok: false,
       reason: `${name}: the registry did not answer cleanly (the document lists no versions)`,
     };
+  if (!STRICT_SEMVER.test(answer.latest))
+    return {
+      ok: false,
+      reason: `${name}: the registry did not answer cleanly (dist-tags.latest ${JSON.stringify(answer.latest)} is not strict SemVer)`,
+    };
+  const bad = answer.versions.filter((v) => !STRICT_SEMVER.test(v));
+  if (bad.length > 0)
+    return {
+      ok: false,
+      reason: `${name}: the registry did not answer cleanly (version key(s) ${bad.map((v) => JSON.stringify(v)).join(", ")} not strict SemVer)`,
+    };
   return { ok: true, latest: answer.latest, versions: answer.versions };
+}
+
+/**
+ * Why a clean answer's line cannot be patched, or null: the line must already
+ * hold a non-pre-release version (a line of only pre-releases was never
+ * released, so it is not a line to patch).
+ */
+function lineRefusal(
+  name: string,
+  versions: readonly string[],
+  line: ReleaseLine,
+  branch: string,
+): string | null {
+  return inLine(versions, line).some(isRelease)
+    ? null
+    : `${name}: npm has no released ${line.major}.${line.minor}.z version (pre-releases do not count), so ${branch} is not a published line to patch`;
 }
 
 function planReleaseLine(
@@ -220,7 +286,7 @@ function planReleaseLine(
   if (!pkg) return { ok: false, refusals: [`${name} is not a public workspace package`] };
 
   const refusals: string[] = [];
-  if (!PLAIN_RELEASE.test(pkg.version))
+  if (!PLAIN_RELEASE.test(pkg.version) || !isRelease(pkg.version))
     refusals.push(`${name}@${pkg.version} is not a plain x.y.z release`);
   else if (!pkg.version.startsWith(`${line.major}.${line.minor}.`))
     refusals.push(
@@ -233,22 +299,24 @@ function planReleaseLine(
   if (!clean.ok) refusals.push(clean.reason);
   else {
     const top = highestInLine(clean.versions, line);
-    if (top === null) {
-      refusals.push(
-        `${name}: npm has no ${line.major}.${line.minor}.z version, so ${branch} is not a published line to patch`,
-      );
-    } else if (options.rehearsal && compareVersions(pkg.version, top) === 0) {
+    const noLine = lineRefusal(name, clean.versions, line, branch);
+    // Positive guards only: each acceptance needs its own comparison to hold
+    // (=== 0 for a rehearsal, > 0 for a new version); NaN accepts nothing.
+    const cmp = top === null ? NaN : compareVersions(pkg.version, top);
+    if (noLine !== null || top === null) {
+      refusals.push(noLine ?? `${name}: npm has no ${line.major}.${line.minor}.z version`);
+    } else if (options.rehearsal && cmp === 0) {
       previous = top;
     } else if (clean.versions.includes(pkg.version)) {
       refusals.push(`${name}@${pkg.version} is already on npm; a version is published once`);
-    } else if (compareVersions(pkg.version, top) <= 0) {
+    } else if (cmp > 0) {
+      previous = top;
+    } else {
       refusals.push(
         `${name}@${pkg.version} is not above the highest version npm has in its line (${top}); a downgrade within the line`,
       );
-    } else {
-      previous = top;
     }
-    tag = releaseTag(pkg.version, clean.latest, line);
+    tag = releaseTag(pkg.version, clean, line);
   }
 
   // Every public workspace dependency is unlisted here (the list is exactly
@@ -384,7 +452,12 @@ export function releasePublishSteps(
       refusals.push(clean.reason);
       continue;
     }
-    const tag = releaseTag(a.version, clean.latest, line);
+    const noLine = lineRefusal(a.name, clean.versions, line, `${line.major}.${line.minor}.x`);
+    if (noLine !== null) {
+      refusals.push(noLine);
+      continue;
+    }
+    const tag = releaseTag(a.version, clean, line);
     if (clean.versions.includes(a.version)) {
       if (dryRun)
         steps.push({
@@ -399,8 +472,9 @@ export function releasePublishSteps(
     }
     // The line may have moved since the plan (another publish while this run
     // waited for approval): the version must still be above all of it.
+    // Positive guard: only cmp > 0 publishes (NaN, equal or below refuses).
     const top = highestInLine(clean.versions, line);
-    if (top === null || compareVersions(a.version, top) <= 0) {
+    if (!(top !== null && compareVersions(a.version, top) > 0)) {
       refusals.push(
         `${a.name}@${a.version} is not above the highest version npm has in its line (${top ?? "none"})`,
       );
@@ -411,4 +485,110 @@ export function releasePublishSteps(
     steps.push({ kind: "publish", name: a.name, version: a.version, args, tag });
   }
   return refusals.length > 0 ? { ok: false, refusals } : { ok: true, steps };
+}
+
+/** What a read-back of npm's dist-tags says about a release-line publish. */
+export type TagReadback =
+  | { state: "ok" }
+  /** Not there yet (the registry may lag): poll again, and fail if it never arrives. */
+  | { state: "pending"; reason: string }
+  /** Wrong for good: fail now. */
+  | { state: "wrong"; reason: string };
+
+/**
+ * After a real publish from a release line, npm's dist-tags must say what the
+ * publish step chose (cold review P1(c)): published under `latest`, then
+ * `latest` is the new version; published under `legacy-<maj>-<min>`, then
+ * that tag is the new version and `latest` is NOT (a 2.3.x that took
+ * `latest` over a 3.x is wrong at once, never pending).
+ */
+export function checkTagReadback(
+  version: string,
+  tag: string,
+  distTags: Readonly<Record<string, string>>,
+): TagReadback {
+  if (tag === "latest")
+    return distTags.latest === version
+      ? { state: "ok" }
+      : {
+          state: "pending",
+          reason: `published under latest, but dist-tags.latest is ${JSON.stringify(distTags.latest ?? null)}, not ${version}`,
+        };
+  if (distTags.latest === version)
+    return {
+      state: "wrong",
+      reason: `published under ${tag}, but dist-tags.latest moved to ${version}`,
+    };
+  return distTags[tag] === version
+    ? { state: "ok" }
+    : {
+        state: "pending",
+        reason: `dist-tags.${tag} is ${JSON.stringify(distTags[tag] ?? null)}, not ${version}`,
+      };
+}
+
+/** The SLSA provenance predicate npm attaches to a trusted publish. */
+export const SLSA_PROVENANCE_V1 = "https://slsa.dev/provenance/v1";
+
+/** The build a provenance attestation must name (design rev 2.1 §8, L1). */
+export interface ExpectedProvenance {
+  /** `$GITHUB_REF`: refs/heads/main, or refs/heads/<release line>. */
+  ref: string;
+  /** The workflow file npm trusts. */
+  path: string;
+  /** `INPUT_SHA`: the authorized commit. */
+  commit: string;
+}
+
+/**
+ * Every way npm's attestations document (`GET dist.attestations.url`) fails
+ * to name the expected build, or [] when it names it. The SLSA v1 statement
+ * (a DSSE envelope with a base64 in-toto payload) must say
+ * `buildDefinition.externalParameters.workflow.ref == ref`, `.path == path`,
+ * and its source dependency's `digest.gitCommit == commit`. Missing fields,
+ * an unreadable payload, or no / more than one SLSA v1 attestation fail
+ * closed. This reads the claims; their signatures are checked by
+ * `npm audit signatures` in the same verify step.
+ */
+export function provenanceProblems(doc: unknown, expected: ExpectedProvenance): string[] {
+  const list = (doc as { attestations?: unknown } | null)?.attestations;
+  if (!Array.isArray(list)) return ["the attestations document has no attestations list"];
+  const slsa = list.filter(
+    (a) => (a as { predicateType?: unknown } | null)?.predicateType === SLSA_PROVENANCE_V1,
+  );
+  if (slsa.length !== 1)
+    return [`expected exactly one ${SLSA_PROVENANCE_V1} attestation, found ${slsa.length}`];
+  const payload = (slsa[0] as { bundle?: { dsseEnvelope?: { payload?: unknown } } }).bundle
+    ?.dsseEnvelope?.payload;
+  if (typeof payload !== "string") return ["the SLSA attestation carries no DSSE payload"];
+  let statement: {
+    predicateType?: unknown;
+    predicate?: {
+      buildDefinition?: {
+        externalParameters?: { workflow?: { ref?: unknown; path?: unknown } };
+        resolvedDependencies?: { digest?: { gitCommit?: unknown } }[];
+      };
+    };
+  };
+  try {
+    statement = JSON.parse(Buffer.from(payload, "base64").toString("utf8")) as typeof statement;
+  } catch {
+    return ["the SLSA attestation's payload is not base64 JSON"];
+  }
+  if (statement === null || typeof statement !== "object")
+    return ["the SLSA attestation's payload is not a statement"];
+  const problems: string[] = [];
+  if (statement.predicateType !== SLSA_PROVENANCE_V1)
+    problems.push(`the statement's predicateType is ${JSON.stringify(statement.predicateType)}`);
+  const def = statement.predicate?.buildDefinition;
+  const wf = def?.externalParameters?.workflow;
+  if (wf?.ref !== expected.ref)
+    problems.push(`workflow.ref is ${JSON.stringify(wf?.ref ?? null)}, not ${expected.ref}`);
+  if (wf?.path !== expected.path)
+    problems.push(`workflow.path is ${JSON.stringify(wf?.path ?? null)}, not ${expected.path}`);
+  const deps = def?.resolvedDependencies;
+  const commit = Array.isArray(deps) ? deps[0]?.digest?.gitCommit : undefined;
+  if (commit !== expected.commit)
+    problems.push(`gitCommit is ${JSON.stringify(commit ?? null)}, not ${expected.commit}`);
+  return problems;
 }
