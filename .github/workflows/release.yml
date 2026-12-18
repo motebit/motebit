@@ -6,19 +6,20 @@ on:
       - main
   # A security patch: an exact, founder-named list of packages at the versions
   # the named commit carries, published by the `security-publish` job below and
-  # nothing else. The train (`release`) never runs on a dispatch.
+  # nothing else. The train (`release`, `train-publish`) never runs on a
+  # dispatch, and only ever on main.
   workflow_dispatch:
     inputs:
       sha:
-        description: "Full 40-character SHA of the main commit to publish. Must be main's head when the run starts."
+        description: "Full 40-character SHA of the dispatched branch's head to publish: main, or a release line release/motebit-<major>.<minor>.x. Must be that branch's head when the run starts."
         required: true
         type: string
       packages:
-        description: "Packages to publish, dependencies first, separated by spaces (e.g. @motebit/crypto @motebit/verifier)."
+        description: "Packages to publish, dependencies first, separated by spaces (e.g. @motebit/crypto @motebit/verifier). From a release line: exactly motebit."
         required: true
         type: string
       dry-run:
-        description: "Plan, build, test and pack, then npm publish --dry-run. Publishes nothing, and accepts versions equal to npm's (a rehearsal before a fix is public)."
+        description: "Plan, build, test and pack, then npm publish --dry-run. Publishes nothing, and accepts versions equal to npm's (main: its latest; a release line: the highest in that line), a rehearsal before a fix is public."
         required: true
         default: true
         type: boolean
@@ -57,7 +58,9 @@ jobs:
   # no step in it runs a publish. Publishing is train-publish's, below, behind
   # the founder-approved `npm-publish` environment.
   release:
-    if: github.event_name == 'push'
+    # Main only, even if a copy of this file on another branch gains a push
+    # trigger (a release line's copy runs only security-publish).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # The App key (APP_ID, APP_PRIVATE_KEY) lives in this environment, whose
     # deployment policy admits only main
@@ -251,7 +254,7 @@ jobs:
   # only two that can publish.
   train-publish:
     needs: release
-    if: needs.release.outputs.state != 'version-mode' && needs.release.outputs.ahead != '0'
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.state != 'version-mode' && needs.release.outputs.ahead != '0'
     runs-on: ubuntu-latest
     environment: npm-publish
     concurrency:
@@ -523,11 +526,19 @@ jobs:
   # named commit carries, through this file's trusted-publisher identity — npm
   # authorizes motebit/motebit + release.yml + environment `npm-publish`, so a
   # publish path in any other workflow file is refused by the registry. The
-  # environment holds the run until the founder approves it, and only main may
-  # deploy to it.
+  # environment holds the run until the founder approves it, and its branch
+  # policy decides which branches may deploy to it (the real gate; the ref
+  # check below is defence in depth).
+  #
+  # Dispatched from main, or from a release line release/motebit-<major>.<minor>.x
+  # (the anchored rule in scripts/lib/release-ref.ts; design: release-branch
+  # security-publish rev 2.1). From a release line the plan publishes exactly
+  # `motebit` in that line, and Publish recomputes the dist-tag (`latest`, or
+  # `legacy-<major>-<minor>`) from the registry immediately before publishing.
   #
   # What it refuses (scripts/lib/security-publish.ts, before anything builds):
-  # a SHA that is not main's head, a package that is private or listed twice,
+  # a ref that is neither, a SHA that is not the dispatched branch's head, a
+  # package that is private or listed twice,
   # a version that is not ahead of the registry or is a first publish, a
   # dependency listed after its dependent, and an unlisted public workspace
   # dependency the registry has not got. It never runs `changeset version` or
@@ -552,12 +563,17 @@ jobs:
       PACKAGES: ${{ inputs.packages }}
       DRY_RUN: ${{ inputs.dry-run }}
     steps:
-      - name: The named commit is main's head
+      - name: The named commit is the dispatched branch's head
         run: |
           set -euo pipefail
-          [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::dispatch from main, not $GITHUB_REF"; exit 1; }
+          # The release-line rule, anchored: the same text as RELEASE_REF_SOURCE
+          # in scripts/lib/release-ref.ts (security-publish.test.ts holds them equal).
+          RELEASE_REF='^refs/heads/release/motebit-[0-9]+\.[0-9]+\.x$'
+          if [ "$GITHUB_REF" != "refs/heads/main" ] && ! [[ "$GITHUB_REF" =~ $RELEASE_REF ]]; then
+            echo "::error::dispatch from main or a release/motebit-<major>.<minor>.x branch, not $GITHUB_REF"; exit 1
+          fi
           [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full 40-character lowercase SHA"; exit 1; }
-          [ "$INPUT_SHA" = "$GITHUB_SHA" ] || { echo "::error::main is at $GITHUB_SHA, not the authorized $INPUT_SHA"; exit 1; }
+          [ "$INPUT_SHA" = "$GITHUB_SHA" ] || { echo "::error::$GITHUB_REF is at $GITHUB_SHA, not the authorized $INPUT_SHA"; exit 1; }
           # The runner context is not available in job-level env.
           echo "OUT=$RUNNER_TEMP/security-publish" >> "$GITHUB_ENV"
 
@@ -603,16 +619,19 @@ jobs:
           npm install -g npm@11.6.2
           npm --version
 
-      # GITHUB_SHA is main's head when the run was dispatched, not when it was
-      # approved. If main has moved since, the authorized commit is no longer
-      # current: refuse, and dispatch again for the new head.
-      - name: Main is still the authorized commit
+      # GITHUB_SHA is the dispatched branch's head when the run was dispatched,
+      # not when it was approved. If that branch has moved since, the
+      # authorized commit is no longer current: refuse, and dispatch again for
+      # the new head.
+      - name: The dispatched branch is still at the authorized commit
         run: |
           set -euo pipefail
-          HEAD=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
-          [ "$HEAD" = "$INPUT_SHA" ] || { echo "::error::main moved to $HEAD after $INPUT_SHA was authorized"; exit 1; }
-          echo "main is $HEAD, as authorized"
+          HEAD=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_REF" | cut -f1)
+          [ "$HEAD" = "$INPUT_SHA" ] || { echo "::error::$GITHUB_REF moved to $HEAD after $INPUT_SHA was authorized"; exit 1; }
+          echo "$GITHUB_REF is $HEAD, as authorized"
 
+      # From a release line, the dist-tag is recomputed from the registry here,
+      # immediately before `npm publish --tag <tag>`; no answer, no publish.
       - name: Publish (dependency order)
         run: npx tsx scripts/security-publish.ts publish "$OUT"
 
@@ -625,7 +644,7 @@ jobs:
         run: |
           {
             echo "### Security publish (dry-run: $DRY_RUN)"
-            echo "Authorized commit: \`$INPUT_SHA\` · approved run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Authorized commit: \`$INPUT_SHA\` on \`$GITHUB_REF\` · approved run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             [ -f "$OUT/artifacts.json" ] && jq -r '.[] | "- `\(.name)@\(.version)` `\(.integrity)`"' "$OUT/artifacts.json"
             [ -f "$OUT/publish.md" ] && { echo; cat "$OUT/publish.md"; }
           } >> "$GITHUB_STEP_SUMMARY" || true

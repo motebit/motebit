@@ -1071,8 +1071,8 @@ export async function probeLeak(): Promise<boolean> {
     perturb: () =>
       mutateFile(".github/workflows/ci.yml", (src) =>
         src.replace(
-          "          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}\n",
-          `          DIFF_BASE: \${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}\n          CTX: \${{ secrets.TURBO_TOKEN }} # ${PROBE_PREFIX}injected\n`,
+          "      - name: Sibling boundary audit\n        env:\n          DIFF_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref) }}\n",
+          `      - name: Sibling boundary audit\n        env:\n          DIFF_BASE: \${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref) }}\n          CTX: \${{ secrets.TURBO_TOKEN }} # ${PROBE_PREFIX}injected\n`,
         ),
       ),
   },
