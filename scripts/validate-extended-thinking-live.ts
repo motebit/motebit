@@ -11,6 +11,11 @@
  *
  * Run:  ANTHROPIC_API_KEY=sk-ant-... npx tsx <this file>
  *       (optional VALIDATE_MODEL=claude-... , VALIDATE_BUDGET=2000)
+ *       The default model must accept the legacy `thinking: {type:"enabled",
+ *       budget_tokens}` shape this script sends — the Opus 4.7+/Claude-5
+ *       family rejects it (modelRejectsSamplingParams in @motebit/ai-core),
+ *       so a newer default is not automatically a valid one. Guarded by
+ *       scripts/__tests__/live-script-default-models.test.ts.
  */
 
 const KEY = process.env.ANTHROPIC_API_KEY;
@@ -18,7 +23,7 @@ if (!KEY) {
   console.error("✗ Set ANTHROPIC_API_KEY (a live, billed key) to run this validation.");
   process.exit(1);
 }
-const MODEL = process.env.VALIDATE_MODEL ?? "claude-sonnet-4-5-20250929";
+const MODEL = process.env.VALIDATE_MODEL ?? "claude-sonnet-4-6";
 const BUDGET = Number(process.env.VALIDATE_BUDGET ?? "2000");
 
 interface Block {
