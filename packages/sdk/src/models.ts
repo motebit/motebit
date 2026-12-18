@@ -10,8 +10,11 @@
 /** Anthropic Claude models: opus (strongest), sonnet (default), haiku (fast).
  * Every id verified against the live GET /v1/models catalog (2026-07-30);
  * `check-model-catalog-drift` (scheduled, weekly) goes red when this
- * snapshot drifts from what the provider serves. Never construct an id. */
+ * snapshot drifts from what the provider serves. Never construct an id.
+ * Last re-synced from that gate's finding on 2026-12-15 (run 49482694933):
+ * `claude-fable-5-2` added, the retired `claude-sonnet-4-5-20250929` removed. */
 export const ANTHROPIC_MODELS = [
+  "claude-fable-5-2",
   "claude-fable-5-1",
   "claude-opus-5-5",
   "claude-fable-5",
@@ -25,7 +28,6 @@ export const ANTHROPIC_MODELS = [
   "claude-haiku-5-5",
   "claude-haiku-4-5-20251001",
   "claude-opus-4-5-20251101",
-  "claude-sonnet-4-5-20250929",
 ] as const;
 
 /** OpenAI models: gpt-5.4 (strongest, and the default), gpt-5.4-mini, gpt-5.4-nano (fast). */
