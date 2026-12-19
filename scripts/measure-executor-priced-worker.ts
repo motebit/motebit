@@ -237,32 +237,65 @@ function countCapless(): void {
   const files = walk(ROOT).filter(
     (p) => !isTest(rel(p)) && /^(apps|packages|services)\//.test(rel(p)),
   );
+  // Shape 1 — a direct URL: the line builds `/agent/${x}/task` (closing quote
+  // or backtick next, so a GET poll of `/task/${id}` never matches), with a
+  // POST marker (`method: "POST"` or `requestJson("POST"`) in the window.
   const submitPath = /\/agent\/\$\{[^}]+\}\/task(?=[`"'])/;
-  const all: string[] = [];
+  const postMarker = /method:\s*["']POST["']|requestJson\(\s*["']POST["']/;
+  const ABOVE = 60;
+  const BELOW = 40;
+  // Shape 2 — a call of the relay client's `submitTask(…)` method (its body
+  // is the call's second argument, read from the call's next 12 lines).
+  const clientCall = /\.submitTask\(/;
+  const CALL_LINES = 12;
+  const caps = /required_capabilities|requiredCapabilities/;
+  const direct: string[] = [];
+  const passThrough: string[] = [];
+  const calls: string[] = [];
   const capless: string[] = [];
   for (const p of files) {
     const lines = read(p).split("\n");
     lines.forEach((line, i) => {
-      if (!submitPath.test(line)) return;
-      // Only a POST submission (not a GET poll of /task/<id>, which the regex excludes).
-      const window = lines.slice(Math.max(0, i - 60), i + 15).join("\n");
-      if (!/method:\s*["']POST["']/.test(window)) return;
       const site = `${rel(p)}:${i + 1}`;
-      all.push(site);
-      if (!/required_capabilities|requiredCapabilities/.test(window)) capless.push(site);
+      if (submitPath.test(line)) {
+        const window = lines.slice(Math.max(0, i - ABOVE), i + BELOW).join("\n");
+        if (!postMarker.test(window)) return;
+        // A client method that forwards its caller's body unchanged decides
+        // nothing itself: its callers are counted as shape 2.
+        if (/jsonBody:\s*request\b/.test(window)) {
+          passThrough.push(site);
+          return;
+        }
+        direct.push(site);
+        if (!caps.test(window)) capless.push(site);
+        return;
+      }
+      if (clientCall.test(line)) {
+        calls.push(site);
+        if (!caps.test(lines.slice(i, i + CALL_LINES).join("\n"))) capless.push(site);
+      }
     });
   }
   table(
-    "Q12.3 Cap-less callers (production submission sites with no capability field nearby)",
-    'line matches /agent/${x}/task followed by a quote, with method: "POST" within 60 lines above / 15 below; ' +
-      "cap-less = no `required_capabilities`/`requiredCapabilities` in that window (a conditional assignment counts as present)",
+    "Q12.3 Cap-less callers (LOWER BOUND: production submission sites with no capability field nearby)",
+    'shape 1: a line building /agent/${x}/task (quote or backtick next) with `method: "POST"` or `requestJson("POST"` ' +
+      `within ${ABOVE} lines above / ${BELOW} below; a site whose body is \`jsonBody: request\` is a pass-through, not a decision. ` +
+      `shape 2: a \`.submitTask(\` call (the relay client), its body read from the next ${CALL_LINES} lines. ` +
+      "cap-less = no `required_capabilities`/`requiredCapabilities` in that window (a conditional assignment counts as present). " +
+      "NOT scanned (why this is a lower bound): a URL built from a variable or helper other than these, a wrapper other than " +
+      "`submitTask`, a body assembled outside the window, and non-TypeScript callers",
     `${files.length} non-test .ts/.tsx files under apps/, packages/, services/`,
     [
-      ["POST submission sites", all.length],
+      ["shape 1: direct POST submission sites", direct.length],
+      ["shape 1: client pass-through sites (not counted as callers)", passThrough.length],
+      ["shape 2: relay-client submitTask( call sites", calls.length],
+      ["submission sites that decide a body (1 + 2)", direct.length + calls.length],
       ["of which cap-less (no capability field in window)", capless.length],
     ],
   );
-  sites("submission sites", all);
+  sites("shape 1 direct", direct);
+  sites("shape 1 pass-through", passThrough);
+  sites("shape 2 submitTask( calls", calls);
   sites("cap-less", capless);
 }
 
@@ -414,8 +447,10 @@ function notMeasured(): void {
      -- numerator, where still readable: of those, unpinned (pin unknown once swept)
      SELECT COUNT(*) AS priced_still_queued,
             SUM(json_extract(q.task_json, '$.pinned_executor') IS NULL) AS unpinned_priced,
-            SUM(q.submitter_id IS NULL) AS shape_b_no_submitter,
-            SUM(q.submitter_id = json_extract(q.task_json, '$.task.motebit_id')) AS shape_a1_self_path
+            SUM(q.submitter_id IS NULL
+                AND json_extract(q.task_json, '$.pinned_executor') IS NULL) AS shape_b_no_submitter,
+            SUM(q.submitter_id = json_extract(q.task_json, '$.task.motebit_id')
+                AND json_extract(q.task_json, '$.pinned_executor') IS NULL) AS shape_a1_self_path
        FROM relay_allocations a
        JOIN relay_task_queue q ON q.task_id = a.task_id
       WHERE a.created_at > (strftime('%s','now','-30 days') * 1000)

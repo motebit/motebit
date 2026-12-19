@@ -709,13 +709,18 @@ describe("#923 PR 3a: refusals before admission", () => {
           expect(s.status).toBe(402);
           expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
           // §4.1: the P2P remedy first, then (a self-path request with no
-          // target) "name target_agent = your own id".
+          // target) "name target_agent = your own id". The self-pin remedy is
+          // read as the submitter's OWN id in the message — the generic Arc 3.5
+          // text already says "P2P" and "target_agent", so neither word alone
+          // proves the remedy is there.
           const msg = String(s.body.message ?? s.body.error);
           const p2pAt = msg.indexOf("P2P");
-          const selfPinAt = msg.indexOf("target_agent");
+          const ownIdAt = msg.indexOf(p.motebitId);
           expect(p2pAt, `the P2P remedy is named: ${msg}`).toBeGreaterThanOrEqual(0);
-          expect(selfPinAt, `the self-pin remedy is named: ${msg}`).toBeGreaterThanOrEqual(0);
-          expect(p2pAt, `P2P comes before the self-pin remedy: ${msg}`).toBeLessThan(selfPinAt);
+          expect(
+            ownIdAt,
+            `the self-pin remedy names the submitter's own id: ${msg}`,
+          ).toBeGreaterThan(p2pAt);
           expect(queuedByPrompt(relay, s.prompt), "refused before admission").toBe(0);
         }
         expect(c.mcp.requests).toEqual([]);
