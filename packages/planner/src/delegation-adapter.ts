@@ -194,6 +194,13 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
         if (lastError.message.includes("Relay task submission failed")) {
           break;
         }
+        // A 402 is a refusal before admission too: a retry under a new key
+        // asks the same relay the same priced question and is refused the
+        // same way, so it only adds trust-hook noise. Stop, as the polling
+        // adapter does (#923 PR 0).
+        if (lastError.message.includes("(HTTP 402)")) {
+          break;
+        }
       }
     }
 
@@ -258,8 +265,22 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
       if (resp.status === 402) {
         let detail = text;
         try {
-          const parsed = JSON.parse(text) as { estimated_cost?: number; message?: string };
-          detail = parsed.message ?? `Payment required: ${parsed.estimated_cost ?? "unknown"} USDC`;
+          // The relay's error envelope is `{ error, code, status }`: a coded
+          // 402 is reported in the relay's own words, with its code.
+          const parsed = JSON.parse(text) as {
+            estimated_cost?: number;
+            message?: string;
+            error?: unknown;
+            code?: unknown;
+          };
+          const words =
+            typeof parsed.error === "string" && parsed.error !== "" ? parsed.error : parsed.message;
+          detail =
+            words != null
+              ? typeof parsed.code === "string" && parsed.code !== ""
+                ? `${parsed.code}: ${words}`
+                : words
+              : `Payment required: ${parsed.estimated_cost ?? "unknown"} USDC`;
         } catch {
           // Use raw text
         }

@@ -1342,8 +1342,8 @@ tsc && node --env-file=.env dist/index.js --self-test
 
 The `--self-test` flag does something specific after relay registration: it submits a self-delegation task through the relay back to itself. This exercises the full protocol loop in one shot:
 
-1. **Task submission** — posts a task to the relay targeting itself
-2. **Relay routing** — the relay routes the task back to this agent
+1. **Task submission** — posts a task to its own path (`POST /agent/<your id>/task`) and names itself as `target_agent`
+2. **Relay routing** — the relay pins the task to this agent: it runs here or nowhere, and is never handed to another worker
 3. **Tool execution** — the agent executes its tool
 4. **Receipt signing** — the agent signs an `ExecutionReceipt` with its Ed25519 key
 5. **Relay verification** — the relay verifies the Ed25519 signature on the receipt
@@ -1353,11 +1353,11 @@ The `--self-test` flag does something specific after relay registration: it subm
 If any step fails, the self-test fails. The expected output:
 
 ```
-[2026-03-20T14:30:01.000Z] Self-test: submitting task via relay...
-[2026-03-20T14:30:02.000Z] Self-test: task routed, executing...
-[2026-03-20T14:30:02.500Z] Self-test: receipt signed, verifying...
-[2026-03-20T14:30:03.000Z] Self-test: PASSED — full loop verified
+[self-test] submitting task via relay (auth: device token)...
+[self-test] Self-test passed — agent is a live network participant.
 ```
+
+If the relay refuses the submission, the line names its HTTP status and a hint. When a 402 carries a relay error code, the hint is that code and the relay's own message, for example `Hint: INSUFFICIENT_FUNDS: …`. Only a 402 with no code (the x402 payment challenge) reads `Fund the agent's budget on the relay.`, because a deposit does not clear every 402.
 
 This is adversarial onboarding by design. Every developer who runs `npm run start` exercises the security boundary. If the boundary breaks, onboarding breaks.
 
