@@ -26,9 +26,10 @@ import { parse } from "yaml";
 
 import {
   EXPAND_SWITCH_VALUE,
-  ancestryBase,
+  allowedBaseRef,
   eventPolicyRef,
   FOUNDER,
+  headBase,
   MACHINE_REVIEWER,
   MIGRATION_PHASE,
   PHASE_EVENTS,
@@ -646,6 +647,8 @@ function prov(over: Partial<Provenance> = {}): Provenance {
     policy_on_main: true,
     base_ref: "main",
     ancestry_base: "origin/main",
+    head_base: null,
+    head_on_base: null,
     event_head_sha: PR_HEAD,
     payload_head_sha: PR_HEAD,
     evaluated_head_shas: [PR_HEAD],
@@ -789,7 +792,13 @@ let fixture: {
   offMain: string;
   /** A policy checkout at the release line's tip (on origin/<release line>, not on origin/main). */
   releasePolicy: string;
+  /** The release line's tip: a commit of its own, on no history of main. */
   releaseTip: string;
+  /** A docs-only change (T0) on top of the release line's tip: a PR into the line. */
+  releaseHead: string;
+  /** Where the release line was cut: an older main commit, on both main and the line. */
+  root: string;
+  /** Main's tip (the policy of every PR, release lines included); NOT on the release line. */
   base: string;
   head: Record<7 | 8, string>;
   dir: string;
@@ -827,7 +836,10 @@ beforeAll(() => {
   writeFileSync(join(subjectDir, "docs/note.md"), "# note\n");
   writeFileSync(join(subjectDir, "src/x.ts"), "export const x = 1;\n");
   gitIn(subjectDir, "add", ".");
-  gitIn(subjectDir, "commit", "-q", "-m", "base");
+  gitIn(subjectDir, "commit", "-q", "-m", "root");
+  const root = gitIn(subjectDir, "rev-parse", "HEAD");
+  // Main moves on past the release line's cut, so main's tip is not on the line.
+  gitIn(subjectDir, "commit", "-q", "--allow-empty", "-m", "base");
   const base = gitIn(subjectDir, "rev-parse", "HEAD");
   // PR #7: a docs-only change (T0). PR #8: a code change (T1).
   gitIn(subjectDir, "checkout", "-q", "-b", "pr7", base);
@@ -838,11 +850,16 @@ beforeAll(() => {
   writeFileSync(join(subjectDir, "src/x.ts"), "export const x = 2;\n");
   gitIn(subjectDir, "commit", "-q", "-am", "feat: x (#8)");
   const h8 = gitIn(subjectDir, "rev-parse", "HEAD");
-  // A maintenance release line cut at the base, with one commit of its own
-  // (its own policy commit, on no history of main).
-  gitIn(subjectDir, "checkout", "-q", "-b", RELEASE_BRANCH, base);
-  gitIn(subjectDir, "commit", "-q", "--allow-empty", "-m", "release line policy");
+  // A maintenance release line cut at the root (an older main commit), with
+  // one commit of its own (on no history of main).
+  gitIn(subjectDir, "checkout", "-q", "-b", RELEASE_BRANCH, root);
+  gitIn(subjectDir, "commit", "-q", "--allow-empty", "-m", "release line commit");
   const releaseTip = gitIn(subjectDir, "rev-parse", "HEAD");
+  // A PR into the release line: a docs-only change on top of its tip.
+  gitIn(subjectDir, "checkout", "-q", "-b", "release-pr", releaseTip);
+  writeFileSync(join(subjectDir, "docs/note.md"), "# note\n\nfixed on the line\n");
+  gitIn(subjectDir, "commit", "-q", "-am", "docs: a line fix (#7)");
+  const releaseHead = gitIn(subjectDir, "rev-parse", "HEAD");
   gitIn(subjectDir, "checkout", "-q", "main");
   // The policy checkout of a PR into the release line: the line's tip, with
   // origin/main and origin/<release line> as fetched (fetch-depth: 0).
@@ -865,6 +882,8 @@ beforeAll(() => {
     offMain: join(dir, "off-main"),
     releasePolicy: join(dir, "release-policy"),
     releaseTip,
+    releaseHead,
+    root,
     base,
     head: { 7: h7, 8: h8 },
     dir,
@@ -917,9 +936,14 @@ async function run(
     subject?: string;
     /** The PR's base branch in the payload (`pull_request.base.ref`); null omits it. */
     baseRef?: string | null;
+    /** The payload's base sha (`pull_request.base.sha`); default `fixture.base`. */
+    baseSha?: string;
+    /** The PR's head (payload, API and EVENT_HEAD_SHA); default `fixture.head[pr]`. */
+    headSha?: string;
   } = {},
 ): Promise<Run> {
-  const head = fixture.head[pr];
+  const head = opts.headSha ?? fixture.head[pr];
+  const baseSha = opts.baseSha ?? fixture.base;
   const baseRef = opts.baseRef === undefined ? "main" : opts.baseRef;
   const payload =
     event === "merge_group"
@@ -934,7 +958,7 @@ async function run(
           pull_request: {
             number: pr,
             head: { sha: head },
-            base: baseRef === null ? { sha: fixture.base } : { sha: fixture.base, ref: baseRef },
+            base: baseRef === null ? { sha: baseSha } : { sha: baseSha, ref: baseRef },
           },
         };
   const eventPath = join(fixture.dir, `event-${event}-${pr}.json`);
@@ -1155,97 +1179,234 @@ describe("the contract script end to end: every event it judges, the same verdic
   );
 });
 
-// ── PRs into a release line (design: release-branch security-publish rev 2.1 §4, H2) ──
+// ── PRs into a release line ──────────────────────────────────────────────────
+// pull_request_target takes the workflow and GITHUB_SHA from the default
+// branch whatever the PR's base (runs 50396940010 and 50410334400, #1341 and
+// #1342), so a PR into a release line is judged by MAIN's policy: the policy
+// is checked against origin/main, the base against the allowlist, and (release
+// lines only) the PR's base.sha against its head (H-a) and the line (H-b).
 
-describe("ancestryBase: a PR event's policy descends from its own base, which must be main or a release line", () => {
-  it("main → origin/main; a release line → origin/<that line>; anything else → null (refused)", () => {
-    expect(ancestryBase("main")).toBe("origin/main");
-    expect(ancestryBase(RELEASE_BRANCH)).toBe(`origin/${RELEASE_BRANCH}`);
-    expect(ancestryBase("release/motebit-10.12.x")).toBe("origin/release/motebit-10.12.x");
-    for (const b of [
-      "release/motebit-2.3.x/evil",
-      "release/motebit-2.3",
-      "release/other-2.3.x",
-      "release/motebit-2.3.xjunk",
-      "release/motebit-2.3.x\n",
-      "develop",
-      "refs/heads/main",
-      "Main",
-      "",
-      null,
-      undefined,
-    ])
-      expect(ancestryBase(b), JSON.stringify(b)).toBeNull();
+const RELEASE_BASE = `origin/${RELEASE_BRANCH}`;
+/** Bases the allowlist refuses (the (d) bases). */
+const DISALLOWED_BASES = [
+  "release/motebit-2.3.x/evil",
+  "release/motebit-2.3",
+  "release/other-2.3.x",
+  "release/motebit-2.3.xjunk",
+  "release/motebit-2.3.x\n",
+  "develop",
+  "refs/heads/main",
+  "Main",
+  "",
+  null,
+  undefined,
+];
+/** A release-line pull_request_target's provenance, as a passing run logs it. */
+const releaseProv = (over: Partial<Provenance> = {}): Provenance =>
+  prov({
+    event: "pull_request_target",
+    base_ref: RELEASE_BRANCH,
+    head_base: RELEASE_BASE,
+    head_on_base: true,
+    ...over,
   });
 
-  it("provenance holds for a release base checked against its own line", () => {
-    for (const event of ["pull_request", "pull_request_review", "pull_request_target"])
-      expect(
-        provenanceFailures(
-          prov({ event, base_ref: RELEASE_BRANCH, ancestry_base: `origin/${RELEASE_BRANCH}` }),
-        ),
-      ).toEqual([]);
+describe("the PR's base: main or a release line, and the policy judged against main whatever the base", () => {
+  it("allowedBaseRef: main → origin/main; a release line → origin/<that line>; anything else → null (refused)", () => {
+    expect(allowedBaseRef("main")).toBe("origin/main");
+    expect(allowedBaseRef(RELEASE_BRANCH)).toBe(RELEASE_BASE);
+    expect(allowedBaseRef("release/motebit-10.12.x")).toBe("origin/release/motebit-10.12.x");
+    for (const b of DISALLOWED_BASES) expect(allowedBaseRef(b), JSON.stringify(b)).toBeNull();
   });
 
-  it("provenance fails for a disallowed base, even when the ancestry it reports is true", () => {
+  it("headBase: a release line → origin/<that line>; main and every refused base → null (never the raw base ref)", () => {
+    expect(headBase(RELEASE_BRANCH)).toBe(RELEASE_BASE);
+    expect(headBase("release/motebit-10.12.x")).toBe("origin/release/motebit-10.12.x");
+    expect(headBase("main")).toBeNull();
+    for (const b of DISALLOWED_BASES) expect(headBase(b), JSON.stringify(b)).toBeNull();
+  });
+
+  it("(a) provenance holds for a release-line pull_request_target judged by main's policy, its base.sha on the line and under its head", () => {
+    expect(provenanceFailures(releaseProv())).toEqual([]);
+    // The head rule is pull_request_target's alone (the only PR event judged in
+    // contract); a release-line pull_request run fails on its policy instead.
+    for (const event of ["pull_request", "pull_request_review"])
+      expect(provenanceFailures(prov({ event, base_ref: RELEASE_BRANCH }))).toEqual([]);
+  });
+
+  it("(d) provenance fails for a disallowed base, even when the policy is on main", () => {
     for (const base_ref of ["release/motebit-2.3.x/evil", "develop", null]) {
-      const f = provenanceFailures(prov({ base_ref, ancestry_base: null, policy_on_main: true }));
+      const f = provenanceFailures(prov({ base_ref, policy_on_main: true }));
       expect(f.join(), String(base_ref)).toMatch(/is neither main nor a release line/);
     }
   });
 
-  it("provenance fails when ancestry was checked against another branch than the PR's base", () => {
-    expect(
-      provenanceFailures(prov({ base_ref: RELEASE_BRANCH, ancestry_base: "origin/main" })).join(),
-    ).toMatch(/instead of origin\/release\/motebit-2\.3\.x/);
-    expect(
-      provenanceFailures(
-        prov({ base_ref: "main", ancestry_base: `origin/${RELEASE_BRANCH}` }),
-      ).join(),
-    ).toMatch(/instead of origin\/main/);
+  it("provenance fails when the policy's ancestry was checked against anything but origin/main, the PR's own release line included", () => {
+    for (const event of ["pull_request", "pull_request_review", "pull_request_target"]) {
+      expect(
+        provenanceFailures(releaseProv({ event, ancestry_base: RELEASE_BASE })).join(),
+        event,
+      ).toMatch(
+        /ancestry was checked against origin\/release\/motebit-2\.3\.x instead of origin\/main/,
+      );
+      expect(
+        provenanceFailures(prov({ event, ancestry_base: RELEASE_BASE })).join(),
+        event,
+      ).toMatch(/instead of origin\/main/);
+      expect(provenanceFailures(releaseProv({ event, ancestry_base: null })), event).not.toEqual(
+        [],
+      );
+    }
+  });
+
+  it("(g) a release-line pull_request_target fails unless head_on_base is exactly true (null: not checked)", () => {
+    for (const head_on_base of [false, null]) {
+      expect(
+        provenanceFailures(releaseProv({ head_on_base })).join(),
+        String(head_on_base),
+      ).toMatch(
+        /the PR's base\.sha is not both an ancestor of its head and on origin\/release\/motebit-2\.3\.x/,
+      );
+    }
+  });
+
+  it("(i) a release-line pull_request_target fails when head_base is not that line (origin/main, another line, none)", () => {
+    for (const head_base of ["origin/main", "origin/release/motebit-9.9.x", null]) {
+      expect(provenanceFailures(releaseProv({ head_base })).join(), String(head_base)).toMatch(
+        /head ancestry was checked against .* instead of origin\/release\/motebit-2\.3\.x/,
+      );
+    }
   });
 });
 
+/** A full sha whose object the fixture's subject does not have. */
+const ABSENT_HEAD = "0123456789abcdef0123456789abcdef01234567";
+
+const provenanceOf = (r: Run): Provenance => {
+  const p = r.lines.filter((l) => l.startsWith("autonomy-tier: provenance "));
+  expect(p).toHaveLength(1);
+  return JSON.parse(p[0]!.slice("autonomy-tier: provenance ".length)) as Provenance;
+};
+
+const isAncestor = (ancestor: string, descendant: string): boolean => {
+  try {
+    gitIn(fixture.subject, "merge-base", "--is-ancestor", ancestor, descendant);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 describe("the contract script end to end: a PR into a release line", () => {
-  const release = (): { policyRoot: string; expected: string; githubSha: string } => ({
-    policyRoot: fixture.releasePolicy,
-    expected: fixture.releaseTip,
-    githubSha: fixture.releaseTip,
+  /** A PR into the release line: main's policy (the default), base.sha the line's tip, head on top of it. */
+  const line = (over: Parameters<typeof run>[3] = {}): Parameters<typeof run>[3] => ({
+    baseRef: RELEASE_BRANCH,
+    baseSha: fixture.releaseTip,
+    headSha: fixture.releaseHead,
+    ...over,
   });
+  const HEAD_FAILURE =
+    /the PR's base\.sha is not both an ancestor of its head and on origin\/release\/motebit-2\.3\.x \(head_on_base false\)/;
 
   it(
-    "release base: the release line's own policy commit is accepted, checked against origin/<release line>",
+    "(a) release base, main's policy, a head descending from base.sha: passes, the policy checked against origin/main and the head against the line",
     async () => {
-      const r = await run("pull_request_target", 7, "machine-only", {
-        ...release(),
-        baseRef: RELEASE_BRANCH,
-      });
+      expect(isAncestor(fixture.base, fixture.releaseTip)).toBe(false); // main's tip is not on the line
+      const r = await run("pull_request_target", 7, "machine-only", line());
       expect(r.verdict.reason, r.verdict.summary).toBeUndefined();
       expect(r.verdict.prs.map((v) => v.reason)).toEqual(["kill-switch-machine-only"]);
-      const p = r.lines.find((l) => l.startsWith("autonomy-tier: provenance "))!;
-      expect(JSON.parse(p.slice("autonomy-tier: provenance ".length))).toMatchObject({
+      expect(provenanceOf(r)).toMatchObject({
         base_ref: RELEASE_BRANCH,
-        ancestry_base: `origin/${RELEASE_BRANCH}`,
+        policy_sha: fixture.base,
         policy_on_main: true,
-        policy_sha: fixture.releaseTip,
+        ancestry_base: "origin/main",
+        head_base: RELEASE_BASE,
+        head_on_base: true,
       });
     },
     E2E_TIMEOUT,
   );
 
   it(
-    "main base: the same release-line policy is refused (not on origin/main)",
+    "(b) release base: a head that does not descend from base.sha fails (H-a), though base.sha is on the line",
     async () => {
-      const r = await run("pull_request_target", 7, "none", { ...release(), baseRef: "main" });
+      expect(isAncestor(fixture.releaseTip, fixture.head[7])).toBe(false);
+      const r = await run("pull_request_target", 7, "none", line({ headSha: fixture.head[7] }));
       expect(r.verdict).toMatchObject({ pass: false, reason: "policy-provenance" });
-      expect(r.verdict.summary).toMatch(/not an ancestor of origin\/main/);
+      expect(r.verdict.summary).toMatch(HEAD_FAILURE);
+      expect(provenanceOf(r)).toMatchObject({ head_base: RELEASE_BASE, head_on_base: false });
       expect(r.code).toBe(1);
     },
     E2E_TIMEOUT,
   );
 
   it(
-    "a disallowed base (release/motebit-2.3.x/evil, another name, none) fails, whatever the policy's history",
+    "(b2) release base: a base.sha behind the line's tip passes this check (being up to date is the line ruleset's strict status-check policy, not this check)",
+    async () => {
+      // base.sha is the line's cut (on the line, behind its tip); the head
+      // descends from it and not from the tip.
+      expect(isAncestor(fixture.root, fixture.releaseTip)).toBe(true);
+      expect(isAncestor(fixture.root, fixture.head[7])).toBe(true);
+      expect(isAncestor(fixture.releaseTip, fixture.head[7])).toBe(false);
+      const r = await run(
+        "pull_request_target",
+        7,
+        "none",
+        line({ baseSha: fixture.root, headSha: fixture.head[7] }),
+      );
+      expect(r.verdict.reason, r.verdict.summary).toBeUndefined();
+      expect(r.verdict.pass).toBe(true);
+      expect(provenanceOf(r)).toMatchObject({ head_base: RELEASE_BASE, head_on_base: true });
+    },
+    E2E_TIMEOUT,
+  );
+
+  it(
+    "(b3) release base: a base.sha that is not on the line fails (H-b), though the head descends from it",
+    async () => {
+      expect(isAncestor(fixture.base, fixture.releaseTip)).toBe(false);
+      expect(isAncestor(fixture.base, fixture.head[7])).toBe(true);
+      const r = await run(
+        "pull_request_target",
+        7,
+        "none",
+        line({ baseSha: fixture.base, headSha: fixture.head[7] }),
+      );
+      expect(r.verdict).toMatchObject({ pass: false, reason: "policy-provenance" });
+      expect(r.verdict.summary).toMatch(HEAD_FAILURE);
+      expect(r.code).toBe(1);
+    },
+    E2E_TIMEOUT,
+  );
+
+  it(
+    "(c) release base: the release line's own tip as the policy fails (not on origin/main)",
+    async () => {
+      const r = await run(
+        "pull_request_target",
+        7,
+        "none",
+        line({
+          policyRoot: fixture.releasePolicy,
+          expected: fixture.releaseTip,
+          githubSha: fixture.releaseTip,
+        }),
+      );
+      expect(r.verdict).toMatchObject({ pass: false, reason: "policy-provenance" });
+      expect(r.verdict.summary).toMatch(
+        new RegExp(`policy_sha ${fixture.releaseTip} is not an ancestor of origin/main`),
+      );
+      expect(provenanceOf(r)).toMatchObject({
+        ancestry_base: "origin/main",
+        policy_on_main: false,
+      });
+      expect(r.code).toBe(1);
+    },
+    E2E_TIMEOUT,
+  );
+
+  it(
+    "(d) a disallowed base (release/motebit-2.3.x/evil, another name, none) fails, whatever the policy's history",
     async () => {
       for (const baseRef of [
         "release/motebit-2.3.x/evil",
@@ -1254,7 +1415,7 @@ describe("the contract script end to end: a PR into a release line", () => {
         "develop",
         null,
       ]) {
-        const r = await run("pull_request_target", 7, "none", { ...release(), baseRef });
+        const r = await run("pull_request_target", 7, "none", { baseRef });
         expect(r.verdict, String(baseRef)).toMatchObject({
           pass: false,
           reason: "policy-provenance",
@@ -1267,19 +1428,62 @@ describe("the contract script end to end: a PR into a release line", () => {
   );
 
   it(
-    "release base: a policy commit that is not an ancestor of the release line fails",
+    "(e) main base: no head check, even when the head does not descend from base.sha",
     async () => {
-      const offMain = gitIn(fixture.offMain, "rev-parse", "HEAD");
+      expect(isAncestor(fixture.base, fixture.releaseHead)).toBe(false);
       const r = await run("pull_request_target", 7, "none", {
-        policyRoot: fixture.offMain,
-        expected: offMain,
-        githubSha: offMain,
-        baseRef: RELEASE_BRANCH,
+        baseRef: "main",
+        baseSha: fixture.base,
+        headSha: fixture.releaseHead,
       });
-      expect(r.verdict).toMatchObject({ pass: false, reason: "policy-provenance" });
-      expect(r.verdict.summary).toMatch(
-        /not an ancestor of origin\/release\/motebit-2\.3\.x \(not on origin\/release\/motebit-2\.3\.x\)/,
+      expect(r.verdict.reason, r.verdict.summary).toBeUndefined();
+      expect(r.verdict.pass).toBe(true);
+      expect(provenanceOf(r)).toMatchObject({
+        base_ref: "main",
+        ancestry_base: "origin/main",
+        policy_on_main: true,
+        head_base: null,
+        head_on_base: null,
+      });
+    },
+    E2E_TIMEOUT,
+  );
+
+  it(
+    "(f) merge_group: no ancestry, allowlist or head check (the three ancestry fields are null)",
+    async () => {
+      const r = await run("merge_group", 7, "none");
+      expect(r.verdict.reason, r.verdict.summary).toBeUndefined();
+      expect(r.verdict.pass).toBe(true);
+      expect(provenanceOf(r)).toMatchObject({
+        base_ref: null,
+        policy_on_main: null,
+        ancestry_base: null,
+        head_base: null,
+        head_on_base: null,
+      });
+    },
+    E2E_TIMEOUT,
+  );
+
+  it(
+    "(h) release base: a head object missing from the subject fails H-a, even when the founder approved that head",
+    async () => {
+      expect(() => gitIn(fixture.subject, "cat-file", "-e", ABSENT_HEAD)).toThrow();
+      const r = await run(
+        "pull_request_target",
+        7,
+        "founder-at-head",
+        line({ headSha: ABSENT_HEAD }),
       );
+      // The classifier cannot diff it (unparseable-diff, T1), and the founder's
+      // approval of that head passes the PR: only H-a fails the run.
+      expect(r.verdict.prs.map((v) => [v.pass, v.reason])).toEqual([[true, "founder-approved"]]);
+      expect(r.verdict).toMatchObject({ pass: false, reason: "policy-provenance" });
+      expect(r.verdict.summary).toBe(
+        "autonomy-tier: FAIL — policy-provenance: the PR's base.sha is not both an ancestor of its head and on origin/release/motebit-2.3.x (head_on_base false)",
+      );
+      expect(r.code).toBe(1);
     },
     E2E_TIMEOUT,
   );

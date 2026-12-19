@@ -7,8 +7,10 @@
  * release-line plan (package, line, published, highest-in-line, dependency,
  * rehearsal) and the dist-tag + recompute-before-publish (scripts/lib/
  * security-publish.ts, scripts/security-publish.ts); ci.yml's branch filters
- * and PR diff bases; autonomy-tier.yml's filter and the verdict's ancestry
- * base (scripts/autonomy-tier-verdict.ts); check-prepush-subset's push pin.
+ * and PR diff bases; autonomy-tier.yml's filter and the verdict's base
+ * allowlist (scripts/autonomy-tier-verdict.ts; the release-line policy
+ * provenance mutants live in scripts/__tests__/autonomy-tier.tampers.mjs);
+ * check-prepush-subset's push pin.
  *
  * Each entry reverts one guard and must turn the named test red.
  *
@@ -42,7 +44,7 @@ const FILTERS =
   "branch filters: main and the anchored release-line filter, nothing wider (rev 2.1 §4)";
 const REF_CHECK = "release.yml security-publish: the ref check (rev 2.1 §1)";
 const ANCESTRY =
-  "ancestryBase: a PR event's policy descends from its own base, which must be main or a release line";
+  "the PR's base: main or a release line, and the policy judged against main whatever the base";
 const TIER_E2E = "the contract script end to end: a PR into a release line";
 const PR_BASE = "format('origin/{0}', github.base_ref) }}";
 
@@ -628,32 +630,19 @@ const TAMPERS: TamperEntry[] = [
       },
     ],
     test: T_TIER,
-    red: `${ANCESTRY} main → origin/main; a release line → origin/<that line>; anything else → null (refused)`,
-  },
-  {
-    name: "verdict: ancestry is always checked against origin/main (release-line PRs always fail)",
-    edits: [
-      {
-        file: VERDICT,
-        from: "  const ancestry = ANCESTRY_CHECKED_EVENTS.has(eventName) ? ancestryBase(baseRef) : null;\n",
-        to: '  const ancestry = ANCESTRY_CHECKED_EVENTS.has(eventName) ? ancestryBase("main") : null;\n',
-      },
-    ],
-    test: T_TIER,
-    red: `${TIER_E2E} release base: the release line's own policy commit is accepted, checked against origin/<release line>`,
-    only: true,
+    red: `${TIER_E2E} (d) a disallowed base (release/motebit-2.3.x/evil, another name, none) fails, whatever the policy's history`,
   },
   {
     name: "verdict: the base itself is not checked (a disallowed base with a true ancestry passes)",
     edits: [
       {
         file: VERDICT,
-        from: "    (allowedBase === null || p.ancestry_base !== allowedBase)\n",
+        from: "    (allowedBase === null || p.ancestry_base !== POLICY_ANCESTRY_BASE)\n",
         to: "    (false as boolean)\n",
       },
     ],
     test: T_TIER,
-    red: `${ANCESTRY} provenance fails for a disallowed base, even when the ancestry it reports is true`,
+    red: `${ANCESTRY} (d) provenance fails for a disallowed base, even when the policy is on main`,
   },
   // ── check-prepush-subset's push pin ──
   {

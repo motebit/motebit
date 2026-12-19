@@ -56,8 +56,9 @@ name: Autonomy tier
 #  - pull_request_review (fork PR): as pull_request (expected); variables not
 #    passed (observed, #1181); check run on the PR head sha (observed, #1181
 #    run 40441613110).
-#  - pull_request_target: this file from the base branch; GITHUB_SHA = the base
-#    branch's tip; variables passed (all expected).
+#  - pull_request_target: this file from the default branch (main) and
+#    GITHUB_SHA = main's tip, whatever the PR's base, a release line included
+#    (observed, run 50396940010 on #1341); variables passed (expected).
 #  - merge_group: this file from the queue commit; GITHUB_SHA = the queue
 #    commit, PR code included; variables passed (all expected).
 #
@@ -72,7 +73,8 @@ name: Autonomy tier
 #  - pull_request, pull_request_review: github.event.pull_request.base.sha (NOT
 #    github.sha, which there is the PR merge commit). It is the base recorded
 #    on the PR, and may lag main's tip.
-#  - pull_request_target: github.sha, the base branch's tip.
+#  - pull_request_target: github.sha, main's tip (the default branch, whatever
+#    the PR's base).
 #  - merge_group: github.event.merge_group.base_sha (github.sha is the queue
 #    commit).
 #  - any other event: an unresolvable ref, so the checkout fails (closed).
@@ -83,9 +85,11 @@ name: Autonomy tier
 # could skip it. What it catches is an honest policy running in the wrong
 # place: trusted/'s HEAD must equal EXPECTED_POLICY_SHA and the ref the script
 # derives from the event, and on the three PR events it must be an ancestor
-# of origin/<the PR's base branch>, a base the verdict accepts only when it is
-# main or a release line (scripts/lib/release-ref.ts); any other base fails
-# (trusted/ is fetched with full history for this). One
+# of origin/main, whatever the PR's base. That base is accepted only when it
+# is main or a release line (scripts/lib/release-ref.ts); any other base
+# fails. On a PR into a release line, the PR's base sha must also be an
+# ancestor of its head and on origin/<that line> (trusted/ is fetched with
+# full history for these checks). One
 # provenance line logs the policy sha, the heads read from the API and the
 # review snapshot each verdict was computed from.
 #
@@ -124,9 +128,12 @@ name: Autonomy tier
 #
 # pull_request_target also fires for PRs into a maintenance release line,
 # release/motebit-<major>.<minor>.x (the branch filter below; the anchored
-# rule is scripts/lib/release-ref.ts). There the policy is the release line's
-# own tip and its ancestry is checked against that line, not main (design:
-# release-branch security-publish rev 2.1 §4, H2). The merge queue stays
+# rule is scripts/lib/release-ref.ts). This file and the policy are main's
+# there too, not the line's (observed, run 50396940010 on #1341: design
+# release-branch security-publish rev 2.1 §4, H2 assumed the line's own tip),
+# so the policy's ancestry is checked against origin/main, and the PR's base
+# sha against its head and the line. Being up to date with the line's tip is
+# required at merge by the line's ruleset, not here. The merge queue stays
 # main-only (release lines have none).
 #
 # Each verdict reads the reviews and the PR head from the API when it runs,
