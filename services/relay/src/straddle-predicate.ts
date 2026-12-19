@@ -55,7 +55,10 @@ export function malformedPredicateField(entry: TaskQueueEntry): string | null {
     ["expired_unclaimed", entry.expired_unclaimed, (v) => typeof v === "object" && v !== null],
   ];
   for (const [name, value, ok] of fields) {
-    if (value != null && !ok(value)) return `${name}: ${JSON.stringify(value)}`;
+    if (value != null && !ok(value)) {
+      // String(Infinity) is "Infinity"; JSON.stringify would print null.
+      return `${name}: ${typeof value === "number" ? String(value) : JSON.stringify(value)}`;
+    }
   }
   return null;
 }
