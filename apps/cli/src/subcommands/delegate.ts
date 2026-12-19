@@ -758,7 +758,7 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
     }
     if (!submitRes.ok) {
       const text = await submitRes.text();
-      console.error(`Task submission failed (${submitRes.status}): ${text.slice(0, 200)}`);
+      console.error(`Task submission failed (${submitRes.status}): ${sanitizeRelayText(text)}`);
       process.exit(1);
     }
     const submitData = (await submitRes.json()) as { task_id: string };

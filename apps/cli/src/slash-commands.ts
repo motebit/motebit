@@ -2006,7 +2006,16 @@ export async function handleSlashCommand(
         console.log(`Delegating to ${targetMotebitId.slice(0, 12)}...`);
         const submitResult = await relayClient.submitTask(
           targetMotebitId,
-          { prompt: delegatePrompt, submitted_by: repl.motebitId },
+          {
+            prompt: delegatePrompt,
+            submitted_by: repl.motebitId,
+            // Named as well as addressed, as `motebit delegate` does: an
+            // explicit `target_agent` equal to the path agent pins the task to
+            // that agent whatever token carries it — executed by it or by no
+            // one, never re-routed (#923 PR 0; services/relay rule 33). For
+            // `/delegate <own id>` that keeps the task on this motebit.
+            target_agent: targetMotebitId,
+          },
           { idempotencyKey: crypto.randomUUID() },
         );
         taskId = submitResult.task_id;
@@ -2034,7 +2043,9 @@ export async function handleSlashCommand(
           );
           for (const line of remedy) console.log(line);
         } else if (err instanceof RelayClientError && err.kind === "http") {
-          console.log(`Task submission failed (${err.status}): ${err.body ?? ""}`);
+          console.log(
+            `Task submission failed (${err.status}): ${sanitizeRelayText(err.body ?? "")}`,
+          );
         } else {
           const message = err instanceof Error ? err.message : String(err);
           console.log(`Task submission error: ${sanitizeRelayText(message)}`);
