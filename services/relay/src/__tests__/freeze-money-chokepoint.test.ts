@@ -2124,20 +2124,27 @@ describe("freeze guards — registry and installation", () => {
     // TEMP triggers live on the connection that installed them. The relay's
     // one connection is opened in index.ts (which installs the guards); cli.ts
     // is the offline operator CLI (relay key backup), never the running relay.
+    // The walk covers the package's `scripts/` too (keys there are
+    // `scripts/<file>`): code shipped in the image is code that could open it.
     const ALLOWED: Record<string, string> = {
       "index.ts": "the relay's one connection; installs the freeze guards",
       "cli.ts": "offline operator CLI (relay key backup export/import), not the running relay",
+      "scripts/straddle-census-open.ts":
+        "read-only (readonly + fileMustExist), separate process: the #923 straddle census",
     };
     const dir = join(__dirname, "..");
+    const scriptsDir = join(__dirname, "..", "..", "scripts");
+    // `\(\s*["']better-sqlite3["']\s*\)` catches any call that loads the
+    // driver by name: `require(...)` and `createRequire(...)("better-sqlite3")`.
     const opener =
-      /\b(createMotebitDatabase|openMotebitDatabase)\s*\(|new\s+Database\s*\(|from\s+["']better-sqlite3["']|require\(\s*["']better-sqlite3["']\s*\)|\bATTACH\s+DATABASE\b/;
+      /\b(createMotebitDatabase|openMotebitDatabase)\s*\(|new\s+Database\s*\(|from\s+["']better-sqlite3["']|\(\s*["']better-sqlite3["']\s*\)|\bATTACH\s+DATABASE\b/;
     const offenders: string[] = [];
-    const walk = (d: string): void => {
+    const walk = (d: string, prefix: string, base: string): void => {
       for (const e of readdirSync(d, { withFileTypes: true })) {
         if (e.isDirectory()) {
-          if (e.name !== "__tests__") walk(join(d, e.name));
-        } else if (e.name.endsWith(".ts")) {
-          const rel = join(d, e.name).slice(dir.length + 1);
+          if (e.name !== "__tests__") walk(join(d, e.name), prefix, base);
+        } else if (/\.(ts|mts|cts|js|mjs|cjs)$/.test(e.name)) {
+          const rel = prefix + join(d, e.name).slice(base.length + 1);
           const src = readFileSync(join(d, e.name), "utf8")
             .split("\n")
             .filter((l) => !/^\s*(\/\/|\*)/.test(l))
@@ -2146,7 +2153,12 @@ describe("freeze guards — registry and installation", () => {
         }
       }
     };
-    walk(dir);
+    walk(dir, "", dir);
+    walk(scriptsDir, "scripts/", scriptsDir);
+    expect(
+      readdirSync(scriptsDir).some((f) => f.endsWith(".ts")),
+      "the scripts/ walk read files",
+    ).toBe(true);
     expect(offenders, "open the relay database only in index.ts").toEqual([]);
     const index = readFileSync(join(dir, "index.ts"), "utf8");
     expect(index).toMatch(/installFreezeMoneyGuards\(moteDb\.db\)/);

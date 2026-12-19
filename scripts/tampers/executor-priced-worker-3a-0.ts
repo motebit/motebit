@@ -9,8 +9,12 @@
  *   - `openRelayDbReadOnly` (services/relay/scripts/straddle-census-open.ts):
  *     read-only, the file must exist. M63.
  *   - `censusDbPath` / `takeStraddleCensus` (services/relay/src/straddle-census.ts):
- *     the path refusal, the `relay_task_queue` assertion, the parse-failure
- *     refusal. M63.
+ *     the path refusal, the `relay_task_queue` and settlement-table
+ *     assertions, the parse-failure and field-type refusals, and a failing
+ *     settlement lookup never read as settled (cold review mutant B). M63.
+ *   - `settlementRowsFor` (services/relay/src/task-answer.ts), the relay's own
+ *     lookup the census reads: mutant A (one table only). Red: cell 7.
+ *   - Mutants D and E: the pin read raw, "not P2P" read as "=== relay".
  *
  * Not an entry, measured: dropping `fileMustExist` ALONE is an equivalent
  * mutant — better-sqlite3 opened `readonly` already refuses a missing file
@@ -30,6 +34,7 @@ const PKG = "@motebit/relay";
 const PREDICATE = "services/relay/src/straddle-predicate.ts";
 const CENSUS = "services/relay/src/straddle-census.ts";
 const OPEN = "services/relay/scripts/straddle-census-open.ts";
+const TASK_ANSWER = "services/relay/src/task-answer.ts";
 
 const CELLS = "src/__tests__/executor-is-priced-worker.test.ts";
 const GUARDS = "src/__tests__/straddle-census.test.ts";
@@ -43,7 +48,20 @@ const RED = {
   envPath: `${G} MOTEBIT_DB_PATH unset, empty or :memory: exits non-zero with no count`,
   unparseable: `${G} an unparseable task_json row exits non-zero with no count, naming the row`,
   readOnly: `${G} the census never writes: SQLite refuses a write on its handle, the database file's bytes and mtime are unchanged, and the WAL stays empty`,
+  noFedSettlements: `${G} a database without relay_federation_settlements exits non-zero with no count, even with only free entries queued`,
+  noSettlements: `${G} a database without relay_settlements exits non-zero with no count, even with only free entries queued`,
+  lookupFails: `${G} a settlement lookup that fails (a settlement table without receipt_signature) exits non-zero; it is never read as settled`,
+  badPrice: `${G} a predicate field of the wrong type (price_snapshot: "abc") exits non-zero with no count, naming the row`,
+  badExpired: `${G} a predicate field of the wrong type (expired_unclaimed: false) exits non-zero with no count, naming the row`,
 };
+
+const guard = (name: string, file: string, from: string, to: string, red: string): TamperEntry => ({
+  name,
+  edits: [{ file, from, to }],
+  pkg: PKG,
+  test: GUARDS,
+  red,
+});
 
 const cell7 = (name: string, from: string, to: string, file = PREDICATE): TamperEntry => ({
   name,
@@ -65,6 +83,22 @@ const TAMPERS: TamperEntry[] = [
   cell7("M60 (clause): the pin clause dropped", "    pinOf(entry) == null &&\n", ""),
   cell7("M60 (clause): the price clause dropped", "    (entry.price_snapshot ?? 0) > 0 &&\n", ""),
   cell7("M60 (clause): the P2P clause dropped", '    entry.settlement_mode !== "p2p" &&\n', ""),
+  cell7(
+    "M60 (mutant D): the pin read raw, so an empty-string pin reads as pinned",
+    "    pinOf(entry) == null &&\n",
+    "    entry.pinned_executor == null &&\n",
+  ),
+  cell7(
+    'M60 (mutant E): "not P2P" read as "=== relay", so an entry with no settlement_mode is dropped',
+    '    entry.settlement_mode !== "p2p" &&\n',
+    '    entry.settlement_mode === "relay" &&\n',
+  ),
+  cell7(
+    "M60 (mutant A): the settlement lookup reads relay_settlements only",
+    "FROM relay_federation_settlements WHERE task_id = ?",
+    "FROM relay_federation_settlements WHERE 0 AND task_id = ?",
+    TASK_ANSWER,
+  ),
   cell7(
     "M60 (clause): the settlement-row clause dropped",
     "    entry.expired_unclaimed == null &&\n    !hasSettlementRow()\n",
@@ -113,8 +147,8 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: CENSUS,
-        from: "  if (table == null) {\n",
-        to: "  if ((false as boolean) && table == null) {\n",
+        from: '  if (!hasTable("relay_task_queue")) {\n',
+        to: '  if ((false as boolean) && !hasTable("relay_task_queue")) {\n',
       },
     ],
     pkg: PKG,
@@ -147,6 +181,41 @@ const TAMPERS: TamperEntry[] = [
     test: GUARDS,
     red: RED.unparseable,
   },
+  guard(
+    "M63: the settlement-table assertion dropped (relay_federation_settlements missing, free-only queue)",
+    CENSUS,
+    "    if (!hasTable(t)) {\n",
+    "    if ((false as boolean) && !hasTable(t)) {\n",
+    RED.noFedSettlements,
+  ),
+  guard(
+    "M63: the settlement-table assertion dropped (relay_settlements missing, free-only queue)",
+    CENSUS,
+    "    if (!hasTable(t)) {\n",
+    "    if ((false as boolean) && !hasTable(t)) {\n",
+    RED.noSettlements,
+  ),
+  guard(
+    "M63 (mutant B): a failing settlement lookup read as settled",
+    CENSUS,
+    "    if (blocksStraddle(entry, () => settlementRowsFor(db, row.task_id).length > 0)) {\n",
+    "    if (\n      blocksStraddle(entry, () => {\n        try {\n          return settlementRowsFor(db, row.task_id).length > 0;\n        } catch {\n          return true;\n        }\n      })\n    ) {\n",
+    RED.lookupFails,
+  ),
+  guard(
+    "M63: the predicate-field type check dropped (price_snapshot)",
+    CENSUS,
+    "    if (bad != null) {\n",
+    "    if ((false as boolean) && bad != null) {\n",
+    RED.badPrice,
+  ),
+  guard(
+    "M63: the predicate-field type check dropped (expired_unclaimed)",
+    CENSUS,
+    "    if (bad != null) {\n",
+    "    if ((false as boolean) && bad != null) {\n",
+    RED.badExpired,
+  ),
 ];
 
 await runTampers(TAMPERS, { root: ROOT });

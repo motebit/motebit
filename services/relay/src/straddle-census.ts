@@ -13,21 +13,30 @@
  *     (`MOTEBIT_DB_PATH`, read through `relayEnv`); unset, empty or
  *     `:memory:` (where the relay would run with no file) is refused;
  *   - the open itself (the caller's: read-only, the file must exist);
- *   - `relay_task_queue` must exist;
+ *   - `relay_task_queue` and BOTH settlement tables (`SETTLEMENT_TABLES`:
+ *     `relay_settlements`, `relay_federation_settlements`) must exist, checked
+ *     up front: the settlement lookup runs only for a candidate row, so a
+ *     missing table must not depend on one being queued;
  *   - every row is parsed by the relay's OWN queue deserializer
  *     (`TaskQueue`'s `rowToEntry`), so the census and the queue cannot drift;
- *     any row that does not parse fails the run, naming its task id;
- *   - the settlement lookup is the relay's own (`settlementRowsFor`), which
- *     throws when a settlement table is missing.
+ *     any row that does not parse, or whose predicate fields have the wrong
+ *     type (`malformedPredicateField`), fails the run, naming its task id;
+ *   - the settlement lookup is the relay's own (`settlementRowsFor`); an error
+ *     from it fails the run (it is never read as "settled").
  *
  * Output (stdout, one JSON line):
  * `{ db_path, total_rows, blocking_count, blocking: [{ task_id, state }] }`.
  */
 import type { DatabaseDriver } from "@motebit/persistence";
 import type { TaskQueueEntry } from "./tasks.js";
-import { TaskQueue } from "./task-queue.js";
+import { SETTLEMENT_TABLES, TaskQueue } from "./task-queue.js";
 import { settlementRowsFor } from "./task-answer.js";
-import { blocksStraddle, straddleStateOf, type StraddleState } from "./straddle-predicate.js";
+import {
+  blocksStraddle,
+  malformedPredicateField,
+  straddleStateOf,
+  type StraddleState,
+} from "./straddle-predicate.js";
 
 export interface StraddleCensus {
   db_path: string;
@@ -71,17 +80,24 @@ export function censusDbPath(env: { MOTEBIT_DB_PATH?: string }): string {
 
 /** Count the blocking entries in an opened relay database. Reads only. */
 export function takeStraddleCensus(db: DatabaseDriver, dbPath: string): StraddleCensus {
-  const table = db
-    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relay_task_queue'")
-    .get();
-  if (table == null) {
+  const hasTable = (name: string): boolean =>
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) != null;
+  if (!hasTable("relay_task_queue")) {
     throw new StraddleCensusRefused(
       `${dbPath} has no relay_task_queue table: it is not the relay's database. Point MOTEBIT_DB_PATH at the live relay database.`,
     );
   }
+  for (const t of SETTLEMENT_TABLES) {
+    if (!hasTable(t)) {
+      throw new StraddleCensusRefused(
+        `${dbPath} has no ${t} table: no entry's settlement can be read, so no count is printed. Point MOTEBIT_DB_PATH at the live relay database.`,
+      );
+    }
+  }
   const rows = db.prepare("SELECT * FROM relay_task_queue ORDER BY task_id").all() as QueueRow[];
 
   const unparseable: string[] = [];
+  const malformed: string[] = [];
   const blocking: StraddleCensus["blocking"] = [];
   for (const row of rows) {
     let entry: TaskQueueEntry;
@@ -91,6 +107,11 @@ export function takeStraddleCensus(db: DatabaseDriver, dbPath: string): Straddle
       unparseable.push(`${row.task_id} (${err instanceof Error ? err.message : String(err)})`);
       continue;
     }
+    const bad = malformedPredicateField(entry);
+    if (bad != null) {
+      malformed.push(`${row.task_id} (${bad})`);
+      continue;
+    }
     if (blocksStraddle(entry, () => settlementRowsFor(db, row.task_id).length > 0)) {
       blocking.push({ task_id: row.task_id, state: straddleStateOf(entry) });
     }
@@ -98,6 +119,11 @@ export function takeStraddleCensus(db: DatabaseDriver, dbPath: string): Straddle
   if (unparseable.length > 0) {
     throw new StraddleCensusRefused(
       `${unparseable.length} relay_task_queue row(s) did not parse with the relay's queue deserializer, so no count is printed: ${unparseable.join("; ")}. Inspect those rows before deploying.`,
+    );
+  }
+  if (malformed.length > 0) {
+    throw new StraddleCensusRefused(
+      `${malformed.length} relay_task_queue row(s) carry a predicate field of the wrong type, so no count is printed: ${malformed.join("; ")}. Inspect those rows before deploying.`,
     );
   }
   return {

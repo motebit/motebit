@@ -40,7 +40,8 @@ const PRICE = 500_000; // 0.50 USDC in micro-units
 
 type Shape = Partial<TaskQueueEntry> & { status?: AgentTaskStatus };
 
-function entry(taskId: string, shape: Shape): TaskQueueEntry {
+/** A queue entry: unpinned, priced, relay-custody, Pending, unless `shape` says otherwise. */
+export function entry(taskId: string, shape: Shape): TaskQueueEntry {
   const { status, ...rest } = shape;
   return {
     task: {
@@ -78,12 +79,29 @@ function settlementRow(db: DatabaseDriver, taskId: string, signature: string): v
   ).run(`set-${taskId}`, `alloc-${taskId}`, taskId, PRICE, Date.now(), signature);
 }
 
-/** What cell 7 expects the census to count: unpinned + priced + relay, no settlement row. */
+/** A settlement row in the OTHER settlement table (`settlementRowsFor` reads both). */
+function federationSettlementRow(db: DatabaseDriver, taskId: string, signature: string): void {
+  db.prepare(
+    `INSERT INTO relay_federation_settlements (settlement_id, task_id, upstream_relay_id,
+       downstream_relay_id, gross_amount, fee_amount, net_amount, fee_rate, settled_at,
+       receipt_hash, receipt_signature)
+     VALUES (?, ?, 'straddle-upstream', NULL, ?, 0, ?, 0.05, ?, 'h', ?)`,
+  ).run(`fset-${taskId}`, taskId, PRICE, PRICE, Date.now(), signature);
+}
+
+/**
+ * What cell 7 expects the census to count: unpinned + priced + relay, no
+ * settlement row (in census order, by task id). c5 and c6 are the edges of
+ * the "unpinned" and "not P2P" clauses: an empty-string pin is no pin
+ * (`pinOf`), and an entry with no `settlement_mode` is relay-custody.
+ */
 export const COUNTED = [
   { task_id: "c1-pending", state: "pending" },
   { task_id: "c2-claimed-renewing", state: "claimed-renewing" },
   { task_id: "c3-claimed-undetermined", state: "claimed-undetermined" },
   { task_id: "c4-answered-unsettled", state: "answered-unsettled" },
+  { task_id: "c5-empty-pin", state: "pending" },
+  { task_id: "c6-no-settlement-mode", state: "pending" },
 ] as const;
 
 /** Entries the census must NOT count, one per excluding clause. */
@@ -94,6 +112,7 @@ export const NOT_COUNTED = [
   "n4-free",
   "n5-free-unpriced",
   "n6-settled",
+  "n7-federation-settled",
 ] as const;
 
 /**
@@ -132,6 +151,8 @@ export function seedStraddleQueue(db: DatabaseDriver): void {
   );
   q.set("c4-answered-unsettled", entry("c4-answered-unsettled", {}));
   answer(db, "c4-answered-unsettled", "sig-c4");
+  q.set("c5-empty-pin", entry("c5-empty-pin", { pinned_executor: "" }));
+  q.set("c6-no-settlement-mode", entry("c6-no-settlement-mode", { settlement_mode: undefined }));
 
   q.set(
     "n1-expired-unclaimed",
@@ -144,6 +165,9 @@ export function seedStraddleQueue(db: DatabaseDriver): void {
   q.set("n6-settled", entry("n6-settled", {}));
   answer(db, "n6-settled", "sig-n6");
   settlementRow(db, "n6-settled", "sig-n6");
+  q.set("n7-federation-settled", entry("n7-federation-settled", {}));
+  answer(db, "n7-federation-settled", "sig-n7");
+  federationSettlementRow(db, "n7-federation-settled", "sig-n7");
 }
 
 /**

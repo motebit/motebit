@@ -36,6 +36,31 @@ export function blocksStraddle(entry: TaskQueueEntry, hasSettlementRow: () => bo
 }
 
 /**
+ * The predicate's four stored fields, type-checked (fail closed). The queue's
+ * deserializer casts them without checking, so a stored `price_snapshot: "abc"`
+ * reads as unpriced and `expired_unclaimed: false` as expired: either would
+ * silently drop an entry from the count. Returns the first malformed field
+ * (`name: value`), or null when all four have their declared types:
+ *   - `pinned_executor`: a string, or absent;
+ *   - `price_snapshot`: a finite number, or absent;
+ *   - `settlement_mode`: a string, or absent;
+ *   - `expired_unclaimed`: an object, or absent.
+ * (The deserializer reads a stored null as absent.)
+ */
+export function malformedPredicateField(entry: TaskQueueEntry): string | null {
+  const fields: Array<[string, unknown, (v: unknown) => boolean]> = [
+    ["pinned_executor", entry.pinned_executor, (v) => typeof v === "string"],
+    ["price_snapshot", entry.price_snapshot, (v) => typeof v === "number" && Number.isFinite(v)],
+    ["settlement_mode", entry.settlement_mode, (v) => typeof v === "string"],
+    ["expired_unclaimed", entry.expired_unclaimed, (v) => typeof v === "object" && v !== null],
+  ];
+  for (const [name, value, ok] of fields) {
+    if (value != null && !ok(value)) return `${name}: ${JSON.stringify(value)}`;
+  }
+  return null;
+}
+
+/**
  * Where a blocking entry stands, for the operator's list of stuck entries.
  * Derived only from what the relay already records on the entry:
  *

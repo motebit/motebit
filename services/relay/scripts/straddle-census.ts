@@ -3,6 +3,12 @@
  *
  *   node dist/scripts/straddle-census.js      (inside the relay machine)
  *
+ * PR 3a's workflow step must invoke it by ABSOLUTE path
+ * (`node /app/dist/scripts/straddle-census.js`): an SSH session's working
+ * directory is not the image's WORKDIR. It also relies on `MOTEBIT_DB_PATH`
+ * being present in that session's environment (the image sets it with ENV);
+ * without it the census refuses (exit 1), it never guesses a path.
+ *
  * Prints `{ db_path, total_rows, blocking_count, blocking: [{ task_id, state }] }`
  * and exits 0, or prints the reason on stderr and exits 1 with nothing on
  * stdout. The logic and its guards are `src/straddle-census.ts`; this file

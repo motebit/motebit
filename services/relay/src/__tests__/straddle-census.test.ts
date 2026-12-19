@@ -15,6 +15,8 @@ import { rowToEntry, straddleCensusMain, type StraddleCensus } from "../straddle
 import { TaskQueue } from "../task-queue.js";
 import {
   COUNTED,
+  NOT_COUNTED,
+  entry,
   DIST_CENSUS,
   loadReadOnlyOpen,
   seededRelayDbFile,
@@ -68,7 +70,7 @@ describe("#923 PR 3a-0: the straddle census's guards", () => {
     const parsed = JSON.parse(r.out[0]!) as StraddleCensus;
     expect(Object.keys(parsed)).toEqual(["db_path", "total_rows", "blocking_count", "blocking"]);
     expect(parsed.db_path).toBe(path);
-    expect(parsed.total_rows).toBe(10);
+    expect(parsed.total_rows).toBe(COUNTED.length + NOT_COUNTED.length);
     expect(parsed.blocking_count).toBe(parsed.blocking.length);
     for (const b of parsed.blocking) expect(Object.keys(b)).toEqual(["task_id", "state"]);
   });
@@ -117,6 +119,61 @@ describe("#923 PR 3a-0: the straddle census's guards", () => {
       /has no relay_task_queue table: it is not the relay's database/,
     );
   });
+
+  for (const missing of ["relay_settlements", "relay_federation_settlements"]) {
+    it(`a database without ${missing} exits non-zero with no count, even with only free entries queued`, async () => {
+      const path = join(dir("nosettle"), "relay.db");
+      await seededRelayDbFile(path, false);
+      const moteDb = createMotebitDatabase(path);
+      // Free entries only: the settlement lookup would never run for them.
+      const q = new TaskQueue(moteDb.db);
+      q.set("f1-free", entry("f1-free", { price_snapshot: 0 }));
+      q.set("f2-free-p2p", entry("f2-free-p2p", { price_snapshot: 0, settlement_mode: "p2p" }));
+      moteDb.db.exec(`DROP TABLE ${missing}`);
+      moteDb.close();
+      const r = await census(path);
+      expect(r.code).toBe(1);
+      expect(r.out).toEqual([]);
+      expect(r.err.join("\n")).toContain(`has no ${missing} table`);
+    });
+  }
+
+  it("a settlement lookup that fails (a settlement table without receipt_signature) exits non-zero; it is never read as settled", async () => {
+    const path = join(dir("badsettle"), "relay.db");
+    await seededRelayDbFile(path);
+    const moteDb = createMotebitDatabase(path);
+    moteDb.db.exec("DROP TABLE relay_federation_settlements");
+    moteDb.db.exec(
+      "CREATE TABLE relay_federation_settlements (task_id TEXT NOT NULL, receipt_hash TEXT NOT NULL)",
+    );
+    moteDb.close();
+    const r = await census(path);
+    expect(r.code).toBe(1);
+    expect(r.out).toEqual([]);
+    expect(r.err.join("\n")).toMatch(/receipt_signature/);
+  });
+
+  for (const [label, field, json] of [
+    ['price_snapshot: "abc"', "price_snapshot", "'\"abc\"'"],
+    ["expired_unclaimed: false", "expired_unclaimed", "'false'"],
+  ] as const) {
+    it(`a predicate field of the wrong type (${label}) exits non-zero with no count, naming the row`, async () => {
+      const path = join(dir("badfield"), "relay.db");
+      await seededRelayDbFile(path);
+      const db = createMotebitDatabase(path).db;
+      db.prepare(
+        `UPDATE relay_task_queue SET task_json = json_set(task_json, '$.${field}', json(${json}))
+         WHERE task_id = 'c1-pending'`,
+      ).run();
+      db.close();
+      const r = await census(path);
+      expect(r.code).toBe(1);
+      expect(r.out).toEqual([]);
+      const err = r.err.join("\n");
+      expect(err).toMatch(/1 relay_task_queue row\(s\) carry a predicate field of the wrong type/);
+      expect(err).toContain(`c1-pending (${field}:`);
+    });
+  }
 
   it("an unparseable task_json row exits non-zero with no count, naming the row", async () => {
     const path = join(dir("unparseable"), "relay.db");
@@ -186,7 +243,7 @@ describe("#923 PR 3a-0: the straddle census's guards", () => {
       const rows = moteDb.db
         .prepare("SELECT * FROM relay_task_queue ORDER BY task_id")
         .all() as Array<{ task_id: string } & Record<string, unknown>>;
-      expect(rows).toHaveLength(10);
+      expect(rows).toHaveLength(COUNTED.length + NOT_COUNTED.length);
       for (const row of rows) expect(rowToEntry(row)).toEqual(queue.get(row.task_id));
     } finally {
       moteDb.close();
