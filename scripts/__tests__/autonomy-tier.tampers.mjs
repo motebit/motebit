@@ -32,6 +32,12 @@ const E2E = (title) =>
 const PROV = (title) =>
   `policy provenance (the primary self-check): the policy that ran is the revision selected for the event ${title}`;
 const TRIP = (title) => `policy provenance: the secondary tripwire ${title}`;
+const BASE_UNIT = (title) =>
+  `the PR's base: main or a release line, and the policy judged against main whatever the base ${title}`;
+const RELEASE_E2E = (title) => `the contract script end to end: a PR into a release line ${title}`;
+// The release-line head check (H-a && H-b), as the verdict spells it.
+const HEAD_ON_BASE =
+  "        : isAncestorIn(subject, prBaseSha, prHeadSha) && onBase(policyRoot, prBaseSha, headBaseRef),\n";
 const PASSES =
   "the autonomy-tier workflow's triggers passes the repository variable and the policy and head refs to the verdict step";
 const SUBJ =
@@ -695,6 +701,115 @@ const TAMPERS = [
     text: "      ? onBase(policyRoot, policySha, ancestry)\n",
     replacement: "      ? true\n",
     red: E2E("fails policy-provenance on a PR event when the policy commit is not on main"),
+    test: WORKFLOW_TEST,
+  },
+  // PRs into a release line: main's policy judges them (pull_request_target
+  // takes GITHUB_SHA from the default branch), so the policy is checked
+  // against origin/main, the base against the allowlist, and the PR's base.sha
+  // against its head (H-a) and the line (H-b). Design: autonomy-tier on
+  // release lines, policy provenance, rev 4 §4.
+  ...["(a)", "(c)"].map((c) => ({
+    name: `M1 ${c}: the policy's ancestry is checked against the PR's base, not origin/main`,
+    file: VERDICT,
+    text: "      ? onBase(policyRoot, policySha, ancestry)\n",
+    replacement: "      ? onBase(policyRoot, policySha, allowedBaseRef(baseRef))\n",
+    red: RELEASE_E2E(
+      c === "(a)"
+        ? "(a) release base, main's policy, a head descending from base.sha: passes, the policy checked against origin/main and the head against the line"
+        : "(c) release base: the release line's own tip as the policy fails (not on origin/main)",
+    ),
+    test: WORKFLOW_TEST,
+  })),
+  {
+    name: "M2: a non-main ancestry_base (the PR's own allowed base) is accepted",
+    file: VERDICT,
+    text: "    (allowedBase === null || p.ancestry_base !== POLICY_ANCESTRY_BASE)\n",
+    replacement:
+      "    (allowedBase === null || (p.ancestry_base !== POLICY_ANCESTRY_BASE && p.ancestry_base !== allowedBase))\n",
+    red: BASE_UNIT(
+      "provenance fails when the policy's ancestry was checked against anything but origin/main, the PR's own release line included",
+    ),
+    test: WORKFLOW_TEST,
+  },
+  {
+    name: "M3a: H-a dropped (the head need not descend from base.sha)",
+    file: VERDICT,
+    text: HEAD_ON_BASE,
+    replacement: "        : onBase(policyRoot, prBaseSha, headBaseRef),\n",
+    red: RELEASE_E2E(
+      "(b) release base: a head that does not descend from base.sha fails (H-a), though base.sha is on the line",
+    ),
+    test: WORKFLOW_TEST,
+  },
+  {
+    name: "M3b: H-b dropped (base.sha need not be on the line)",
+    file: VERDICT,
+    text: HEAD_ON_BASE,
+    replacement: "        : isAncestorIn(subject, prBaseSha, prHeadSha),\n",
+    red: RELEASE_E2E(
+      "(b3) release base: a base.sha that is not on the line fails (H-b), though the head descends from it",
+    ),
+    test: WORKFLOW_TEST,
+  },
+  {
+    name: "M4: the head check is applied to main",
+    file: VERDICT,
+    text: '  if (baseRef === "main") return null;\n',
+    replacement: "",
+    red: RELEASE_E2E(
+      "(e) main base: no head check, even when the head does not descend from base.sha",
+    ),
+    test: WORKFLOW_TEST,
+  },
+  {
+    name: "M6: merge_group's policy is ancestry-checked (its base_ref is null)",
+    file: VERDICT,
+    text: '  "pull_request_target",\n]);',
+    replacement: '  "pull_request_target",\n  "merge_group",\n]);',
+    red: RELEASE_E2E(
+      "(f) merge_group: no ancestry, allowlist or head check (the three ancestry fields are null)",
+    ),
+    test: WORKFLOW_TEST,
+  },
+  {
+    name: "M7: a null head_on_base (not checked) passes",
+    file: VERDICT,
+    text: "    if (p.head_on_base !== true) {",
+    replacement: "    if (p.head_on_base === false) {",
+    red: BASE_UNIT(
+      "(g) a release-line pull_request_target fails unless head_on_base is exactly true (null: not checked)",
+    ),
+    test: WORKFLOW_TEST,
+  },
+  {
+    name: "M8: isAncestorIn reads an error (a missing head object) as an ancestor",
+    file: VERDICT,
+    text: '      stdio: "ignore",\n    });\n    return true;\n  } catch {\n    return false;\n  }\n}\n\n/**\n * The CLI.',
+    replacement:
+      '      stdio: "ignore",\n    });\n    return true;\n  } catch {\n    return true;\n  }\n}\n\n/**\n * The CLI.',
+    red: RELEASE_E2E(
+      "(h) release base: a head object missing from the subject fails H-a, even when the founder approved that head",
+    ),
+    test: WORKFLOW_TEST,
+  },
+  {
+    name: "M9: the head_base rule is removed",
+    file: VERDICT,
+    text: "    if (p.head_base !== allowedBase) {",
+    replacement: "    if ((false as boolean) && p.head_base !== allowedBase) {",
+    red: BASE_UNIT(
+      "(i) a release-line pull_request_target fails when head_base is not that line (origin/main, another line, none)",
+    ),
+    test: WORKFLOW_TEST,
+  },
+  {
+    name: "M10: head_base is built from the raw base ref",
+    file: VERDICT,
+    text: "  return allowedBaseRef(baseRef);\n",
+    replacement: '  return typeof baseRef === "string" ? `origin/${baseRef}` : null;\n',
+    red: BASE_UNIT(
+      "headBase: a release line → origin/<that line>; main and every refused base → null (never the raw base ref)",
+    ),
     test: WORKFLOW_TEST,
   },
   {
