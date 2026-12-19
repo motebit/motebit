@@ -117,19 +117,23 @@ vi.mock("../task-routing.js", async (importOriginal) => {
   };
 });
 
-const stderrLines: string[] = [];
+// Every relay log line, BOTH streams: logger.ts writes error-level lines to
+// stderr and every other level (warn included) to stdout.
+const logLines: string[] = [];
 beforeEach(() => {
   facilitator.reset();
   discoveryFault.on = false;
-  stderrLines.length = 0;
-  const write = process.stderr.write.bind(process.stderr);
-  vi.spyOn(process.stderr, "write").mockImplementation(((
-    chunk: string | Uint8Array,
-    ...rest: never[]
-  ) => {
-    stderrLines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
-    return write(chunk, ...rest);
-  }) as typeof process.stderr.write);
+  logLines.length = 0;
+  for (const stream of [process.stdout, process.stderr]) {
+    const write = stream.write.bind(stream);
+    vi.spyOn(stream, "write").mockImplementation(((
+      chunk: string | Uint8Array,
+      ...rest: never[]
+    ) => {
+      logLines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return write(chunk, ...rest);
+    }) as typeof stream.write);
+  }
 });
 afterEach(async () => {
   await runCleanups();
@@ -281,13 +285,13 @@ describe("#923 PR 3a: a free routing request never reaches a priced worker", () 
       const cSock = fakeSocket(relayB, c.motebitId);
       trust(relayA, [p.motebitId], c.motebitId);
       const s = await submit(relayA, p.motebitId, p.motebitId);
-      await sleep(500);
+      const dTook = await waitFor(() => d.mcp.requests.length > 0);
       await verdict(() => {
         expect(s.status, `a free routing request is not refused (${JSON.stringify(s.body)})`).toBe(
           201,
         );
         expect(taskRequestsIn(cSock.frames)).toEqual([]);
-        expect(d.mcp.requests.length).toBeGreaterThan(0);
+        expect(dTook, "the free local worker takes it").toBe(true);
       });
     },
   );
@@ -375,12 +379,12 @@ describe("#923 PR 3a: a free routing request never reaches a priced worker", () 
       const cSock = fakeSocket(relayB, c.motebitId);
       trust(relayA, [p.motebitId], c.motebitId);
       const s = await submit(relayA, p.motebitId, p.motebitId);
-      await sleep(500);
+      const dTook = await waitFor(() => d.mcp.requests.length > 0);
       await verdict(() => {
         expect(s.status).toBe(201);
         expect(taskRequestsIn(cSock.frames)).toEqual([]);
         expect(new TaskQueue(relayB.moteDb.db).get(s.body.task_id as string)).toBeUndefined();
-        expect(d.mcp.requests.length, "the free local worker takes it").toBeGreaterThan(0);
+        expect(dTook, "the free local worker takes it").toBe(true);
       });
     },
   );
@@ -391,15 +395,21 @@ describe("#923 PR 3a: a free routing request never reaches a priced worker", () 
       const relay = await newRelay();
       const p = await newAgent(relay);
       const e = await worker(relay, { caps: [CAP], noListing: true });
-      admitted(
+      // A free worker listing BOTH caps that nothing can reach (no endpoint, no
+      // socket): it keeps the request meetable, so a correct 3b admits it (201)
+      // rather than refusing 422, and Phase 3 still runs (nothing routed).
+      const g = await newAgent(relay);
+      await list(relay, g, { caps: [CAP, CAP2], unitCost: 0 });
+      const taskId = admitted(
         await submit(relay, p.motebitId, p.motebitId, { required_capabilities: [CAP, CAP2] }),
       );
-      await sleep(500);
       await verdict(() => {
+        // The route is recorded synchronously before any MCP request is sent
+        // (presentViaMcp, tasks.ts ≈4265): no timing in this read.
         expect(
-          e.mcp.requests,
-          "a registry agent lacking the second cap is never forwarded",
-        ).toEqual([]);
+          routesOf(relay, taskId),
+          "a registry agent lacking the second cap is never handed the task",
+        ).not.toContain(e.agent.motebitId);
       });
     },
   );
@@ -465,7 +475,15 @@ describe("#923 PR 3a: one reading of the submission (submissionTerms)", () => {
       const w = await newAgent(relay); // a priced P2P worker
       await list(relay, w, { unitCost: 0.2 });
       const unknown = `unknown-${crypto.randomUUID()}`;
-      const gross = (id: string, caller: string | undefined, body: Record<string, unknown>) => {
+      /**
+       * The FULL decision §2/§4.0 assign to the one reading: price, pin,
+       * routing request vs pinned, and the excluded executor. Main's
+       * `SubmissionTerms` carries only the price and `routedTo`; PR 3a adds
+       * the rest. The field names are read in this ONE adapter
+       * (`pin`, `routingRequest`, `excludedExecutor`): PR 3a may rename them
+       * HERE to match its type, and must never edit the expected table.
+       */
+      const decision = (id: string, caller: string | undefined, body: Record<string, unknown>) => {
         const t = submissionTerms(
           relay.moteDb,
           id,
@@ -474,42 +492,63 @@ describe("#923 PR 3a: one reading of the submission (submissionTerms)", () => {
           PLATFORM_FEE_RATE,
         );
         if (!t.ok) throw new Error(`arrange: terms refused: ${t.message}`);
-        return { routedTo: t.routedTo, priced: t.price.grossMicro > 0 };
+        const r = t as unknown as Record<string, unknown>;
+        return {
+          routedTo: t.routedTo,
+          priced: t.price.grossMicro > 0,
+          pin: (r.pin as string | null | undefined) ?? null,
+          routingRequest: r.routingRequest === true,
+          excludedExecutor: (r.excludedExecutor as string | null | undefined) ?? null,
+        };
       };
+      const P = p.motebitId;
+      const Q = q.motebitId;
+      const W = w.motebitId;
       const actual = {
-        "1 existing pin (P2P)": gross(q.motebitId, q.motebitId, {
-          target_agent: w.motebitId,
+        "1 existing pin: P2P target_agent": decision(Q, Q, {
+          target_agent: W,
           payment_proof: { tx_hash: "x" },
         }),
-        "2 self-path identity, priced P (routing request: price 0)": gross(
-          p.motebitId,
-          p.motebitId,
-          {},
-        ),
-        "2 self-path verified caller, priced P": gross(p.motebitId, p.motebitId, {
-          submitted_by: undefined,
+        "1 existing pin: explicit target_agent = path agent": decision(P, undefined, {
+          target_agent: P,
         }),
-        "3 (a) B: no submitter, priced P": gross(p.motebitId, undefined, {}),
-        "3 (a) C: label, priced P": gross(p.motebitId, undefined, { submitted_by: "plan_engine" }),
-        "3 (a) C0: unknown id, priced P": gross(p.motebitId, undefined, { submitted_by: unknown }),
-        "4 free operator shape (label)": gross(q.motebitId, undefined, {
-          submitted_by: "plan_engine",
+        "2 self-path, verified caller = P, priced P": decision(P, P, {}),
+        "2 self-path, master token + submitted_by = P, priced P": decision(P, undefined, {
+          submitted_by: P,
         }),
-        "4 free operator shape (no submitter)": gross(q.motebitId, undefined, {}),
+        "3 (a) B: master token, no submitter, priced P": decision(P, undefined, {}),
+        "3 (a) C: label, priced P": decision(P, undefined, { submitted_by: "plan_engine" }),
+        "3 (a) C0: unknown id, priced P": decision(P, undefined, { submitted_by: unknown }),
+        "4 free label": decision(Q, undefined, { submitted_by: "plan_engine" }),
+        "4 free unknown id": decision(Q, undefined, { submitted_by: unknown }),
+        "4 free, no submitter": decision(Q, undefined, {}),
       };
+      const pinned = (to: string, at: string) => ({
+        routedTo: to,
+        priced: true,
+        pin: at,
+        routingRequest: false,
+        excludedExecutor: null,
+      });
+      const routing = (to: string, excluded: string | null) => ({
+        routedTo: to,
+        priced: false,
+        pin: null,
+        routingRequest: true,
+        excludedExecutor: excluded,
+      });
       await verdict(() => {
         expect(actual).toEqual({
-          "1 existing pin (P2P)": { routedTo: w.motebitId, priced: true },
-          "2 self-path identity, priced P (routing request: price 0)": {
-            routedTo: p.motebitId,
-            priced: false,
-          },
-          "2 self-path verified caller, priced P": { routedTo: p.motebitId, priced: false },
-          "3 (a) B: no submitter, priced P": { routedTo: p.motebitId, priced: true },
-          "3 (a) C: label, priced P": { routedTo: p.motebitId, priced: true },
-          "3 (a) C0: unknown id, priced P": { routedTo: p.motebitId, priced: true },
-          "4 free operator shape (label)": { routedTo: q.motebitId, priced: false },
-          "4 free operator shape (no submitter)": { routedTo: q.motebitId, priced: false },
+          "1 existing pin: P2P target_agent": pinned(W, W),
+          "1 existing pin: explicit target_agent = path agent": pinned(P, P),
+          "2 self-path, verified caller = P, priced P": routing(P, P),
+          "2 self-path, master token + submitted_by = P, priced P": routing(P, P),
+          "3 (a) B: master token, no submitter, priced P": pinned(P, P),
+          "3 (a) C: label, priced P": pinned(P, P),
+          "3 (a) C0: unknown id, priced P": pinned(P, P),
+          "4 free label": routing(Q, Q),
+          "4 free unknown id": routing(Q, Q),
+          "4 free, no submitter": routing(Q, null),
         });
       });
     },
@@ -669,7 +708,14 @@ describe("#923 PR 3a: refusals before admission", () => {
         for (const s of [planStep, delegation]) {
           expect(s.status).toBe(402);
           expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
-          expect(String(s.body.message ?? s.body.error)).toMatch(/^[^.]*P2P/);
+          // §4.1: the P2P remedy first, then (a self-path request with no
+          // target) "name target_agent = your own id".
+          const msg = String(s.body.message ?? s.body.error);
+          const p2pAt = msg.indexOf("P2P");
+          const selfPinAt = msg.indexOf("target_agent");
+          expect(p2pAt, `the P2P remedy is named: ${msg}`).toBeGreaterThanOrEqual(0);
+          expect(selfPinAt, `the self-pin remedy is named: ${msg}`).toBeGreaterThanOrEqual(0);
+          expect(p2pAt, `P2P comes before the self-pin remedy: ${msg}`).toBeLessThan(selfPinAt);
           expect(queuedByPrompt(relay, s.prompt), "refused before admission").toBe(0);
         }
         expect(c.mcp.requests).toEqual([]);
@@ -829,7 +875,10 @@ describe("#923 PR 3a: refusals before admission", () => {
     expect(s.status, JSON.stringify(s.body)).toBe(201);
     const taskId = s.body.task_id as string;
     expect(await waitFor(() => taskRequestsIn(xSock.frames).includes(taskId))).toBe(true);
-    expect(stderrLines.join("")).not.toMatch(/task\.forward_(failed|rejected)/);
+    // logger.warn goes to stdout: `logLines` captures both streams.
+    expect(
+      logLines.filter((l) => l.includes(taskId) && /"task\.forward_(failed|rejected)"/.test(l)),
+    ).toEqual([]);
   });
 });
 
@@ -1010,6 +1059,10 @@ describe("#923 PR 3b: the party that asked for routing never executes it", () =>
       const p = await newAgent(relay);
       await worker(relay, { unitCost: 0 });
       const s = await submitSigned(relay, p, p.motebitId, { presenter: "submitter" });
+      // Admitted, so a 5xx (no token at all) can never satisfy the verdict.
+      // The design does not say whether 3b refuses this shape 4xx instead;
+      // if it does, PR 3b edits THIS arrange line, never the verdict.
+      admitted(s);
       await verdict(() => {
         expect(tokenMid(s.body.dispatch_token)).not.toBe(p.motebitId);
       });
@@ -1295,7 +1348,7 @@ describe("#923 PR 5 / PR 6: settleSubAnswer's listing fallback", () => {
       expect(parentStatus, "arrange: the parent's answer is taken").toBe(200);
       await sleep(100);
       await verdict(() => {
-        const fired = stderrLines.filter(
+        const fired = logLines.filter(
           (l) => l.includes("multihop.settlement.relay_residual_fired") && l.includes(subTaskId),
         );
         expect(fired, "a free sub-task never reaches the relay-mode settlement write").toEqual([]);
@@ -1315,14 +1368,27 @@ describe("#923 PR 5 / PR 6: settleSubAnswer's listing fallback", () => {
       before.s = balanceOf(relay, sub.motebitId);
     });
     expect(parentStatus).toBe(200);
-    await sleep(100);
+    // The sub-task's answer is admitted AND its settlement step completes:
+    // a throw in the step is swallowed by `admitReceipt` and leaves the entry
+    // claimed (`settling`) but never `settled` — that is the M62 signature.
+    expect(
+      await waitFor(() => entryOf(relay, subTaskId)?.settled === true),
+      "the free sub-task's settlement step completed",
+    ).toBe(true);
+    expect(entryOf(relay, subTaskId)?.receipt?.motebit_id).toBe(s.motebitId);
     expect(allocationsFor(relay, subTaskId)).toBe(0);
     expect(settlementPayees(relay, subTaskId)).toEqual([]);
     expect(balanceOf(relay, s.motebitId)).toBe(before.s);
     expect(balanceOf(relay, p.motebitId)).toBe(0);
-    expect(stderrLines.join("")).not.toMatch(
-      /multihop\.settlement\.(relay_residual_fired|unfunded_skipped)/,
-    );
+    const forSub = logLines.filter((l) => l.includes(subTaskId));
+    expect(
+      forSub.filter((l) =>
+        /"(settlement\.step_failed|settlement\.failed|multihop\.settlement\.(sub_error|relay_residual_fired|unfunded_skipped))"/.test(
+          l,
+        ),
+      ),
+      "no failed, swallowed or relay-mode settlement line for the sub-task (stdout and stderr)",
+    ).toEqual([]);
   });
 });
 

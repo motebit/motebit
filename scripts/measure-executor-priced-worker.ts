@@ -12,10 +12,14 @@
  * it is an upper bound, and prints the sites it counted so a reader can check
  * them by hand.
  *
- * Two Q12 counts need live data and are NOT measured here: the staging census
- * and the production admission rate of unpinned priced shapes. The script
- * prints the read-only SQL an operator would run for each, written from the
- * code (task-queue.ts, task-answer.ts `settlementRowsFor`, migrations.ts).
+ * Five Q12 counts need live data and are NOT measured here: the staging
+ * census, the production admission rate of unpinned priced shapes, the
+ * listing-less registry agents, the malformed stored listings, and the peer
+ * candidates with null or absent pricing (Q12.5 and Q12.6 count only the CODE
+ * sites that handle those states). The script prints the read-only SQL (or,
+ * for peer pricing, the live call) an operator would run for each, written
+ * from the code (task-queue.ts, task-answer.ts `settlementRowsFor`,
+ * migrations.ts, task-routing.ts).
  *
  * Usage:
  *   node_modules/.bin/tsx scripts/measure-executor-priced-worker.ts
@@ -131,7 +135,9 @@ function countCells(): void {
   const src = read(join(ROOT, CELL_FILE));
   type Reg = { cell: number; kind: "it.fails" | "it" | "deferred"; pr: string };
   const regs: Reg[] = [];
-  const re = /(knownDefect|it\.todo|\bit)\(\s*"\[cell (\d+)[^\]]*\]\[([^\]]+)\]/g;
+  // A title may be double- or single-quoted (prettier single-quotes a title
+  // that contains a double quote, e.g. cell 16).
+  const re = /(knownDefect|it\.todo|\bit)\(\s*["'`]\[cell (\d+)[^\]]*\]\[([^\]]+)\]/g;
   for (const m of src.matchAll(re)) {
     const kind = m[1] === "knownDefect" ? "it.fails" : m[1] === "it.todo" ? "deferred" : "it";
     regs.push({ cell: Number(m[2]), kind, pr: m[3]! });
@@ -417,6 +423,51 @@ function notMeasured(): void {
 
    The design's rejected-alternative trigger (§4.6, "admission freeze") is a non-trivial value of
    unpinned_priced / priced_admissions.
+
+## Q12.9 Listing-less registry agents (DATA; Q12.5 counts only the code sites)
+   NOT MEASURED: needs operator read-only query. Design §4.7: "CP1 counts listing-less agents
+   first". On-shelf, unrevoked registry agents with no relay_service_listings row at all, and of
+   those, the ones that register a capability (each reads as free: tasks.ts getListingUnitCost
+   returns 0 with no row, and Phase 3 can pick it through the registry):
+
+     SELECT COUNT(*) AS listing_less,
+            SUM(json_array_length(r.capabilities) > 0) AS listing_less_with_caps
+       FROM agent_registry r
+      WHERE r.delisted_at IS NULL
+        AND (r.revoked IS NULL OR r.revoked = 0)
+        AND NOT EXISTS (SELECT 1 FROM relay_service_listings l WHERE l.motebit_id = r.motebit_id);
+
+## Q12.10 Malformed stored listings (DATA; Q12.5 counts only the code sites)
+   NOT MEASURED: needs operator read-only query. Malformed = pricing not valid JSON, not a JSON
+   array, or holding a non-object element (e.g. [null, {...}], which the write path accepts at
+   listings.ts:70-79 and getListingUnitCost reads as 0). CASE keeps json_each off invalid JSON:
+
+     SELECT CASE
+              WHEN NOT json_valid(l.pricing) THEN 'not_json'
+              WHEN json_type(l.pricing) != 'array' THEN 'not_array'
+              WHEN EXISTS (SELECT 1 FROM json_each(l.pricing) e WHERE e.type != 'object')
+                THEN 'non_object_element'
+              ELSE 'well_formed'
+            END AS shape,
+            COUNT(*) AS listings,
+            COUNT(DISTINCT l.motebit_id) AS agents
+       FROM relay_service_listings l
+      GROUP BY shape;
+
+   The relay prices from each agent's LATEST row (ORDER BY updated_at DESC LIMIT 1); an operator
+   who wants only the rows that decide a price adds
+     WHERE l.updated_at = (SELECT MAX(updated_at) FROM relay_service_listings x
+                            WHERE x.motebit_id = l.motebit_id).
+
+## Q12.11 Peer candidates with null or absent pricing (DATA; Q12.6 counts only the code sites)
+   NOT MEASURED: needs a live, signed federation discover call to every active peer
+   (POST <peer>/federation/v1/discover, as task-routing.ts fetchFederatedCandidates sends it),
+   counting returned agents whose pricing is null or whose pricing key is absent. No SQL reads
+   it: the origin stores nothing per peer candidate. The list of peers to ask is read-only:
+
+     SELECT peer_relay_id, endpoint_url FROM relay_peers WHERE state = 'active';
+
+   The design (Appendix) records that prod has no external peers today (#888 note in tasks.ts).
 `);
 }
 

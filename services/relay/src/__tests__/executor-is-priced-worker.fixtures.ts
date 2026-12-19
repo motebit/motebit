@@ -48,7 +48,15 @@ export type Verdict = (assertions: () => void | Promise<void>) => Promise<void>;
  * arrange step) makes the `it.fails` resolve, which turns it RED. So the
  * cell can never be "passing" because its body broke for the wrong reason,
  * and it can never be green while main lacks the defect it names.
+ *
+ * A HANG is the same wrong reason: vitest's own timeout rejects from outside
+ * this guard, which `it.fails` would count as the expected failure. So the
+ * body races an internal deadline `DEADLINE_MARGIN_MS` below the test
+ * timeout; on expiry the cell logs the vacuity line and resolves (RED).
  */
+const DEADLINE_MARGIN_MS = 3_000;
+class CellDeadline extends Error {}
+
 export function knownDefect(
   title: string,
   body: (verdict: Verdict) => Promise<void>,
@@ -64,8 +72,20 @@ export function knownDefect(
         throw err;
       }
     };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new CellDeadline(
+              `no outcome within ${timeout - DEADLINE_MARGIN_MS} ms (a hang is not the defect)`,
+            ),
+          ),
+        timeout - DEADLINE_MARGIN_MS,
+      );
+    });
     try {
-      await body(verdict);
+      await Promise.race([body(verdict), deadline]);
     } catch (err) {
       const assertion =
         err instanceof Error &&
@@ -76,6 +96,8 @@ export function knownDefect(
         throw new Error(`VACUOUS (failed outside its verdict): ${reason}`, { cause: err });
       // Resolving makes `it.fails` red: this cell failed for the wrong reason.
       process.stderr.write(`[CP1 vacuity guard] ${title}: failed outside its verdict: ${reason}\n`);
+    } finally {
+      clearTimeout(timer);
     }
   };
   (CELLS_AS_IT ? it : it.fails)(title, run, timeout);
