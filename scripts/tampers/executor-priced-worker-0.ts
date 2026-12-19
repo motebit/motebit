@@ -11,9 +11,12 @@
  *     `no_routing` (cell 10, client side);
  *   - the REPL's `/delegate` and the desktop delegate dialog stop naming
  *     their worker as `target_agent`; the desktop dialog reads a coded 402 as
- *     "add funds" again;
- *   - the socket plan-step adapter retries a 402 again, or drops the relay's
- *     `error` text from it.
+ *     "add funds" again; agents.ts stops building its task body through
+ *     `delegateSubmitBody` (inline, or naming another agent);
+ *   - the socket plan-step adapter retries a 402 again (the typed
+ *     `refusedPayment` marker unset), breaks on message text instead of the
+ *     marker (cold review F2: a worker's receipt text can contain
+ *     "(HTTP 402)"), or drops the relay's `error` text from a 402.
  *
  * Not tampered, and why: `RelayClient.SubmitTaskRequest.target_agent` is a
  * type only (removing it is a compile error in the REPL, not a behaviour);
@@ -32,6 +35,7 @@ const SELF_TEST = "packages/runtime/src/commands/self-test.ts";
 const CLASSIFY = "packages/runtime/src/relay-delegation.ts";
 const REPL = "apps/cli/src/slash-commands.ts";
 const DESKTOP = "apps/desktop/src/ui/delegate-submit.ts";
+const DESKTOP_AGENTS = "apps/desktop/src/ui/agents.ts";
 const SOCKET = "packages/planner/src/delegation-adapter.ts";
 
 const T_RUNTIME = "src/__tests__/executor-priced-worker-pr0.test.ts";
@@ -127,17 +131,50 @@ const TAMPERS: TamperEntry[] = [
     red: `${DESK_D} a coded 402 is the relay's words, never 'add funds'`,
   },
   {
-    name: "the socket adapter retries a 402 under a new key again",
+    name: "the socket adapter retries a 402 under a new key again (marker never set)",
+    edits: [{ file: SOCKET, from: "        refused.refusedPayment = true;\n", to: "" }],
+    pkg: "@motebit/planner",
+    test: T_SOCKET,
+    red: `${SOCK_D} a coded 402 is posted once, never retried under a new key, and reported in the relay's words`,
+  },
+  {
+    name: "the socket adapter's 402 break matches the message again (F2)",
     edits: [
       {
         file: SOCKET,
-        from: '        if (lastError.message.includes("(HTTP 402)")) {\n          break;\n        }\n',
-        to: "",
+        from: "        if (lastError.refusedPayment === true) {\n",
+        to: '        if (lastError.message.includes("(HTTP 402)")) {\n',
       },
     ],
     pkg: "@motebit/planner",
     test: T_SOCKET,
-    red: `${SOCK_D} a coded 402 is posted once, never retried under a new key, and reported in the relay's words`,
+    red: `${SOCK_D} a worker's failed receipt whose text says '(HTTP 402)' is still retried on another worker`,
+  },
+  {
+    name: "desktop agents.ts builds the task body inline without target_agent",
+    edits: [
+      {
+        file: DESKTOP_AGENTS,
+        from: "        body: JSON.stringify(delegateSubmitBody(prompt, motebitId, currentTarget.motebit_id)),\n",
+        to: "        body: JSON.stringify({ prompt, submitted_by: motebitId }),\n",
+      },
+    ],
+    pkg: "@motebit/desktop",
+    test: T_DESKTOP,
+    red: `${DESK_D} agents.ts submits every task through delegateSubmitBody, naming the addressed agent`,
+  },
+  {
+    name: "desktop agents.ts names the wrong agent as target_agent",
+    edits: [
+      {
+        file: DESKTOP_AGENTS,
+        from: "        body: JSON.stringify(delegateSubmitBody(prompt, motebitId, currentTarget.motebit_id)),\n",
+        to: "        body: JSON.stringify(delegateSubmitBody(prompt, motebitId, motebitId)),\n",
+      },
+    ],
+    pkg: "@motebit/desktop",
+    test: T_DESKTOP,
+    red: `${DESK_D} agents.ts submits every task through delegateSubmitBody, naming the addressed agent`,
   },
   {
     name: "the socket adapter drops the relay's `error` text from a 402",

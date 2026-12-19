@@ -2,7 +2,7 @@
 "motebit": patch
 ---
 
-Clients now name the worker a task is for, and report a relay's coded 402 in the relay's own words (#923, PR 0 "client first"). No relay behaviour changes; every change works against the current relay and against the relay that ships the #923 money core.
+Clients now name the worker a task is for, and report a relay's coded 402 in the relay's own words (#923, PR 0 "client first"). The relay code is unchanged, and every change works against the current relay and against the relay that ships the #923 money core. One price changes as a result: the relay prices a pinned task at the listing price of its one named capability, so the self-test is now priced at its own tool's listing price instead of the sum of the whole listing (which can make it 0).
 
 - `motebit serve --self-test` names this motebit as `target_agent` on its self-delegation. A `target_agent` equal to the path agent pins the task, so the probe runs on this motebit or on no one and is never handed to another worker. Relays already accept this body.
 - When the self-test submission is refused with a 402 that carries a relay error code, the `[self-test]` line prints that code and the relay's message instead of "Fund the agent's budget on the relay." A deposit does not clear every 402 (a `TASK_P2P_PROOF_REQUIRED` settles P2P). A 402 with no code (the x402 challenge) still says to fund. The relay's text is sanitized before it is printed.
