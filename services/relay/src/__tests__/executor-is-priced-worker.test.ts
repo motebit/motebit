@@ -721,8 +721,13 @@ describe("#923 PR 3a: refusals before admission", () => {
           const msg = String(s.body.message ?? s.body.error);
           const p2pAt = msg.indexOf("P2P");
           expect(p2pAt, `the P2P remedy is named: ${msg}`).toBeGreaterThanOrEqual(0);
+          // Boundary-anchored on both sides: `target_agent` is not a suffix of
+          // another name, and the id is the WHOLE id, not a prefix or suffix of
+          // one. KNOWN LIMIT: a regex cannot tell a negated remedy ("Do not set
+          // target_agent=<id>") from the remedy itself, so PR 3a's reviewer
+          // must read the actual refusal text, not trust this cell alone.
           const selfPin = new RegExp(
-            `target_agent[\\s"'\`]*[=:][\\s"'\`]*${escapeRe(p.motebitId)}`,
+            `(?<![\\w-])target_agent[\\s"'\`]*[=:][\\s"'\`]*(?:your own id[\\s(:"'\`]*)?${escapeRe(p.motebitId)}(?![\\w-])`,
           );
           expect(
             msg.slice(p2pAt).search(selfPin),
