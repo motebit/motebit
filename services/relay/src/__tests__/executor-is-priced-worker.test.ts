@@ -33,6 +33,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serve } from "@hono/node-server";
 import type { Hono } from "hono";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import WebSocket from "ws";
 import {
   bytesToHex,
@@ -58,6 +59,14 @@ import {
   seedBalance,
 } from "./test-helpers.js";
 import { facilitator, signPayment } from "./x402-fake-facilitator.js";
+import { straddleCensusMain } from "../straddle-census.js";
+import {
+  COUNTED,
+  NOT_COUNTED,
+  loadReadOnlyOpen,
+  seededRelayDbFile,
+  tempDir,
+} from "./straddle-census.fixtures.js";
 import { workRequest } from "./federation-messages.js";
 import {
   CAP,
@@ -1414,16 +1423,49 @@ describe("#923 PR 5 / PR 6: settleSubAnswer's listing fallback", () => {
 // ===========================================================================
 
 describe("#923 PR 3a-0: the straddle census", () => {
-  // DEFERRED-TO-3a-0. The census (`services/relay/scripts/straddle-census.ts`)
-  // does not exist on main, so no assertion can fail on main for a reason
-  // other than "the module is missing" — a vacuous `it.fails`. PR 3a-0 writes
-  // this cell with its census: a seeded queue (through the relay's own queue
-  // serializer) where the census counts exactly the unpinned + priced
-  // (`price_snapshot > 0`) + non-P2P entries with no `expired_unclaimed` and
-  // no settlement row, in each of pending, claimed-renewing, undetermined and
-  // answered-unsettled; and counts none of expired_unclaimed, pinned, P2P,
-  // free, settled. Plus M63's missing-database variant (no `count: 0`).
-  it.todo(
-    "[cell 7][3a-0] census predicate on a seeded queue (DEFERRED-TO-3a-0: no census on main)",
-  );
+  // The census (`scripts/straddle-census.ts`, built to the image as
+  // `dist/scripts/straddle-census.js`) over a relay database seeded through
+  // the relay's own queue serializer, read through the census's real
+  // read-only open. Its guards are `straddle-census.test.ts`.
+  const runCensus = async (dbPath: string) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = straddleCensusMain({
+      env: { MOTEBIT_DB_PATH: dbPath },
+      open: await loadReadOnlyOpen(),
+      out: (l) => out.push(l),
+      err: (l) => err.push(l),
+    });
+    return { code, out, err };
+  };
+
+  it("[cell 7][3a-0] census predicate on a seeded queue: counts unpinned + priced + relay + unsettled in each state, none of expired_unclaimed / pinned / P2P / free / settled", async () => {
+    const t = tempDir("cell7");
+    cleanups.push(async () => t.cleanup());
+    const path = join(t.dir, "relay.db");
+    await seededRelayDbFile(path);
+    const r = await runCensus(path);
+    expect(r.err, "arrange: the census ran").toEqual([]);
+    expect(r.code).toBe(0);
+    const census = JSON.parse(r.out[0]!) as {
+      total_rows: number;
+      blocking_count: number;
+      blocking: Array<{ task_id: string; state: string }>;
+    };
+    expect(census.total_rows).toBe(COUNTED.length + NOT_COUNTED.length);
+    expect(census.blocking).toEqual([...COUNTED]);
+    expect(census.blocking_count).toBe(COUNTED.length);
+    for (const id of NOT_COUNTED) {
+      expect(census.blocking.map((b) => b.task_id)).not.toContain(id);
+    }
+  });
+
+  it("[cell 7][3a-0] M63: a missing database exits non-zero and never reports count 0", async () => {
+    const t = tempDir("cell7-missing");
+    cleanups.push(async () => t.cleanup());
+    const r = await runCensus(join(t.dir, "motebit.db"));
+    expect(r.code).not.toBe(0);
+    expect(r.out, "no count printed").toEqual([]);
+    expect(r.err.join("\n")).not.toMatch(/blocking_count/);
+  });
 });
