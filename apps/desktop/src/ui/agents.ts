@@ -23,6 +23,7 @@ import {
 } from "@motebit/panels";
 import { deriveAgentSigil } from "@motebit/sdk";
 import { relayBearer } from "./relay-bearer";
+import { delegateSubmitBody, describeDelegate402 } from "./delegate-submit";
 import { sigilToSvg } from "./agent-sigil";
 import {
   verifiedSettlementSummaryFetch,
@@ -745,13 +746,13 @@ export function initAgents(ctx: DesktopContext): AgentsAPI {
       const resp = await fetch(`${syncUrl}/agent/${currentTarget.motebit_id}/task`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ prompt, submitted_by: motebitId }),
+        body: JSON.stringify(delegateSubmitBody(prompt, motebitId, currentTarget.motebit_id)),
       });
 
       if (!resp.ok) {
         const text = await resp.text().catch(() => "");
         if (resp.status === 402) {
-          throw new Error("Insufficient balance. Add funds and try again.");
+          throw new Error(describeDelegate402(text));
         }
         throw new Error(`Relay returned ${resp.status}: ${text || resp.statusText}`);
       }

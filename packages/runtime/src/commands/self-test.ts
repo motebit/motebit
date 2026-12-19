@@ -12,6 +12,7 @@
 
 import type { MotebitRuntime } from "../index.js";
 import type { TokenAudience } from "@motebit/protocol";
+import { sanitizeRelayText } from "@motebit/sync-engine";
 import type { CommandResult, RelayConfig } from "./types.js";
 
 /**
@@ -104,6 +105,13 @@ export async function cmdSelfTest(
         prompt: "self-test",
         submitted_by: relay.motebitId,
         required_capabilities: [toolName],
+        // The probe's worker is this motebit, NAMED as well as addressed: an
+        // explicit `target_agent` equal to the path agent pins the task, so
+        // the relay executes it on this motebit or on no one and never ranks
+        // it to another worker (#923 PR 0; services/relay rule 33). A relay
+        // that predates the pin accepts it as well: a non-P2P `target_agent`
+        // equal to the path agent has always been allowed (`submissionTerms`).
+        target_agent: relay.motebitId,
       }),
     });
   } catch (err: unknown) {
@@ -117,15 +125,10 @@ export async function cmdSelfTest(
   if (!taskResp.ok) {
     const status = taskResp.status;
     const body = await taskResp.text().catch(() => "");
-    const hint =
-      status === 402
-        ? "Fund the agent's budget on the relay."
-        : status === 401 || status === 403
-          ? "Device may not be registered with relay."
-          : undefined;
+    const hint = selfTestRefusalHint(status, body);
     return {
       summary: `Self-test failed — relay returned ${status}.${hint ? ` Hint: ${hint}` : ""}`,
-      detail: body ? body.slice(0, 200) : undefined,
+      detail: body ? sanitizeRelayText(body) : undefined,
       data: { status: "failed", reason: "relay_error", httpStatus: status, hint },
     };
   }
@@ -183,4 +186,33 @@ export async function cmdSelfTest(
     summary: `Self-test timed out after ${timeoutMs / 1000}s — the agent may still complete.`,
     data: { status: "timeout", taskId },
   };
+}
+
+/**
+ * The hint for a refused self-test submission. A 402 that carries a relay
+ * error code (`{ error, code, status }`, services/relay/src/errors.ts) is a
+ * specific refusal, and the relay's own words for it are the hint: a deposit
+ * clears only some 402s (never a `TASK_P2P_PROOF_REQUIRED`), so "fund" would
+ * send the owner the wrong way (#923 PR 0). Only a codeless 402 (the x402
+ * challenge: the balance is below the price) reads as "fund". Relay text is
+ * sanitized before it can reach a log line or a panel. Every surface that
+ * runs the probe reads this through the result's `summary` and `data.hint`.
+ */
+export function selfTestRefusalHint(status: number, body: string): string | undefined {
+  if (status === 402) {
+    let code: unknown;
+    let error: unknown;
+    try {
+      ({ code, error } = JSON.parse(body) as { code?: unknown; error?: unknown });
+    } catch {
+      code = undefined;
+    }
+    if (typeof code === "string" && code !== "") {
+      const words = typeof error === "string" && error !== "" ? error : body;
+      return `${sanitizeRelayText(code, 64)}: ${sanitizeRelayText(words)}`;
+    }
+    return "Fund the agent's budget on the relay.";
+  }
+  if (status === 401 || status === 403) return "Device may not be registered with relay.";
+  return undefined;
 }
