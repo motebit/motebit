@@ -11,7 +11,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SqlJsDriver } from "../sqljs-driver.js";
-import { createMotebitDatabaseFromDriver, SqliteAuditChainStore } from "../index.js";
+import {
+  createMotebitDatabase,
+  createMotebitDatabaseFromDriver,
+  SqliteAuditChainStore,
+} from "../index.js";
 import {
   appendAuditEntry,
   verifyAuditChain,
@@ -179,20 +183,13 @@ describe("SqliteAuditChainStore — composes with appendAuditEntry + verifyAudit
 
 describe("SqliteAuditChainStore — durability across reopen", () => {
   it("entries persist when written to a file-backed driver and reopened", async () => {
-    // sql.js is in-memory, but `save()`/`load()` round-trips the
-    // bytes — same shape as a true file-backed driver. Validates
-    // the durability claim end-to-end without a native dep.
-    //
-    // Per-test temp file with unique suffix so concurrent test
-    // workers don't share state. Cleaned up at the end.
-    const dbPath = path.join(
-      os.tmpdir(),
-      `audit-chain-${Date.now()}-${Math.random().toString(36).slice(2)}.db`,
-    );
+    // A real file through better-sqlite3 (sql.js is in-memory only).
+    // Per-test temp dir so concurrent test workers don't share state.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit-chain-"));
+    const dbPath = path.join(dir, "audit.db");
     try {
-      const driver1 = await SqlJsDriver.open(dbPath);
-      createMotebitDatabaseFromDriver(driver1);
-      const store1 = new SqliteAuditChainStore(driver1);
+      const db1 = createMotebitDatabase(dbPath);
+      const store1 = new SqliteAuditChainStore(db1.db);
       for (let i = 0; i < 3; i++) {
         await appendAuditEntry(store1, {
           entry_id: `call-${i}`,
@@ -203,18 +200,18 @@ describe("SqliteAuditChainStore — durability across reopen", () => {
         });
       }
       const headBefore = await getChainHead(store1);
-      driver1.close();
+      db1.close();
 
       // Reopen — entries survive.
-      const driver2 = await SqlJsDriver.open(dbPath);
-      const store2 = new SqliteAuditChainStore(driver2);
+      const db2 = createMotebitDatabase(dbPath);
+      const store2 = new SqliteAuditChainStore(db2.db);
       expect(await store2.count()).toBe(3);
       expect(await getChainHead(store2)).toBe(headBefore);
       expect(await verifyAuditChain(store2)).toEqual({ valid: true });
-      driver2.close();
+      db2.close();
     } finally {
       try {
-        fs.rmSync(dbPath, { force: true });
+        fs.rmSync(dir, { recursive: true, force: true });
       } catch {
         // best-effort cleanup
       }
