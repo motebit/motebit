@@ -153,6 +153,15 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
         if (lastError.message.includes("Relay task submission failed")) {
           break;
         }
+        // A 402 is a refusal before admission too: a retry under a new key
+        // asks the same relay the same priced question and is refused the
+        // same way, so it only adds trust-hook noise. Stop, as the polling
+        // adapter does (#923 PR 0). Read from the typed marker the 402 branch
+        // sets, never from the message: a worker's failed receipt text can
+        // say anything, and that failure stays retryable on another worker.
+        if (lastError.refusedPayment === true) {
+          break;
+        }
       }
     }
 
@@ -216,12 +225,28 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
       if (resp.status === 402) {
         let detail = text;
         try {
-          const parsed = JSON.parse(text) as { estimated_cost?: number; message?: string };
-          detail = parsed.message ?? `Payment required: ${parsed.estimated_cost ?? "unknown"} USDC`;
+          // The relay's error envelope is `{ error, code, status }`: a coded
+          // 402 is reported in the relay's own words, with its code.
+          const parsed = JSON.parse(text) as {
+            estimated_cost?: number;
+            message?: string;
+            error?: unknown;
+            code?: unknown;
+          };
+          const words =
+            typeof parsed.error === "string" && parsed.error !== "" ? parsed.error : parsed.message;
+          detail =
+            words != null
+              ? typeof parsed.code === "string" && parsed.code !== ""
+                ? `${parsed.code}: ${words}`
+                : words
+              : `Payment required: ${parsed.estimated_cost ?? "unknown"} USDC`;
         } catch {
           // Use raw text
         }
-        throw conclusive(`Payment required (HTTP 402): ${detail}`);
+        const refused = conclusive(`Payment required (HTTP 402): ${detail}`);
+        refused.refusedPayment = true;
+        throw refused;
       }
       // A refusal before admission: nothing was admitted under this key.
       throw conclusive(`Relay task submission failed (${resp.status}): ${text}`);
@@ -458,6 +483,12 @@ interface DelegationError extends Error {
    * ended: the retry resubmits under the same Idempotency-Key.
    */
   deliveryUncertain?: boolean;
+  /**
+   * The relay refused the SUBMISSION with HTTP 402, before admission. Set
+   * only where the submission's 402 is read, never from message text: a
+   * worker's failed `receipt.result` may contain any text (#923 PR 0).
+   */
+  refusedPayment?: boolean;
 }
 
 /** While the relay reports a timed-out task as still running, how often to ask again. */

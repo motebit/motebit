@@ -159,6 +159,12 @@ export interface SubmitTaskRequest {
   wall_clock_ms?: number;
   required_capabilities?: string[];
   step_id?: string;
+  /**
+   * The worker the task is FOR, named as well as addressed. Without a P2P
+   * proof it must equal the path agent; it then pins the task to that agent,
+   * which executes it or no one (delegation-v1; services/relay rule 33).
+   */
+  target_agent?: string;
 }
 
 /** Declared response of a task submission. */

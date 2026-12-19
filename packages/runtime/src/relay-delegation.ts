@@ -473,6 +473,14 @@ export function classifyRelayError(
   if (relayCode === "TASK_P2P_PROOF_REQUIRED") {
     return { code: "payment_proof_required", message, status };
   }
+  // `TASK_NO_ELIGIBLE_WORKER` — a capability-routing request no worker can
+  // take (#923: the 422 a relay answers before admission once it refuses an
+  // unmeetable request). Read by its code, whatever the status, before the
+  // status branches: it is "no worker", never a malformed request. A relay
+  // that does not emit the code yet never reaches this branch.
+  if (relayCode === "TASK_NO_ELIGIBLE_WORKER") {
+    return { code: "no_routing", message, status };
+  }
   // 402 — relay's economic-boundary signal.
   if (status === 402 || relayCode === "INSUFFICIENT_FUNDS") {
     return { code: "insufficient_balance", message, status };
