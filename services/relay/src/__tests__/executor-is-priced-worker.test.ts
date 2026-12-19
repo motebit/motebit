@@ -215,6 +215,9 @@ function admitted(s: Submitted): string {
 
 const entryOf = (relay: SyncRelay, taskId: string) => new TaskQueue(relay.moteDb.db).get(taskId);
 
+/** Escape a literal for use inside a RegExp. */
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /**
  * A free self-path routing market: path agent P (unlisted), free D, priced C
  * that P trusts. Main forwards a task to its TOP-ranked worker only (one
@@ -710,17 +713,21 @@ describe("#923 PR 3a: refusals before admission", () => {
           expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
           // §4.1: the P2P remedy first, then (a self-path request with no
           // target) "name target_agent = your own id". The self-pin remedy is
-          // read as the submitter's OWN id in the message — the generic Arc 3.5
-          // text already says "P2P" and "target_agent", so neither word alone
-          // proves the remedy is there.
+          // read in its own shape — `target_agent` bound (= or :) to the
+          // submitter's OWN id — after the P2P remedy. The generic Arc 3.5
+          // text already says "P2P" and "target_agent", and an id that merely
+          // appears later (a URL, a request id, "submitter <id>") is not the
+          // remedy, so no looser reading proves it.
           const msg = String(s.body.message ?? s.body.error);
           const p2pAt = msg.indexOf("P2P");
-          const ownIdAt = msg.indexOf(p.motebitId);
           expect(p2pAt, `the P2P remedy is named: ${msg}`).toBeGreaterThanOrEqual(0);
+          const selfPin = new RegExp(
+            `target_agent[\\s"'\`]*[=:][\\s"'\`]*${escapeRe(p.motebitId)}`,
+          );
           expect(
-            ownIdAt,
-            `the self-pin remedy names the submitter's own id: ${msg}`,
-          ).toBeGreaterThan(p2pAt);
+            msg.slice(p2pAt).search(selfPin),
+            `after the P2P remedy, the self-pin remedy binds target_agent to the submitter's own id: ${msg}`,
+          ).toBeGreaterThanOrEqual(0);
           expect(queuedByPrompt(relay, s.prompt), "refused before admission").toBe(0);
         }
         expect(c.mcp.requests).toEqual([]);
