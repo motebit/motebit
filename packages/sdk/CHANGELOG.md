@@ -1,5 +1,31 @@
 # @motebit/sdk Changelog
 
+## 2.12.0
+
+### Minor Changes
+
+- dc12e34: `ANTHROPIC_MODELS` re-synced to the live catalog: adds `claude-fable-5-2`, removes `claude-sonnet-4-5-20250929`.
+
+  The scheduled `check-model-catalog-drift` gate (run 49482694933, 2026-12-15, #1250) reported both. The removed row was in the shipped snapshot and the provider no longer serves it, so a surface offering it would 404 a real user. The added row is a live model the snapshot was missing; it is selectable by id and is not a picker row. `DEFAULT_ANTHROPIC_MODEL`, `ANTHROPIC_PICKER`, `PROXY_MODELS` and Motebit Cloud admission are unchanged.
+
+  Bump note: removing a tuple member narrows the exported `AnthropicModel` type. This is called minor, as the previous re-sync (`claude-opus-4-1-20250805`) was, because the removed literal names a model the provider no longer serves.
+
+- f0230df: A paid-result record names the relay that owes its result.
+
+  `PaidIntentRecord` gains an optional `relay_url?: string` — the relay the paying call was bound to. Additive: a record written before it has none and is read from whichever relay is bound, as before. Stores that persist records should keep the field when it is present.
+
+### Patch Changes
+
+- 66b07a1: Doc correction: the JSDoc on `truncateBeforeHorizon` (protocol) and `eraseNode` (sdk) no longer says a deletion certificate makes bytes unrecoverable. A certificate attests that the deletion operation ran; it does not claim physical erasure. No API or behaviour change.
+- Updated dependencies [dfc09cc]
+- Updated dependencies [66b07a1]
+- Updated dependencies [a9ecc98]
+- Updated dependencies [a676f33]
+- Updated dependencies [9c9081e]
+- Updated dependencies [343559f]
+- Updated dependencies [e9fa97a]
+  - @motebit/protocol@3.21.0
+
 ## 2.11.0
 
 ### Minor Changes

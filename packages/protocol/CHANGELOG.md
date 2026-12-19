@@ -1,5 +1,78 @@
 # @motebit/protocol
 
+## 3.21.0
+
+### Minor Changes
+
+- dfc09cc: A malformed `--budget` on `motebit delegate --sovereign` now refuses instead of silently meaning "no ceiling".
+
+  - `@motebit/protocol`: new export `parseDollarsToMicro(dollars: string): number | null`. It parses an exact decimal-dollar string (digits, an optional `.` and one to six decimals; no sign, `$`, exponent, whitespace or trailing text) to integer micro-units with no float, accepting `0`. Anything else, including more than six decimals or an amount above `Number.MAX_SAFE_INTEGER` micro-units, returns `null`. Unlike `parsePositiveMicro`, it takes a string, converts exactly, and accepts `0`.
+  - `motebit`: `delegate --sovereign --budget <dollars>` is parsed with `parseDollarsToMicro` before the identity key is unlocked, a token is signed, or the relay key record is read. A value it refuses exits 1 with a message naming the value and saying nothing was unlocked or sent. Before, the flag went through `toMicro(parseFloat(...))`: `$5`, `abc` and an empty value became `NaN` and `Infinity` became `Infinity`, and both skipped the ceiling check, so the payment went ahead with no ceiling; `-1` became a negative ceiling.
+
+  Behaviour change: `5abc` and `1e3`, accepted before as $5 and $1000, now refuse, and more than six decimals refuses instead of rounding. Those old readings were already wrong. `--budget 0` is accepted and refuses any paid hire. An omitted `--budget` is still "no ceiling". Non-sovereign `--budget` (a discovery price hint) is unchanged.
+
+  The runtime side of the same fix is in `budget-ceiling-ignored.md`.
+
+- a9ecc98: `AgentServiceListing` gains an optional `pay_to_address_verified?: boolean` (device-authority containment, increment 1).
+
+  A relay that serves a listing now says whether it holds evidence that the agent's IDENTITY key wrote `pay_to_address` — not a paired device's own key, and not the operator. `false` or absent means unverified; a payer that pays `pay_to_address` directly SHOULD refuse an unverified address (`spec/market-v1.md` §11.3). It is relay-asserted provenance, not a signature over the address.
+
+  Additive and optional: existing producers and consumers compile and behave unchanged; a listing from a relay that predates the field reads as unverified.
+
+- 9c9081e: A paid hire is ranked on, and pays, one price; the worker it pays is chosen by its owner, never by discovery order. (Published half; the runtime, planner, semiring and web half is `paid-hire-selection-ignored.md`.)
+
+  - `@motebit/protocol`: adds `MAX_ACCEPTED_FEE_RATE` (0.05), beside `PLATFORM_FEE_RATE` — the highest relay fee rate a paying client accepts from a relay's signed discovery metadata. The client-side enforcement of the 5% fee: a signed rate above it is refused before anything is priced.
+  - `motebit`: `delegate --sovereign` now requires `--target`, and refuses a target you have blocked. Both refusals happen before any key is unlocked or any request is sent. A sovereign hire also refuses an amount or fee that is not the worker's price for the exact capability (`price_mismatch`) and a relay fee rate above 5% (`relay_fee_rate_above_cap`).
+
+  ## Migration
+
+  **Before:**
+
+  ```sh
+  motebit delegate --sovereign "summarize this paper" --capability web_search
+  ```
+
+  paid whichever worker the relay's discovery listed first for the capability.
+
+  **After:**
+
+  ```sh
+  motebit                       # then, in the REPL:
+  /discover web_search          # pick a worker
+  motebit delegate --sovereign "summarize this paper" --capability web_search --target <motebit_id>
+  ```
+
+  `--target` is required. A target you have blocked is refused: unblock it first to hire it.
+
+  **Why:** discovery order, or a listing priced for another capability, chose who was paid. A worker ranked at one price could be asked for its highest price by the relay, and the one-shot CLI has no first-person ranking to choose among workers. Naming the worker makes the paid counterparty the owner's decision.
+
+- e9fa97a: Signed revocation evidence for standing grants (`standing-delegation@1.3`, spec §5.2–§5.3). Additive; nothing calls it on a money path yet.
+
+  - `@motebit/protocol`: `DelegationRevocationSetAttestation` (the relay's signed attestation of every revocation it holds for one delegator up to `seq_high_water`, answering a consumer challenge, committing to its entries by `records_digest`), `DelegationRevocationSetAttestationEntry`, `DelegationRevocationInclusionReceipt` (the relay's signed receipt that it recorded one revocation at `seq`), and the spec ids `DELEGATION_REVOCATION_SET_ATTESTATION_SPEC_ID` / `DELEGATION_REVOCATION_INCLUSION_RECEIPT_SPEC_ID`.
+  - `@motebit/crypto`: `signRevocationSetAttestation` / `verifyRevocationSetAttestation` (required expectations: pinned relay key, challenge, delegator, clock, last accepted seq; checked in spec order; returns a structured verdict with a `revocation_evidence_invalid | _stale | _rollback` refusal and a fine-grained reason, never a bare boolean), `signRevocationInclusionReceipt` / `verifyRevocationInclusionReceipt`, `computeRevocationRecordsDigest`, `verifyRevocationOmissionProof` (receipt + later set attestation from the same key that covers the seq but lacks the record), `verifyRevocationEquivocationProof` (two set attestations, same key, same delegator, same `seq_high_water`, different digests); both return `{ valid, reason? }` where `valid` means the proof holds, and the reference freshness defaults `REFERENCE_REVOCATION_SET_ATTESTATION_MAX_AGE_MS` / `REFERENCE_REVOCATION_SET_ATTESTATION_CLOCK_SKEW_MS` (60 s each).
+
+  The verifiers are strict like the wire schemas (unknown top-level, entry and record fields refused). The consumer's challenge MUST be fresh per request with at least 128 bits of entropy; `verifyRevocationSetAttestation` refuses a caller challenge outside `REVOCATION_SET_ATTESTATION_CHALLENGE_MIN_LENGTH`–`REVOCATION_SET_ATTESTATION_CHALLENGE_MAX_LENGTH` (32–256 characters) as `weak_challenge`, and `lastSeenSeq` is tracked per relay identity, never per key.
+
+  A verified set attestation guarantees integrity, freshness, no rollback and relay accountability; no replay holds only under the challenge MUST. It does not guarantee completeness against omission or non-equivocation, and a receipt plus a later set attestation proves relay self-contradiction, not independent acceptance (spec §8.1).
+
+### Patch Changes
+
+- 66b07a1: Doc correction: the JSDoc on `truncateBeforeHorizon` (protocol) and `eraseNode` (sdk) no longer says a deletion certificate makes bytes unrecoverable. A certificate attests that the deletion operation ran; it does not claim physical erasure. No API or behaviour change.
+- a676f33: Outbound tools are refused on every path while a session is medical, financial or secret, whatever the provider (outbound-sensitivity containment, increment A0).
+
+  The refusal used to be a wrapper on the AI loop's tool registry only, and it let an on-device provider through. `invokeLocalTool`, `executeToolGated`, the approval resume, the attached surface and every serve path called the raw registry, so an outbound tool's handler ran at Medical. It is now one hook installed on the runtime's tool registry, before the money guard: effective sensitivity ≥ Medical and `outbound !== false` ⇒ refuse. The model's location and the tool's destination are independent boundaries, so the provider-sovereign carve-out stays only on the AI-call boundary.
+
+  - **Behaviour change (motebit):** on-device users lose outbound tools while elevated (web search, read_url, delegation, MCP tools), in the loop and everywhere else. A tool that does not declare `outbound` counts as outbound and is refused while elevated. External and MCP tools are always outbound, even when their definition says `false`.
+  - **`motebit serve`:** a served tool executes under the request's served principal. Every HTTP caller, including a static or pluggable bearer whose caller identity is undefined, is a foreign caller and gets a content-free refusal that never reveals the owner's tier or provider mode.
+  - The refusal is returned, never thrown, and is recorded as denied, not failed: the AI loop's and `invokeLocalTool`'s receipts, the approval resume's receipt, a `serve --direct` task receipt, and the execution ledger. A refused money tool spends no ceiling and no nonce, and a foreign caller's refusal names neither the tier nor the money meter.
+  - **`@motebit/protocol`:** the `ToolDefinition.outbound` doc now states the enforced rule (absent counts as outbound; external tools are forced to `true`). The type is unchanged; making the field required is a deferred major.
+  - **`create-motebit`:** the scaffolded `fetch_url` example declares `outbound: true` and `echo` declares `outbound: false`.
+
+- 343559f: Documentation only: `EventStoreAdapter.redactMemoryContent` now states that it
+  redacts both `memory_formed.content` and the `memory_consolidated.reason` of
+  events naming the deleted node, and that the local signed delete redacts before
+  it issues its deletion certificate. No type or runtime change.
+
 ## 3.20.0
 
 ### Minor Changes
