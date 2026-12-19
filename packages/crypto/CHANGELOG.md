@@ -1,5 +1,26 @@
 # @motebit/crypto Changelog
 
+## 4.2.0
+
+### Minor Changes
+
+- e9fa97a: Signed revocation evidence for standing grants (`standing-delegation@1.3`, spec §5.2–§5.3). Additive; nothing calls it on a money path yet.
+
+  - `@motebit/protocol`: `DelegationRevocationSetAttestation` (the relay's signed attestation of every revocation it holds for one delegator up to `seq_high_water`, answering a consumer challenge, committing to its entries by `records_digest`), `DelegationRevocationSetAttestationEntry`, `DelegationRevocationInclusionReceipt` (the relay's signed receipt that it recorded one revocation at `seq`), and the spec ids `DELEGATION_REVOCATION_SET_ATTESTATION_SPEC_ID` / `DELEGATION_REVOCATION_INCLUSION_RECEIPT_SPEC_ID`.
+  - `@motebit/crypto`: `signRevocationSetAttestation` / `verifyRevocationSetAttestation` (required expectations: pinned relay key, challenge, delegator, clock, last accepted seq; checked in spec order; returns a structured verdict with a `revocation_evidence_invalid | _stale | _rollback` refusal and a fine-grained reason, never a bare boolean), `signRevocationInclusionReceipt` / `verifyRevocationInclusionReceipt`, `computeRevocationRecordsDigest`, `verifyRevocationOmissionProof` (receipt + later set attestation from the same key that covers the seq but lacks the record), `verifyRevocationEquivocationProof` (two set attestations, same key, same delegator, same `seq_high_water`, different digests); both return `{ valid, reason? }` where `valid` means the proof holds, and the reference freshness defaults `REFERENCE_REVOCATION_SET_ATTESTATION_MAX_AGE_MS` / `REFERENCE_REVOCATION_SET_ATTESTATION_CLOCK_SKEW_MS` (60 s each).
+
+  The verifiers are strict like the wire schemas (unknown top-level, entry and record fields refused). The consumer's challenge MUST be fresh per request with at least 128 bits of entropy; `verifyRevocationSetAttestation` refuses a caller challenge outside `REVOCATION_SET_ATTESTATION_CHALLENGE_MIN_LENGTH`–`REVOCATION_SET_ATTESTATION_CHALLENGE_MAX_LENGTH` (32–256 characters) as `weak_challenge`, and `lastSeenSeq` is tracked per relay identity, never per key.
+
+  A verified set attestation guarantees integrity, freshness, no rollback and relay accountability; no replay holds only under the challenge MUST. It does not guarantee completeness against omission or non-equivocation, and a receipt plus a later set attestation proves relay self-contradiction, not independent acceptance (spec §8.1).
+
+- 0439665: Sealed agent commands (`spec/signed-request-envelope-v1.md` §11), and a CLI with no identity key no longer syncs at all.
+
+  - `@motebit/crypto`: a remote command for a runtime verb may now be SEALED. New exports: `agentCommandSealedAudience` (`agent-command-sealed/{motebit_id}`), `agentCommandSealedPayload` (`{command, sealed_args}`), the AAD builders `agentCommandRequestAad` / `agentCommandResponseAad`, the closed set of plaintext refusals (`AGENT_COMMAND_REFUSALS`, `agentCommandRefusal`, `readAgentCommandRefusal`, types `AgentCommandRefusal` / `AgentCommandRefusalResult`), `AGENT_COMMAND_RUNTIME_VERBS` and `AGENT_COMMAND_SEALED_CAPABILITY` (`sealed_commands`). `signAgentCommandEnvelope` takes an optional `sealedArgs` (exactly one of `args` / `sealedArgs`; a sealed command requires a `nonce`). `verifyAgentCommandEnvelope` takes an optional `sealedArgs` and accepts either shape, the envelope's audience choosing which; a frame carrying both fields, or the one its audience does not name, or a sealed envelope with no nonce, is rejected; a sealed envelope verifies as `{ ok: true, sealed: true }`. Callers that pass neither new field see no change. A verifier that predates this rejects a sealed envelope on audience.
+  - `motebit`: `halt --remote` (and every remote command the CLI sends) goes sealed: the arguments and the answer cross the relay as AES-GCM ciphertext. `motebit run` and `motebit serve` announce `sealed_commands`, answer only the sealed shape, refuse a plaintext runtime verb with "this device requires sealed commands; update the requesting client" (the verb is not executed), and seal every answer, error text included. A replay refusal no longer carries the replay store's error text.
+  - `motebit`: with no identity key (no passphrase, a failed decrypt) the CLI builds no sync transport: no event push, plan sync, conversation sync or HTTP fallback, and `motebit run` holds no relay socket. It prints "sync paused: unlock the identity to enable encrypted sync" and runs offline; goals still run locally, and a remote command is answered "nothing delivered" by the relay. Before, all of that synced in plaintext.
+
+  Behaviour change: a phone or CLI that predates this is refused by an updated runtime ("update the requesting client"), and an updated requester gets "device needs update" (nothing delivered) from the relay when the only connected runtime predates it.
+
 ## 4.1.0
 
 ### Minor Changes

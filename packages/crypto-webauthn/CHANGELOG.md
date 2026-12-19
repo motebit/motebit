@@ -1,5 +1,20 @@
 # @motebit/crypto-webauthn
 
+## 1.0.43
+
+### Patch Changes
+
+- Updated dependencies [dfc09cc]
+- Updated dependencies [66b07a1]
+- Updated dependencies [a9ecc98]
+- Updated dependencies [a676f33]
+- Updated dependencies [9c9081e]
+- Updated dependencies [343559f]
+- Updated dependencies [e9fa97a]
+- Updated dependencies [0439665]
+  - @motebit/protocol@3.21.0
+  - @motebit/crypto@4.2.0
+
 ## 1.0.42
 
 ### Patch Changes

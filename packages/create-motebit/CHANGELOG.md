@@ -1,5 +1,38 @@
 # create-motebit Changelog
 
+## 1.2.14
+
+### Patch Changes
+
+- a676f33: Outbound tools are refused on every path while a session is medical, financial or secret, whatever the provider (outbound-sensitivity containment, increment A0).
+
+  The refusal used to be a wrapper on the AI loop's tool registry only, and it let an on-device provider through. `invokeLocalTool`, `executeToolGated`, the approval resume, the attached surface and every serve path called the raw registry, so an outbound tool's handler ran at Medical. It is now one hook installed on the runtime's tool registry, before the money guard: effective sensitivity ≥ Medical and `outbound !== false` ⇒ refuse. The model's location and the tool's destination are independent boundaries, so the provider-sovereign carve-out stays only on the AI-call boundary.
+
+  - **Behaviour change (motebit):** on-device users lose outbound tools while elevated (web search, read_url, delegation, MCP tools), in the loop and everywhere else. A tool that does not declare `outbound` counts as outbound and is refused while elevated. External and MCP tools are always outbound, even when their definition says `false`.
+  - **`motebit serve`:** a served tool executes under the request's served principal. Every HTTP caller, including a static or pluggable bearer whose caller identity is undefined, is a foreign caller and gets a content-free refusal that never reveals the owner's tier or provider mode.
+  - The refusal is returned, never thrown, and is recorded as denied, not failed: the AI loop's and `invokeLocalTool`'s receipts, the approval resume's receipt, a `serve --direct` task receipt, and the execution ledger. A refused money tool spends no ceiling and no nonce, and a foreign caller's refusal names neither the tier nor the money meter.
+  - **`@motebit/protocol`:** the `ToolDefinition.outbound` doc now states the enforced rule (absent counts as outbound; external tools are forced to `true`). The type is unchanged; making the field required is a deferred major.
+  - **`create-motebit`:** the scaffolded `fetch_url` example declares `outbound: true` and `echo` declares `outbound: false`.
+
+- a9717ce: A seed-backup acknowledgment is never carried onto a new identity, and the backup status never reports an old seed as covering a different key or identity.
+
+  - **Carried acknowledgments.** Some writes replace the identity in `~/.motebit/config.json`:
+    - a `motebit` first-launch mint;
+    - `motebit restore` of another identity;
+    - `create-motebit`'s "Overwrite?" path;
+    - the desktop's identity switch.
+
+    These writes move the replaced identity's acknowledgment aside into `seed_backup_prior: [{ at, key, motebit_id }]`. It is kept, never deleted, and never treated as current. A restore that records a fresh acknowledgment keeps the fresh one current and keeps the replaced one aside. A stale snapshot saved after the identity changed takes the disk's acknowledgment along with the disk's identity.
+
+  - **Legacy acknowledgments now require one re-confirmation.** An acknowledgment with no bound key is never honoured, whatever the identity file or the clock says. The owner is asked once to re-confirm the recovery seed (`motebit seed reveal`).
+  - **The identity is bound too.** A new acknowledgment also records `seed_backed_up_motebit_id`.
+    - For another identity it reads "not backed up for this identity", never "retired".
+    - "Retired key" is said only for a known earlier key of the same identity.
+  - **Reveal race.** `motebit seed reveal` re-reads the config before recording. If the identity or key changed while the seed was on screen, nothing is recorded, and it says so.
+  - **Keychain wording.** `motebit keychain enroll` uses the same wording as the other readers.
+
+  Sibling: `seed-backup-not-carried-ignored.md`.
+
 ## 1.2.13
 
 ### Patch Changes
