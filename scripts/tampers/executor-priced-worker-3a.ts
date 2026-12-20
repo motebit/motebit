@@ -529,12 +529,21 @@ const TAMPERS: TamperEntry[] = [
     PINS,
   ),
   {
-    name: "F5: an indented census line is not counted",
+    // The whole F5 change reverted (count AND extraction back to `^\{`):
+    // measured, reverting the count alone stays green, because the extraction
+    // still picks up the indented line and the two-document census then reads
+    // as not clear — so that half alone is not the fix this pins.
+    name: "F5: an indented census line is neither counted nor read",
     edits: [
       {
         file: DRAIN,
         from: "  json_lines=\"$(printf '%s\\n' \"${out}\" | grep -cE '^[[:space:]]*\\{')\"\n",
         to: "  json_lines=\"$(printf '%s\\n' \"${out}\" | grep -cE '^\\{')\"\n",
+      },
+      {
+        file: DRAIN,
+        from: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^[[:space:]]*\\{')\"\n",
+        to: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^\\{')\"\n",
       },
     ],
     test: DRAIN_TEST,
