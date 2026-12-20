@@ -20,7 +20,10 @@ import { createTestRelay } from "./test-helpers.js";
 import {
   CAP,
   CAP2,
+  fakeSocket,
   list,
+  taskRequestsIn,
+  waitFor,
   newAgent,
   newRelay,
   recordingServer,
@@ -68,6 +71,29 @@ describe("#923 PR 3a: Phase 3 runs a routing request only on a free worker", () 
     await sleep(400);
     expect(cMcp.requests, "priced C is never forwarded a routing request").toEqual([]);
   });
+});
+
+describe("#923 PR 3a: Phase 1 applies its limit after the free filter", () => {
+  // Cell 19 cannot see M29 alone: its free worker has an MCP endpoint, so
+  // Phase 3 (now free-filtered) rescues the task when Phase 1 misses it. Here
+  // the free worker is reachable ONLY by its socket, which only Phase 1 uses.
+  it("25 priced listings, then a free socket-only worker: Phase 1 finds it and hands it the task", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    for (let i = 0; i < 25; i++) {
+      const a = await newAgent(relay);
+      await list(relay, a, { unitCost: 0.5 });
+    }
+    const d = await newAgent(relay);
+    await list(relay, d, { unitCost: 0 }); // no endpoint: the registry row carries ''
+    const dSock = fakeSocket(relay, d.motebitId);
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    expect(
+      await waitFor(() => taskRequestsIn(dSock.frames).includes(s.body.task_id as string)),
+      "the free worker beyond the first 20 listings takes the task",
+    ).toBe(true);
+  }, 60_000);
 });
 
 describe("#923 PR 3a: localFreeFor reads getListingUnitCost's rules", () => {

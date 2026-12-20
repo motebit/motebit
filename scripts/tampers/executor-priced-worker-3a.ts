@@ -84,6 +84,8 @@ const CELL = {
   c43: `${FALLBACK} [cell 43][lock from PR 1; guards PR 6] settleSubAnswer on a malformed listing: settles the parent, throws nothing, locks nothing, moves no money`,
 };
 const PIN = {
+  phase1Limit:
+    "#923 PR 3a: Phase 1 applies its limit after the free filter 25 priced listings, then a free socket-only worker: Phase 1 finds it and hands it the task",
   phase3:
     "#923 PR 3a: Phase 3 runs a routing request only on a free worker with the only free worker unreachable, a priced registered worker is never handed the task by the MCP fallback",
   bootAlarm:
@@ -193,13 +195,21 @@ const TAMPERS: TamperEntry[] = [
       to: "          { requiredCaps: [requiredCaps[0]!], freeOnly: terms.routingRequest },\n",
     },
   ]),
-  cell("M29: the limit applied before the free filter", CELL.c19, [
-    {
-      file: ROUTING,
-      from: "      listingRows = members\n        .filter(",
-      to: "      listingRows = members\n        .slice(0, limit)\n        .filter(",
-    },
-  ]),
+  // Measured: against cell 19 alone this mutant is GREEN, because the free
+  // worker there has an MCP endpoint and the (free-filtered) Phase 3 fallback
+  // reaches it. The pin's free worker is socket-only, so only Phase 1 can.
+  cell(
+    "M29: the limit applied before the free filter",
+    PIN.phase1Limit,
+    [
+      {
+        file: ROUTING,
+        from: "      listingRows = members\n        .filter(",
+        to: "      listingRows = members\n        .slice(0, limit)\n        .filter(",
+      },
+    ],
+    PINS,
+  ),
   cell("M46: any listing row, not the latest", CELL.c32, [
     {
       file: ROUTING,
