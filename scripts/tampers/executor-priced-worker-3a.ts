@@ -69,6 +69,7 @@ const CELL = {
   c31: `${FREE} [cell 31][3a] Phase 3 requires every capability, not only the first`,
   c32: `${FREE} [cell 32][3a] the free filter reads the latest listing row only`,
   c33: `${FREE} [cell 33][3a] no caps: the check is skipped and the task routes as on main (Phase 2 to the path agent)`,
+  c20: `${FREE} [cell 20][3a] a registered agent with caps and NO listing is eligible at price 0 (the PR 7 gap, as main prices it): 201, no false 402`,
   c8: `${TERMS} [cell 8][3a] submissionTerms truth table: existing pin, self-path, (a) for B and C, free operator shape`,
   c2: `${TERMS} [cell 2][3a] A1: a self-path submission on its own priced listing is priced 0 and takes no hold`,
   c3: `${TERMS} [cell 3][3a] B is pinned to P; C is refused at answer and settlement`,
@@ -83,7 +84,15 @@ const CELL = {
   c28: `${LABEL} [cell 28][3a, 3b] an unknown-id submitter counts as a label (3a): a routing request, never pinned; with only priced C, 402 and C never runs it`,
   c43: `${FALLBACK} [cell 43][lock from PR 1; guards PR 6] settleSubAnswer on a malformed listing: settles the parent, throws nothing, locks nothing, moves no money`,
 };
+const DISC = "#923 PR 3a: a peer whose discovery does not answer (503 before admission)";
+const MULTI = "#923 PR 3a: multi-capability, free for the first cap but priced for the second";
 const PIN = {
+  peerDown503: `${DISC} only a priced local worker and a peer whose discovery answers 500: 503 TASK_ROUTING_UNAVAILABLE, nothing admitted, the key freed`,
+  exemptionOverrides503: `${DISC} the self-lister exemption overrides it: a peer down, the requester lists the cap itself: 201`,
+  noPeersNever503: `${DISC} a relay with no active peers never answers 503: only a priced local worker is a 402`,
+  multiPhase3: `${MULTI} Phase 3: a registered worker priced for CAP2 is never handed a [CAP, CAP2] routing request by the MCP fallback`,
+  multiFederated: `${MULTI} Phase 1 federated: a remote priced for CAP2 is never forwarded a [CAP, CAP2] routing request`,
+  multiAdmission: `${MULTI} admission: with only a worker priced for CAP2, a [CAP, CAP2] routing request is refused 402 before admission`,
   phase1Limit:
     "#923 PR 3a: Phase 1 applies its limit after the free filter 25 priced listings, then a free socket-only worker: Phase 1 finds it and hands it the task",
   phase3:
@@ -339,6 +348,118 @@ const TAMPERS: TamperEntry[] = [
     ],
     PINS,
   ),
+
+  // ── Cold review round 1: the multi-cap law at every site ────────────────
+  cell(
+    "T5: Phase 3 prices only the first cap",
+    PIN.multiPhase3,
+    [
+      {
+        file: TASKS,
+        from: '        return row.motebit_id !== (submittedBy ?? "") && localFreeFor(row.pricing, requiredCaps);\n',
+        to: '        return row.motebit_id !== (submittedBy ?? "") && localFreeFor(row.pricing, [requiredCaps[0]!]);\n',
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "T6: the Phase 1 federated filter prices only the first cap",
+    PIN.multiFederated,
+    [
+      {
+        file: TASKS,
+        from: "                peerFreeFor(fc.profile.listing?.pricing, requiredCaps),\n",
+        to: "                peerFreeFor(fc.profile.listing?.pricing, [requiredCaps[0]!]),\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "T8: admission prices only the first cap",
+    PIN.multiAdmission,
+    [
+      {
+        file: ADMISSIBLE,
+        from: "  if (localOthers.some(([, pricing]) => localFreeFor(pricing, caps))) return { ok: true };\n",
+        to: "  if (localOthers.some(([, pricing]) => localFreeFor(pricing, [caps[0]!]))) return { ok: true };\n",
+      },
+    ],
+    PINS,
+  ),
+  cell("T10: registry rows dropped from admission membership", CELL.c20, [
+    {
+      file: ADMISSIBLE,
+      from: "  for (const row of registered) {\n    if (!members.has(row.motebit_id)) members.set(row.motebit_id, row.pricing);\n  }\n",
+      to: "",
+    },
+  ]),
+
+  // ── Cold review round 1: the 503 through the real router ────────────────
+  cell(
+    "503: a peer that did not answer is ignored by admission (402 instead)",
+    PIN.peerDown503,
+    [
+      {
+        file: ADMISSIBLE,
+        from: "  if (failedPeers.length > 0) {\n",
+        to: "  if ((false as boolean) && failedPeers.length > 0) {\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "503: a non-2xx discovery answer is not recorded as a failed peer",
+    PIN.peerDown503,
+    [
+      {
+        file: ROUTING,
+        from: "        if (!resp.ok) {\n          failedPeers.push(peer.peer_relay_id);\n",
+        to: "        if (!resp.ok) {\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "503: the failed-peer check runs before the exemption (the exemption no longer overrides it)",
+    PIN.exemptionOverrides503,
+    [
+      {
+        file: ADMISSIBLE,
+        from: "  if (excludedExecutor != null && local.has(excludedExecutor)) return { ok: true };\n",
+        to: "  if (excludedExecutor != null && local.has(excludedExecutor) && (await input.fetchFederated([...caps])).failedPeers.length === 0) return { ok: true };\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "503: a relay with no active peers is read as discovery unavailable",
+    PIN.noPeersNever503,
+    [
+      {
+        file: ADMISSIBLE,
+        from: "  if (failedPeers.length > 0) {\n",
+        to: "  if (failedPeers.length > 0 || federated.length === 0) {\n",
+      },
+    ],
+    PINS,
+  ),
+  {
+    name: "drain: two census lines read as one (the last one taken)",
+    edits: [
+      {
+        file: DRAIN,
+        from: '  if [ "${json_lines}" -ne 1 ]; then\n',
+        to: '  if [ "${json_lines}" -lt 1 ]; then\n',
+      },
+      {
+        file: DRAIN,
+        from: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^\\{')\"\n",
+        to: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^\\{' | tail -n 1)\"\n",
+      },
+    ],
+    test: DRAIN_TEST,
+    red: `${D} fails closed when two census JSON lines`,
+  },
 
   // ── The drain gate ──────────────────────────────────────────────────────
   {

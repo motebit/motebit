@@ -50,13 +50,16 @@ census() {
     echo "census command failed (flyctl ssh console exit ${rc})" >&2
     return 1
   fi
-  # The census prints exactly one JSON line on success; take the last line
-  # that starts with '{' (an SSH banner, if any, is not JSON).
-  line="$(printf '%s\n' "${out}" | grep -E '^\{' | tail -n 1)"
-  if [ -z "${line}" ]; then
-    echo "census printed no JSON line" >&2
+  # The census prints exactly one JSON line on success (an SSH banner, if
+  # any, is not JSON). Anything else — none, or more than one — is not a
+  # census this step can trust: fail closed, never pick one.
+  local json_lines
+  json_lines="$(printf '%s\n' "${out}" | grep -cE '^\{')"
+  if [ "${json_lines}" -ne 1 ]; then
+    echo "census printed ${json_lines} JSON lines (exactly 1 required)" >&2
     return 1
   fi
+  line="$(printf '%s\n' "${out}" | grep -E '^\{')"
   if ! printf '%s' "${line}" | jq -e '
       (.blocking_count | type == "number") and
       (.total_rows | type == "number") and

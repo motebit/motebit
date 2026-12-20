@@ -26,6 +26,8 @@ import {
   waitFor,
   newAgent,
   newRelay,
+  peeredPair,
+  queuedByPrompt,
   recordingServer,
   runCleanups,
   cleanups,
@@ -194,5 +196,159 @@ describe("#923 PR 3a: the boot alarm", () => {
     cleanups.push(() => relay.close());
     expect(alarmLines()).toEqual([]);
     expect(logLines.filter((l) => l.includes('"straddle.boot_census_failed"'))).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Discovery that does not answer (cold review, item 1): the 503 is reached
+// through the REAL router — a peer whose /federation/v1/discover answers 500
+// on the wire — never through a mock of `fetchFederatedCandidates`.
+// ---------------------------------------------------------------------------
+
+/** Make every peer's discovery answer 500 (the transport, not the router). */
+function peerDiscoveryDown(): { restore: () => void } {
+  const inner = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/federation/v1/discover")) return new Response("down", { status: 500 });
+    return inner(input, init);
+  });
+  return { restore: () => vi.stubGlobal("fetch", inner) };
+}
+
+describe("#923 PR 3a: a peer whose discovery does not answer (503 before admission)", () => {
+  it("only a priced local worker and a peer whose discovery answers 500: 503 TASK_ROUTING_UNAVAILABLE, nothing admitted, the key freed", async () => {
+    const { relayA } = await peeredPair();
+    const p = await newAgent(relayA);
+    const c = await newAgent(relayA);
+    const cMcp = await recordingServer();
+    await list(relayA, c, { unitCost: 0.5, endpoint: cMcp.url });
+    const down = peerDiscoveryDown();
+    const key = crypto.randomUUID();
+    const s = await submit(relayA, p.motebitId, p.motebitId, {}, { "Idempotency-Key": key });
+    expect(s.status, JSON.stringify(s.body)).toBe(503);
+    expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
+    expect(queuedByPrompt(relayA, s.prompt)).toBe(0);
+    expect(cMcp.requests).toEqual([]);
+    // The key is free: the same key, with the peer answering again, is a
+    // fresh submission (no free worker anywhere: 402), never a replay of 503.
+    down.restore();
+    const again = await submit(relayA, p.motebitId, p.motebitId, {}, { "Idempotency-Key": key });
+    expect(again.status, JSON.stringify(again.body)).toBe(402);
+    expect(again.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+  });
+
+  it("the self-lister exemption overrides it: a peer down, the requester lists the cap itself: 201", async () => {
+    const { relayA } = await peeredPair();
+    const p = await newAgent(relayA);
+    await list(relayA, p, { unitCost: 0 });
+    const c = await newAgent(relayA);
+    await list(relayA, c, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
+    peerDiscoveryDown();
+    const s = await submit(relayA, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+  });
+
+  it("a free local worker is read first: a peer down does not refuse the request", async () => {
+    const { relayA } = await peeredPair();
+    const p = await newAgent(relayA);
+    const d = await newAgent(relayA);
+    const dMcp = await recordingServer();
+    await list(relayA, d, { unitCost: 0, endpoint: dMcp.url });
+    peerDiscoveryDown();
+    const s = await submit(relayA, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+  });
+
+  it("a peer that ANSWERED with only a priced candidate is not a failure: 402, not 503", async () => {
+    const { relayA, relayB } = await peeredPair();
+    const p = await newAgent(relayA);
+    const x = await newAgent(relayB);
+    await list(relayB, x, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
+    const s = await submit(relayA, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(402);
+    expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+  });
+
+  it("a relay with no active peers never answers 503: only a priced local worker is a 402", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const c = await newAgent(relay);
+    await list(relay, c, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(402);
+    expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The multi-capability law at every site (cold review, item 2): a worker free
+// for CAP but priced for CAP2 is not free for a [CAP, CAP2] request.
+// ---------------------------------------------------------------------------
+
+const MIXED = [
+  { capability: CAP, unit_cost: 0 },
+  { capability: CAP2, unit_cost: 0.5 },
+];
+
+describe("#923 PR 3a: multi-capability, free for the first cap but priced for the second", () => {
+  it("Phase 3: a registered worker priced for CAP2 is never handed a [CAP, CAP2] routing request by the MCP fallback", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    // Free for both caps but unreachable: keeps the request meetable (201);
+    // Phase 1 selects it and cannot route, so Phase 3 runs.
+    const g = await newAgent(relay);
+    await list(relay, g, { caps: [CAP, CAP2], unitCost: 0 });
+    const e = await newAgent(relay);
+    const eMcp = await recordingServer();
+    await list(relay, e, { caps: [CAP, CAP2], pricing: MIXED, endpoint: eMcp.url });
+    const s = await submit(relay, p.motebitId, p.motebitId, {
+      required_capabilities: [CAP, CAP2],
+    });
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    await sleep(400);
+    expect(eMcp.requests, "E is priced for CAP2: never forwarded").toEqual([]);
+  });
+
+  it("Phase 1 federated: a remote priced for CAP2 is never forwarded a [CAP, CAP2] routing request", async () => {
+    const { relayA, relayB } = await peeredPair();
+    const p = await newAgent(relayA);
+    const d = await newAgent(relayA);
+    const dMcp = await recordingServer();
+    await list(relayA, d, { caps: [CAP, CAP2], unitCost: 0, endpoint: dMcp.url });
+    const c = await newAgent(relayB);
+    await list(relayB, c, {
+      caps: [CAP, CAP2],
+      pricing: MIXED,
+      endpoint: "http://127.0.0.1:1/mcp",
+    });
+    const cSock = fakeSocket(relayB, c.motebitId, [CAP, CAP2]);
+    const s = await submit(relayA, p.motebitId, p.motebitId, {
+      required_capabilities: [CAP, CAP2],
+    });
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    expect(await waitFor(() => dMcp.requests.length > 0), "the free local worker takes it").toBe(
+      true,
+    );
+    await sleep(300);
+    expect(taskRequestsIn(cSock.frames), "the remote priced for CAP2 is never forwarded").toEqual(
+      [],
+    );
+  });
+
+  it("admission: with only a worker priced for CAP2, a [CAP, CAP2] routing request is refused 402 before admission", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const c = await newAgent(relay);
+    const cMcp = await recordingServer();
+    await list(relay, c, { caps: [CAP, CAP2], pricing: MIXED, endpoint: cMcp.url });
+    const s = await submit(relay, p.motebitId, p.motebitId, {
+      required_capabilities: [CAP, CAP2],
+    });
+    expect(s.status, JSON.stringify(s.body)).toBe(402);
+    expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+    expect(cMcp.requests).toEqual([]);
   });
 });

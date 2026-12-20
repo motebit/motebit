@@ -246,6 +246,13 @@ export interface TaskRouter {
       latency: number;
       reliability: number;
     }>;
+    /**
+     * Active peers whose discovery did not answer (#923 PR 3a): a transport
+     * error, a non-2xx, or an open circuit. A peer that answered — even with
+     * no candidates — is not here. Never fatal to routing; the routing
+     * request's admission reads it (`routingRequestAdmissible`).
+     */
+    failedPeers: string[];
   }>;
   queryLocalAgents(
     capability?: string,
@@ -610,6 +617,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
       latency: number;
       reliability: number;
     }>;
+    failedPeers: string[];
   }> {
     const peers = db
       .prepare(
@@ -617,7 +625,12 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
       )
       .all() as Array<{ peer_relay_id: string; endpoint_url: string; trust_score: number }>;
 
-    if (peers.length === 0) return { candidates: [], federationEdges: [], peerRelayNodes: [] };
+    if (peers.length === 0) {
+      return { candidates: [], federationEdges: [], peerRelayNodes: [], failedPeers: [] };
+    }
+    // Peers whose discovery did not answer (an open circuit, a non-2xx, a
+    // transport error). Routing stays best-effort; admission reads this.
+    const failedPeers: string[] = [];
 
     const queryId = crypto.randomUUID();
     const visited = [relayIdentity.relayMotebitId];
@@ -650,6 +663,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
           peerRelay: peer.endpoint_url,
           peerId: peer.peer_relay_id,
         });
+        failedPeers.push(peer.peer_relay_id);
         return [];
       }
 
@@ -670,7 +684,10 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
           body: JSON.stringify(discoverBody),
           signal: AbortSignal.timeout(5000),
         });
-        if (!resp.ok) return [];
+        if (!resp.ok) {
+          failedPeers.push(peer.peer_relay_id);
+          return [];
+        }
         const data = (await resp.json()) as {
           agents: Array<{
             motebit_id: string;
@@ -799,6 +816,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
       } catch {
         // Record discover failure for circuit breaker evaluation
         recordPeerForwardResult(peer.endpoint_url, false);
+        failedPeers.push(peer.peer_relay_id);
         return []; // Best-effort: peer failure doesn't block local routing
       }
     });
@@ -810,7 +828,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
       .flatMap((r) => r.value)
       .slice(0, MAX_TOTAL_FEDERATED);
 
-    return { candidates, federationEdges: allFederationEdges, peerRelayNodes };
+    return { candidates, federationEdges: allFederationEdges, peerRelayNodes, failedPeers };
   }
 
   // Helper: query local agent_registry -- shared by discover endpoint and federation handler

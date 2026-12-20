@@ -439,10 +439,15 @@ describe("#923 PR 3a: a free routing request never reaches a priced worker", () 
     const relay = await newRelay();
     const p = await newAgent(relay);
     const e = await worker(relay, { noListing: true });
+    // A priced C beside it (PR 3a cold review): without E counted as a free
+    // member, the request would be unmeetable and refused 402 — so this
+    // cell's "no false 402" can fail.
+    const c = await worker(relay, { unitCost: 0.5 });
     const s = await submit(relay, p.motebitId, p.motebitId);
     expect(s.status).toBe(201);
     expect(await waitFor(() => e.mcp.requests.length > 0)).toBe(true);
     expect(entryOf(relay, s.body.task_id as string)?.price_snapshot).toBeUndefined();
+    expect(c.mcp.requests, "priced C is never forwarded the free request").toEqual([]);
   });
 
   it("[cell 33][3a] no caps: the check is skipped and the task routes as on main (Phase 2 to the path agent)", async () => {

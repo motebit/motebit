@@ -15,7 +15,7 @@
  * | 0 | applies | admitted; Phase 2 may run it on the excluded executor (as 1.5) |
  * | 0, ≥ 1 priced or unknown | does not apply | 402 `TASK_P2P_PROOF_REQUIRED` |
  * | 0 eligible at all | does not apply | admitted (as 1.5; PR 3b refuses 422) |
- * | discovery error, no free local worker | — | 503 `TASK_ROUTING_UNAVAILABLE` |
+ * | discovery error (a call that throws, or ≥ 1 active peer that did not answer), no free worker found | exemption does not apply | 503 `TASK_ROUTING_UNAVAILABLE` |
  * | no caps | — | not checked (as 1.5; PR 3b refuses 400) |
  *
  * The self-lister EXEMPTION (PR 3a only; PR 3b removes it): when the excluded
@@ -48,7 +48,9 @@ export type RoutingAdmission =
 export interface RoutingRequestInput {
   db: DatabaseDriver;
   /** Federated discovery (the router's `fetchFederatedCandidates`). */
-  fetchFederated: (caps: string[]) => Promise<{ candidates: FederatedCandidate[] }>;
+  fetchFederated: (
+    caps: string[],
+  ) => Promise<{ candidates: FederatedCandidate[]; failedPeers: string[] }>;
   /** The task's required capabilities. */
   caps: readonly string[];
   /** The party that asked for routing (`SubmissionTerms.excludedExecutor`). */
@@ -92,13 +94,28 @@ export async function routingRequestAdmissible(
   if (excludedExecutor != null && local.has(excludedExecutor)) return { ok: true };
 
   let federated: FederatedCandidate[];
+  let failedPeers: string[];
   try {
-    federated = (await input.fetchFederated([...caps])).candidates;
+    const discovery = await input.fetchFederated([...caps]);
+    federated = discovery.candidates;
+    failedPeers = discovery.failedPeers;
   } catch (cause: unknown) {
     return { ok: false, refusal: "discovery_unavailable", cause };
   }
   const fedOthers = federated.filter((c) => c.profile.motebit_id !== excludedExecutor);
   if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, caps))) return { ok: true };
+
+  // A peer that did not answer may hold the free worker this request needs:
+  // the outcome is unknown, so the request is refused 503 (retry), never a
+  // 402 that tells the client to pay. A peer that answered with no free
+  // candidate is not a failure; with no active peers there is none.
+  if (failedPeers.length > 0) {
+    return {
+      ok: false,
+      refusal: "discovery_unavailable",
+      cause: new Error(`federated discovery failed for peer(s): ${failedPeers.join(", ")}`),
+    };
+  }
 
   // No free worker: priced or unknown-priced others make it unmeetable
   // without payment; nobody at all is admitted as 1.5 admits it.

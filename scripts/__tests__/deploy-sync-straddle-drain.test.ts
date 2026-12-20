@@ -250,6 +250,12 @@ describe("straddle-drain.sh (behaviour, fake flyctl)", () => {
     ],
     ["total_rows missing", { stdout: JSON.stringify({ blocking_count: 0, blocking: [] }) }],
     ["truncated JSON", { stdout: '{"blocking_count": 0, "blocking": [' }],
+    // A blocking census then a clear one: taking either line would be a
+    // guess (the last would read "clear"). Exactly one census line or fail.
+    [
+      "two census JSON lines",
+      { stdout: `${census([{ task_id: "t1", state: "pending" }])}\n${census([])}\n` },
+    ],
   ])("fails closed when %s", (_label, reply) => {
     const r = runDrain([reply]);
     expect(r.code).toBe(1);
