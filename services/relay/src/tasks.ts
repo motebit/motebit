@@ -3782,7 +3782,8 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
     // knowledge is complete: no free worker (other than the party that asked
     // for routing) but priced or unknown-priced ones is a 402, P2P first,
     // before any task exists (the key is freed). With active peers it is
-    // admitted at 0 and routing finds a free federated worker or none.
+    // admitted at 0 and routing finds a free federated worker or none (or,
+    // as in 1.5 until 1.8, the requester's own connected device).
     // Nothing below COMMIT refuses a routing request for want of a free worker.
     if (terms.routingRequest) {
       const routingCaps = task.required_capabilities ?? [];

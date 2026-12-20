@@ -18,7 +18,7 @@
  * |---|---|---|---|
  * | ≥ 1 | — | — | admitted; route among free workers |
  * | 0 | applies | — | admitted; Phase 2 may run it on the excluded executor (as 1.5) |
- * | 0 | does not apply | ≥ 1 | admitted at 0; only a free federated worker (or none) is offered it |
+ * | 0 | does not apply | ≥ 1 | admitted at 0; only a free federated worker (or, as in 1.5 until 1.8, the requester's own connected device, or none) is offered it |
  * | 0, ≥ 1 priced or unknown | does not apply | 0 | 402 `TASK_P2P_PROOF_REQUIRED` |
  * | 0 eligible at all | does not apply | 0 | admitted (as 1.5; PR 3b refuses 422) |
  * | no caps | — | — | not checked (as 1.5; PR 3b refuses 400) |
@@ -88,7 +88,9 @@ export function routingRequestAdmissible(input: RoutingRequestInput): RoutingAdm
 
   // Active peers: the relay cannot know there is no free worker anywhere, so
   // it admits at 0 and routing offers the task only to a free federated
-  // worker, or to nobody (the entry then expires holding nothing).
+  // worker, or (as in 1.5 until 1.8, the PR 3b self-execution door) to the
+  // requester's own connected device by the Phase 2 broadcast, or to nobody
+  // (the entry then expires holding nothing).
   if (hasActivePeer(db)) return { ok: true };
 
   // Complete knowledge, no free worker: priced or unknown-priced others make

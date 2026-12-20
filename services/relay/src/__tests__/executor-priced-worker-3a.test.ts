@@ -373,7 +373,7 @@ type TestRelay = Awaited<ReturnType<typeof newRelay>>;
 async function stubPeer(
   relay: TestRelay,
   handle: StubHandler,
-  state: "active" | "suspended" = "active",
+  state: "active" | "suspended" | "pending" = "active",
 ): Promise<{ id: string; url: string; requests: Array<{ path: string; body: string }> }> {
   const requests: Array<{ path: string; body: string }> = [];
   const sockets = new Set<Socket>();
@@ -521,6 +521,17 @@ describe("#923 PR 3a: stub peers on the wire (the active-peer rule)", () => {
     const p = await newAgent(relay);
     await pricedLocal(relay);
     await stubPeer(relay, discoverAnswer([]), "suspended");
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(402);
+    expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+  });
+
+  it("(e') a PENDING-only peer (peering not confirmed) counts as no active peers: 402 before admission", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await pricedLocal(relay);
+    await stubPeer(relay, discoverAnswer([]), "pending");
     const s = await submit(relay, p.motebitId, p.motebitId);
     expect(s.status, JSON.stringify(s.body)).toBe(402);
     expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");

@@ -94,6 +94,7 @@ const PIN = {
   noPeers402: `${ACTIVE} (a) no active peers, only a priced local worker: 402 TASK_P2P_PROOF_REQUIRED before admission`,
   stubNoWorker: `${STUB} (b) one active peer offering no worker, only a priced local worker: 201 at price 0, no hold, priced C untouched, nothing forwarded`,
   stubSuspended: `${STUB} (e) a SUSPENDED-only peer counts as no active peers: 402 before admission`,
+  stubPending: `${STUB} (e') a PENDING-only peer (peering not confirmed) counts as no active peers: 402 before admission`,
   peerFreeForNull:
     "#923 PR 3a: localFreeFor reads getListingUnitCost's rules peerFreeFor: null, absent and unreadable pricing are not free; [] is",
   multiPhase3: `${MULTI} Phase 3: a registered worker priced for CAP2 is never handed a [CAP, CAP2] routing request by the MCP fallback`,
@@ -340,6 +341,18 @@ const TAMPERS: TamperEntry[] = [
         file: ADMISSIBLE,
         from: `  return db.prepare("SELECT 1 FROM relay_peers WHERE state = 'active' LIMIT 1").get() != null;\n`,
         to: `  return db.prepare("SELECT 1 FROM relay_peers LIMIT 1").get() != null;\n`,
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "(e') a pending peer counted as active (state IN ('active','pending'))",
+    PIN.stubPending,
+    [
+      {
+        file: ADMISSIBLE,
+        from: `  return db.prepare("SELECT 1 FROM relay_peers WHERE state = 'active' LIMIT 1").get() != null;\n`,
+        to: `  return db.prepare("SELECT 1 FROM relay_peers WHERE state IN ('active', 'pending') LIMIT 1").get() != null;\n`,
       },
     ],
     PINS,
