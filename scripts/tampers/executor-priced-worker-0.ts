@@ -37,7 +37,12 @@
  *   - print sites: `delegate --plan` (`planChunkLines`: a step failure, a
  *     plan failure or held reason, a worker's result summary;
  *     `sovereignAttemptFailedLine`) and the goal scheduler (a step failure, a
- *     plan failure or held reason, the goal's awaiting-result line).
+ *     plan failure or held reason, the goal's awaiting-result line);
+ *   - cold review of f19d2316e: F1 the task and routed-agent ids in
+ *     `step_delegated`; F2 the `delegate --plan` print loop
+ *     (`printPlanChunks`: no raw re-print, each line to its stream); F3 a
+ *     402's words capped by grapheme, never sliced by UTF-16 unit; F5
+ *     `/connect`'s refused-registration body.
  *
  * Not tampered, and why: `RelayClient.SubmitTaskRequest.target_agent` is a
  * type only (removing it is a compile error in the REPL, not a behaviour);
@@ -87,6 +92,9 @@ const SCHED = "apps/cli/src/scheduler.ts";
 const T_PLAN_SAN = "src/__tests__/delegate-plan-sanitize-923.test.ts";
 const T_SCHED_SAN = "src/__tests__/scheduler-plan-sanitize-923.test.ts";
 const PLAN_D = "#923 PR 0 follow-up: delegate --plan sanitizes relay and worker text";
+const LOOP_D = "#923 PR 0 follow-up: delegate --plan's print loop";
+const T_CONNECT = "src/__tests__/connect-registration-sanitize-923.test.ts";
+const CONNECT_D = "#923 PR 0 follow-up: /connect sanitizes a refused registration";
 const SCHED_D = "#923 PR 0 follow-up: the scheduler sanitizes plan failure text";
 const POLL_BREAK =
   "          if (lastError.refusedSubmission === true || lastError.refusedPayment === true) {\n";
@@ -530,6 +538,97 @@ const TAMPERS: TamperEntry[] = [
     pkg: "motebit",
     test: T_SCHED_SAN,
     red: `${SCHED_D} plan_undetermined: the goal's awaiting-result line is printed clean and capped at 500`,
+  },
+  {
+    name: "F1: delegate --plan prints the task id raw (first 12 UTF-16 units) again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "(task: ${shortRelayId(chunk.task_id)}...)",
+        to: "(task: ${chunk.task_id.slice(0, 12)}...)",
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${PLAN_D} step_delegated: hostile task and agent ids are printed clean, as their first 12 characters`,
+  },
+  {
+    name: "F1: delegate --plan prints the routed agent id raw again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "` to ${shortRelayId(chunk.routing_choice.selected_agent)}...`",
+        to: "` to ${chunk.routing_choice.selected_agent.slice(0, 12)}...`",
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${PLAN_D} step_delegated: hostile task and agent ids are printed clean, as their first 12 characters`,
+  },
+  {
+    name: "F2: the delegate --plan loop re-prints a step's error raw",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "  for await (const chunk of chunks) {\n",
+        to: '  for await (const chunk of chunks) {\n    if (chunk.type === "step_failed") console.log(chunk.error);\n',
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${LOOP_D} each line goes to its stream (step_failed to stdout; plan_failed, plan_undetermined, plan_busy to stderr), clean`,
+  },
+  {
+    name: "F2: the delegate --plan loop swaps stdout and stderr",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: '      if (out.stream === "error") console.error(out.text);\n',
+        to: '      if (out.stream === "log") console.error(out.text);\n',
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${LOOP_D} each line goes to its stream (step_failed to stdout; plan_failed, plan_undetermined, plan_busy to stderr), clean`,
+  },
+  {
+    name: "F2: the delegate --plan loop sends every line to stdout",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: '      if (out.stream === "error") console.error(out.text);\n',
+        to: '      if (out.stream === "never") console.error(out.text);\n',
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${LOOP_D} each line goes to its stream (step_failed to stdout; plan_failed, plan_undetermined, plan_busy to stderr), clean`,
+  },
+  {
+    name: "F3: a 402's words are cut by UTF-16 unit again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "${sanitizeRelayText(words, RELAY_TEXT_MAX)}`",
+        to: "${sanitizeRelayText(words).slice(0, 300)}`",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_SAN,
+    red: `${SAN_CLI} a 402's words are capped by grapheme with the 'more characters' suffix, never split mid-pair`,
+  },
+  {
+    name: "F5: /connect prints a refused registration's body raw again",
+    edits: [
+      {
+        file: REPL,
+        from: "Registration failed: ${resp.status} ${sanitizeRelayText(body)}`",
+        to: "Registration failed: ${resp.status} ${body}`",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CONNECT,
+    red: `${CONNECT_D} a 400 with raw control bytes in a non-JSON body prints clean and capped`,
   },
 ];
 

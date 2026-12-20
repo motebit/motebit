@@ -35,7 +35,7 @@ import {
   type RelayKeyDeps,
 } from "../relay-pins.js";
 import { getRelayUrl, getRelayAuthHeaders, requireMotebitId } from "./_helpers.js";
-import { sanitizeRelayText } from "@motebit/sync-engine";
+import { RELAY_TEXT_MAX, sanitizeRelayText } from "@motebit/sync-engine";
 import type { PlanChunk } from "@motebit/planner";
 
 // ---------------------------------------------------------------------------
@@ -245,15 +245,8 @@ async function handleDelegatePlan(
   const goalId = crypto.randomUUID();
   console.log(`\nDecomposing: "${prompt.slice(0, 80)}${prompt.length > 80 ? "..." : ""}"\n`);
 
-  const progress: PlanProgress = { stepCount: 0, completedCount: 0 };
-
   try {
-    for await (const chunk of runtime.executePlan(goalId, prompt)) {
-      for (const out of planChunkLines(chunk, progress)) {
-        if (out.stream === "error") console.error(out.text);
-        else console.log(out.text);
-      }
-    }
+    await printPlanChunks(runtime.executePlan(goalId, prompt));
   } finally {
     await eventSync.close();
     if (pushKeyOwned && pushKey) {
@@ -284,10 +277,23 @@ export interface PlanProgress {
 }
 
 /**
- * The lines `delegate --plan` prints for one plan chunk. Every string a
- * relay or a worker controls (a step's failure, a plan's failure or held
- * reason, a worker's result summary) is printed through `sanitizeRelayText`,
- * never raw.
+ * A relay-controlled id (a task id, a routed agent's id), shown as its first
+ * 12 code points AFTER sanitizing: control bytes and escape sequences are
+ * gone before the cut, so 12 characters can never carry one (an OSC 52
+ * clipboard write fits in 12). Cut by code point, never by UTF-16 unit, so a
+ * surrogate pair is never split; no "more characters" suffix, because an id
+ * prefix is the display the line has always had.
+ */
+function shortRelayId(id: string): string {
+  return Array.from(sanitizeRelayText(id)).slice(0, 12).join("");
+}
+
+/**
+ * The lines `delegate --plan` prints for one plan chunk. The relay- and
+ * worker-controlled strings it prints (a step's failure, a plan's failure or
+ * held reason, a worker's result summary, the task and routed-agent ids) go
+ * through `sanitizeRelayText`, never raw. The plan title and step
+ * descriptions are the local model's text and are printed as they are.
  */
 export function planChunkLines(
   chunk: PlanChunk,
@@ -316,7 +322,7 @@ export function planChunkLines(
       return [
         {
           stream: "log",
-          text: `  → Delegated${chunk.routing_choice?.selected_agent ? ` to ${chunk.routing_choice.selected_agent.slice(0, 12)}...` : ""} (task: ${chunk.task_id.slice(0, 12)}...)`,
+          text: `  → Delegated${chunk.routing_choice?.selected_agent ? ` to ${shortRelayId(chunk.routing_choice.selected_agent)}...` : ""} (task: ${shortRelayId(chunk.task_id)}...)`,
         },
       ];
 
@@ -368,6 +374,21 @@ export function planChunkLines(
 
     default:
       return [];
+  }
+}
+
+/**
+ * Print a plan's chunks as `delegate --plan` does, each line to its stream:
+ * stdout for progress and a step's failure, stderr for a plan's failure, a
+ * held plan and a busy plan. The loop is the one `handleDelegatePlan` runs.
+ */
+export async function printPlanChunks(chunks: AsyncIterable<PlanChunk>): Promise<void> {
+  const progress: PlanProgress = { stepCount: 0, completedCount: 0 };
+  for await (const chunk of chunks) {
+    for (const out of planChunkLines(chunk, progress)) {
+      if (out.stream === "error") console.error(out.text);
+      else console.log(out.text);
+    }
   }
 }
 
@@ -479,7 +500,7 @@ export function describeDelegateSubmit402(
   if (typeof code === "string" && code !== "INSUFFICIENT_FUNDS") {
     const words = typeof error === "string" ? error : bodyText;
     return [
-      `The relay refused payment (${sanitizeRelayText(code, 64)}): ${sanitizeRelayText(words).slice(0, 300)}`,
+      `The relay refused payment (${sanitizeRelayText(code, 64)}): ${sanitizeRelayText(words, RELAY_TEXT_MAX)}`,
     ];
   }
   if (codeless && worker === "unknown") {

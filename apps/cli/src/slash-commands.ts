@@ -1020,7 +1020,7 @@ export async function handleSlashCommand(
         });
         if (!resp.ok && resp.status !== 409) {
           const body = await resp.text();
-          console.log(`  Registration failed: ${resp.status} ${body}`);
+          console.log(`  Registration failed: ${resp.status} ${sanitizeRelayText(body)}`);
           break;
         }
         console.log(success("  Registered with relay."));

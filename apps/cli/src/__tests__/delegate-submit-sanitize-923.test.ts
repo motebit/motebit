@@ -96,4 +96,14 @@ describe("#923 PR 0 follow-up: motebit delegate sanitizes relay text (402 code, 
     const printed = await run(() => new Response(HOSTILE_BODY, { status: 500 }), undefined);
     expect(printed).toContain(`Discovery failed (500): ${HOSTILE_PRINTED}`);
   });
+
+  it("a 402's words are capped by grapheme with the 'more characters' suffix, never split mid-pair", async () => {
+    // 250 astral graphemes (two UTF-16 units each): a 300-unit slice would cut
+    // at 150 graphemes and drop the suffix.
+    const body = JSON.stringify({ error: "😀".repeat(250), code: "SOME_CODE", status: 402 });
+    const printed = await run(() => new Response(body, { status: 402 }), WORKER);
+    expect(printed).toContain(
+      `The relay refused payment (SOME_CODE): ${"😀".repeat(200)}… (50 more characters)`,
+    );
+  });
 });

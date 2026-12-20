@@ -10,10 +10,14 @@
  *
  * Tampered by `scripts/tampers/executor-priced-worker-0.ts`.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlanChunk } from "@motebit/planner";
 import type { Plan, PlanStep } from "@motebit/sdk";
-import { planChunkLines, sovereignAttemptFailedLine } from "../subcommands/delegate.js";
+import {
+  planChunkLines,
+  printPlanChunks,
+  sovereignAttemptFailedLine,
+} from "../subcommands/delegate.js";
 
 const hostile = (n: number): string =>
   "\u001b]0;pwned\u0007\u001b[2Jrefused\u0007now " + "x".repeat(n);
@@ -58,9 +62,63 @@ describe(D, () => {
     expect(lines({ type: "step_completed", step })).toEqual([`  ✓ ${printed(300, 200)}\n`]);
   });
 
+  it("step_delegated: hostile task and agent ids are printed clean, as their first 12 characters", () => {
+    expect(
+      lines({
+        type: "step_delegated",
+        step,
+        // An OSC 52 clipboard write fits in 12 characters; ESC[2J clears the screen.
+        task_id: "\u001b]52;c;YQ==\u0007task-0123456789",
+        routing_choice: { selected_agent: "\u001b[2Jagent-0123456789" },
+      } as unknown as PlanChunk),
+    ).toEqual(["  → Delegated to agent-012345... (task: task-0123456...)"]);
+  });
+
   it("a failed sovereign attempt's error is printed clean and capped at 500", () => {
     const line = sovereignAttemptFailedLine(0, hostile(600));
     expect(line).toBe(`  ✗ Sovereign attempt 1 failed: ${printed(600, 500)}`);
     expect(line).not.toMatch(CONTROL);
+  });
+});
+
+const LOOP_D = "#923 PR 0 follow-up: delegate --plan's print loop";
+
+describe(LOOP_D, () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("each line goes to its stream (step_failed to stdout; plan_failed, plan_undetermined, plan_busy to stderr), clean", async () => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      stdout.push(a.map(String).join(" "));
+    });
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
+      stderr.push(a.map(String).join(" "));
+    });
+    async function* chunks(): AsyncGenerator<PlanChunk> {
+      yield {
+        type: "step_delegated",
+        step,
+        task_id: "\u001b]52;c;YQ==\u0007task-0123456789",
+        routing_choice: { selected_agent: "\u001b[2Jagent-0123456789" },
+      } as unknown as PlanChunk;
+      yield { type: "step_failed", step, error: hostile(600) };
+      yield { type: "plan_failed", plan, reason: hostile(600) };
+      yield { type: "plan_undetermined", plan, step, reason: hostile(600) } as PlanChunk;
+      yield { type: "plan_busy", plan } as unknown as PlanChunk;
+    }
+    await printPlanChunks(chunks());
+    expect(stdout).toEqual([
+      "  → Delegated to agent-012345... (task: task-0123456...)",
+      `  ✗ ${printed(600, 500)}\n`,
+    ]);
+    expect(stderr).toEqual([
+      `\nPlan failed: ${printed(600, 500)}`,
+      `\nAwaiting result: ${printed(600, 500)}`,
+      "\nThis plan is being run elsewhere right now — try again shortly.",
+    ]);
+    for (const line of [...stdout, ...stderr]) {
+      expect(line.replace(/\n/g, "")).not.toMatch(CONTROL);
+    }
   });
 });
