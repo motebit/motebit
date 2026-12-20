@@ -249,6 +249,24 @@ const TAMPERS: TamperEntry[] = [
       to: "          federatedCandidates = (false as boolean)\n",
     },
   ]),
+  // The same mutant against federation-e2e's PHASE 3 test, whose expectation
+  // the founder decision of 2026-12-19 moved from 402 to 201: its "bob is
+  // never forwarded" must be what catches a priced remote being offered the
+  // routing request.
+  {
+    name: "M4 (federation-e2e): the Phase 1 federated free filter dropped — priced bob is forwarded",
+    edits: [
+      {
+        file: TASKS,
+        from: "          federatedCandidates = terms.routingRequest\n",
+        to: "          federatedCandidates = (false as boolean)\n",
+      },
+    ],
+    pkg: PKG,
+    test: "src/__tests__/federation-e2e.test.ts",
+    red: "Federation E2E Full Pipeline PHASE 3: no proofless PAID federation — a priced remote is never forwarded a routing request; the relay never custodies cross-operator funds",
+    only: true,
+  },
   cell(
     "M5: the Phase 3 free filter dropped",
     PIN.phase3,
