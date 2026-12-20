@@ -18,6 +18,16 @@
  *     marker (cold review F2: a worker's receipt text can contain
  *     "(HTTP 402)"), or drops the relay's `error` text from a 402.
  *
+ * Follow-ups deferred from PR 0 (#1347):
+ *
+ *   - the socket adapter breaks on a relay refusal of the submission by the
+ *     typed `refusedSubmission` marker, never by matching "Relay task
+ *     submission failed" in the message (a worker's receipt can say it);
+ *   - sanitization, each site fed raw control bytes in a NON-JSON body or a
+ *     parsed code: (A) `motebit delegate`'s non-402 refusal, (B) the REPL
+ *     `/delegate`'s `err.body`, (C) the self-test's `detail`, (G) the
+ *     self-test's 402 `code`, capped at 64.
+ *
  * Not tampered, and why: `RelayClient.SubmitTaskRequest.target_agent` is a
  * type only (removing it is a compile error in the REPL, not a behaviour);
  * the docs change is prose.
@@ -37,11 +47,15 @@ const REPL = "apps/cli/src/slash-commands.ts";
 const DESKTOP = "apps/desktop/src/ui/delegate-submit.ts";
 const DESKTOP_AGENTS = "apps/desktop/src/ui/agents.ts";
 const SOCKET = "packages/planner/src/delegation-adapter.ts";
+const CLI_DELEGATE = "apps/cli/src/subcommands/delegate.ts";
 
 const T_RUNTIME = "src/__tests__/executor-priced-worker-pr0.test.ts";
 const T_REPL = "src/__tests__/repl-delegate-target-923.test.ts";
 const T_DESKTOP = "src/__tests__/delegate-submit-923.test.ts";
 const T_SOCKET = "src/__tests__/socket-adapter-402-break.test.ts";
+const T_REFUSAL = "src/__tests__/socket-adapter-refusal-marker.test.ts";
+const T_CLI_SAN = "src/__tests__/delegate-submit-sanitize-923.test.ts";
+const T_RUNTIME_SAN = "src/__tests__/self-test-sanitize-923.test.ts";
 
 const SELF = "#923 PR 0: cmdSelfTest names itself as its worker (cells 13, 24)";
 const CODED = "#923 PR 0: a coded 402 is printed in the relay's own words (cell 24)";
@@ -49,6 +63,10 @@ const CLASS = "#923 PR 0: classifyRelayError reads TASK_NO_ELIGIBLE_WORKER (cell
 const REPL_D = "#923 PR 0: REPL /delegate names its worker (cell 24)";
 const DESK_D = "#923 PR 0: desktop delegate dialog";
 const SOCK_D = "#923 PR 0: the socket adapter stops on a 402";
+const REFUSAL_D = "#923 PR 0 follow-up: the socket adapter's refusal marker";
+const SAN_A = "#923 PR 0 follow-up: motebit delegate sanitizes a non-402 refusal (site A)";
+const SAN_B = "#923 PR 0 follow-up: REPL /delegate sanitizes a non-402 refusal (site B)";
+const SAN_CG = "#923 PR 0 follow-up: cmdSelfTest sanitizes relay text (sites C, G)";
 
 const TAMPERS: TamperEntry[] = [
   {
@@ -188,6 +206,91 @@ const TAMPERS: TamperEntry[] = [
     pkg: "@motebit/planner",
     test: T_SOCKET,
     red: `${SOCK_D} a coded 402 is posted once, never retried under a new key, and reported in the relay's words`,
+  },
+  {
+    name: "the socket adapter's refusal break matches the message again",
+    edits: [
+      {
+        file: SOCKET,
+        from: "        if (lastError.refusedSubmission === true) {\n",
+        to: '        if (lastError.message.includes("Relay task submission failed")) {\n',
+      },
+    ],
+    pkg: "@motebit/planner",
+    test: T_REFUSAL,
+    red: `${REFUSAL_D} a worker's failed receipt whose text says 'Relay task submission failed' is still retried on another worker`,
+  },
+  {
+    name: "the socket adapter's refusal marker is never set (a refusal is retried)",
+    edits: [{ file: SOCKET, from: "      rejected.refusedSubmission = true;\n", to: "" }],
+    pkg: "@motebit/planner",
+    test: T_REFUSAL,
+    red: `${REFUSAL_D} a 4xx refusal of the submission is posted once, whatever its body says`,
+  },
+  {
+    name: "A: motebit delegate prints a non-402 refusal raw again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "      console.error(`Task submission failed (${submitRes.status}): ${sanitizeRelayText(text)}`);\n",
+        to: "      console.error(`Task submission failed (${submitRes.status}): ${text.slice(0, 200)}`);\n",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_SAN,
+    red: `${SAN_A} a 400 with raw control bytes in a non-JSON body prints clean and capped`,
+  },
+  {
+    name: "B: the REPL /delegate prints err.body raw again",
+    edits: [
+      {
+        file: REPL,
+        from: '            `Task submission failed (${err.status}): ${sanitizeRelayText(err.body ?? "")}`,\n',
+        to: '            `Task submission failed (${err.status}): ${(err.body ?? "").slice(0, 200)}`,\n',
+      },
+    ],
+    pkg: "motebit",
+    test: T_REPL,
+    red: `${SAN_B} a 400 with raw control bytes in a non-JSON body prints clean and capped`,
+  },
+  {
+    name: "C: the self-test returns its refusal body raw as detail",
+    edits: [
+      {
+        file: SELF_TEST,
+        from: "      detail: body ? sanitizeRelayText(body) : undefined,\n",
+        to: "      detail: body ? body.slice(0, 200) : undefined,\n",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_RUNTIME_SAN,
+    red: `${SAN_CG} C: a non-JSON refusal body with raw control bytes is returned clean and capped as detail`,
+  },
+  {
+    name: "G: the self-test's 402 code loses its 64-grapheme cap",
+    edits: [
+      {
+        file: SELF_TEST,
+        from: "      return `${sanitizeRelayText(code, 64)}: ${sanitizeRelayText(words)}`;",
+        to: "      return `${sanitizeRelayText(code)}: ${sanitizeRelayText(words)}`;",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_RUNTIME_SAN,
+    red: `${SAN_CG} G: a 402 code with raw control bytes is printed clean and capped at 64`,
+  },
+  {
+    name: "G: the self-test prints the 402 code raw (its words still sanitized)",
+    edits: [
+      {
+        file: SELF_TEST,
+        from: "      return `${sanitizeRelayText(code, 64)}: ${sanitizeRelayText(words)}`;",
+        to: "      return `${code}: ${sanitizeRelayText(words)}`;",
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_RUNTIME_SAN,
+    red: `${SAN_CG} G: a 402 code with raw control bytes is printed clean and capped at 64`,
   },
 ];
 
