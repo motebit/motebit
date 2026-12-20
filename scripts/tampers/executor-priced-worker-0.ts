@@ -33,7 +33,11 @@
  *     `describeDelegateSubmit402` sanitizes the 402 code (both `motebit
  *     delegate` and the REPL `/delegate`); `motebit delegate` sanitizes a
  *     discovery failure; the REPL's `relayFetch` sanitizes the text every
- *     caller prints.
+ *     caller prints;
+ *   - print sites: `delegate --plan` (`planChunkLines`: a step failure, a
+ *     plan failure or held reason, a worker's result summary;
+ *     `sovereignAttemptFailedLine`) and the goal scheduler (a step failure, a
+ *     plan failure or held reason, the goal's awaiting-result line).
  *
  * Not tampered, and why: `RelayClient.SubmitTaskRequest.target_agent` is a
  * type only (removing it is a compile error in the REPL, not a behaviour);
@@ -79,6 +83,11 @@ const T_POLL = "src/__tests__/polling-adapter-refusal-923.test.ts";
 const POLL_D = "#923 PR 0 follow-up: the polling adapter's refusal markers";
 const SAN_CLI = "#923 PR 0 follow-up: motebit delegate sanitizes relay text (402 code, discovery)";
 const SAN_REPL = "#923 PR 0 follow-up: REPL sanitizes relay text (402 code, relayFetch)";
+const SCHED = "apps/cli/src/scheduler.ts";
+const T_PLAN_SAN = "src/__tests__/delegate-plan-sanitize-923.test.ts";
+const T_SCHED_SAN = "src/__tests__/scheduler-plan-sanitize-923.test.ts";
+const PLAN_D = "#923 PR 0 follow-up: delegate --plan sanitizes relay and worker text";
+const SCHED_D = "#923 PR 0 follow-up: the scheduler sanitizes plan failure text";
 const POLL_BREAK =
   "          if (lastError.refusedSubmission === true || lastError.refusedPayment === true) {\n";
 const CODE_402 =
@@ -412,6 +421,115 @@ const TAMPERS: TamperEntry[] = [
     pkg: "motebit",
     test: T_REPL,
     red: `${SAN_REPL} /discover: a relay failure with raw control bytes in a non-JSON body prints clean and capped`,
+  },
+  {
+    name: "delegate --plan prints a step failure raw again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "${sanitizeRelayText(chunk.error, PLAN_FAILURE_TEXT_MAX)}",
+        to: "${chunk.error}",
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${PLAN_D} step_failed: the error is printed clean and capped at 500`,
+  },
+  {
+    name: "delegate --plan prints a plan failure raw again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "Plan failed: ${sanitizeRelayText(chunk.reason, PLAN_FAILURE_TEXT_MAX)}",
+        to: "Plan failed: ${chunk.reason}",
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${PLAN_D} plan_failed: the reason is printed clean and capped at 500`,
+  },
+  {
+    name: "delegate --plan prints a held plan's reason raw again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "Awaiting result: ${sanitizeRelayText(chunk.reason, PLAN_FAILURE_TEXT_MAX)}",
+        to: "Awaiting result: ${chunk.reason}",
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${PLAN_D} plan_undetermined: the reason is printed clean and capped at 500`,
+  },
+  {
+    name: "delegate --plan prints a worker's result summary raw again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: 'const preview = sanitizeRelayText(chunk.step.result_summary ?? "");',
+        to: 'const preview = chunk.step.result_summary ?? "";',
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${PLAN_D} step_completed: the worker's result summary is printed clean and capped at 200`,
+  },
+  {
+    name: "delegate --plan prints a failed sovereign attempt's error raw again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "failed: ${sanitizeRelayText(error, PLAN_FAILURE_TEXT_MAX)}`;",
+        to: "failed: ${error}`;",
+      },
+    ],
+    pkg: "motebit",
+    test: T_PLAN_SAN,
+    red: `${PLAN_D} a failed sovereign attempt's error is printed clean and capped at 500`,
+  },
+  {
+    name: "the scheduler prints a step failure raw again",
+    edits: [
+      { file: SCHED, from: "failed: ${planText(chunk.error)}]", to: "failed: ${chunk.error}]" },
+    ],
+    pkg: "motebit",
+    test: T_SCHED_SAN,
+    red: `${SCHED_D} step_failed: the error is printed clean and capped at 500`,
+  },
+  {
+    name: "the scheduler prints a plan failure raw again",
+    edits: [
+      {
+        file: SCHED,
+        from: "[plan] failed: ${planText(chunk.reason)}",
+        to: "[plan] failed: ${chunk.reason}",
+      },
+    ],
+    pkg: "motebit",
+    test: T_SCHED_SAN,
+    red: `${SCHED_D} plan_failed: the reason is printed clean and capped at 500`,
+  },
+  {
+    name: "the scheduler prints a held plan's reason raw again",
+    edits: [
+      {
+        file: SCHED,
+        from: "[plan] awaiting result: ${planText(chunk.reason)}",
+        to: "[plan] awaiting result: ${chunk.reason}",
+      },
+    ],
+    pkg: "motebit",
+    test: T_SCHED_SAN,
+    red: `${SCHED_D} plan_undetermined: the reason is printed clean and capped at 500`,
+  },
+  {
+    name: "the scheduler prints the goal's awaiting-result note raw again",
+    edits: [
+      { file: SCHED, from: " ${planText(note)} (not a failure;", to: " ${note} (not a failure;" },
+    ],
+    pkg: "motebit",
+    test: T_SCHED_SAN,
+    red: `${SCHED_D} plan_undetermined: the goal's awaiting-result line is printed clean and capped at 500`,
   },
 ];
 
