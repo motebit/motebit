@@ -2493,7 +2493,7 @@ describe("Federation E2E", () => {
       expect(bRow).toBeUndefined();
     });
 
-    it("PHASE 3: proofless PAID federation is rejected — the relay never custodies cross-operator funds", async () => {
+    it("PHASE 3: no proofless PAID federation — a priced remote is never forwarded a routing request; the relay never custodies cross-operator funds", async () => {
       // The migration's load-bearing gate. PR1's relay-custody charge (debit
       // the delegator's virtual account, credit the worker on B unbacked) is
       // REMOVED. A paid federated task with NO 3-leg payment_proof can no longer
@@ -2527,7 +2527,20 @@ describe("Federation E2E", () => {
           required_capabilities: ["noproof-cap"],
         }),
       });
-      expect(res.status, await res.clone().text()).toBe(402);
+      // #923 PR 3a (spec/delegation-v1.md 1.6; founder decision 2026-12-19,
+      // superseding Q14): this unpinned submission is a capability-routing
+      // request held at price 0. A relay with an active peer admits it (201)
+      // and routing offers it only to a FREE federated worker — priced bob is
+      // never forwarded it, so no proofless paid forward happens at all. (On
+      // main it was refused 402 at the forward site after admission; that
+      // forward-site refusal is now reached only by a PINNED remote, locked in
+      // "#888: … the ranking loop refuses a proofless paid federated candidate".)
+      expect(res.status, await res.clone().text()).toBe(201);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(
+        bobWs.send,
+        "priced bob is never forwarded the routing request",
+      ).not.toHaveBeenCalled();
 
       // No relay-custody side effects: no debit, no allocation hold, no federation settlement.
       const aliceBal = relayA.moteDb.db
@@ -3234,11 +3247,18 @@ describe("Federation E2E", () => {
       ]);
       await establishPeering(relayA, relayB);
       const alice = await registerAgent(relayA, "alice-888-noproof", ["web-search"]);
+      // The throw point is the forward-time price check, reached after
+      // admission. Since delegation-v1 1.6 (#923 PR 3a) an UNPINNED request
+      // never gets there with a priced remote (it is refused 402 before
+      // admission, or never offered one), so the cell addresses bob directly:
+      // a PINNED remote (alice submits to bob's path), which still forwards as
+      // on main until PR 2 prices it before admission.
       const refusal = await expectOneTaskPerKey(
-        `/agent/${alice.motebitId}/task`,
+        `/agent/${bob.motebitId}/task`,
         {
           prompt: `888 noproof ${crypto.randomUUID()}`,
           required_capabilities: ["cap-888-noproof"],
+          submitted_by: alice.motebitId,
         },
         402,
       );

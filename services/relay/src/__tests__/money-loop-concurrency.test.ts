@@ -220,6 +220,8 @@ describe("Money Loop Concurrency", () => {
         body: JSON.stringify({
           prompt: "search for motebit sovereign agents",
           submitted_by: worker.motebitId,
+          // delegation-v1 1.6 §9: a self-delegation names itself (#923 PR 3a).
+          target_agent: worker.motebitId,
           required_capabilities: ["web_search"],
         }),
       });

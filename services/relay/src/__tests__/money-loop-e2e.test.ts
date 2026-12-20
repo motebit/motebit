@@ -87,6 +87,8 @@ describe("Money Loop E2E", () => {
       body: JSON.stringify({
         prompt: "self-delegated search",
         submitted_by: agent.motebitId,
+        // delegation-v1 1.6 §9: a self-delegation names itself (#923 PR 3a).
+        target_agent: agent.motebitId,
         required_capabilities: ["web_search"],
       }),
     });

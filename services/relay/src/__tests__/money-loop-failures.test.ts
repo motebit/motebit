@@ -78,6 +78,8 @@ async function submitTask(
     body: JSON.stringify({
       prompt: "search for motebit sovereign agents",
       submitted_by: workerMotebitId,
+      // delegation-v1 1.6 §9: a self-delegation names itself (#923 PR 3a).
+      target_agent: workerMotebitId,
       required_capabilities: ["web_search"],
     }),
   });

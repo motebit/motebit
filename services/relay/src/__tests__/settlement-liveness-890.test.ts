@@ -941,6 +941,8 @@ async function custodyTask(w: World): Promise<string> {
       prompt: `custody ${crypto.randomUUID()}`,
       required_capabilities: ["cap890l"],
       submitted_by: w.W.id,
+      // delegation-v1 1.6 §9: a self-delegation names itself (#923 PR 3a).
+      target_agent: w.W.id,
     }),
   });
   expect(res.status, await res.clone().text()).toBe(201);

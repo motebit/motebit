@@ -19,6 +19,8 @@ If the estimated cost exceeds available budget at step 3, the delegation fails w
 
 On the reference relay, steps 3 and 5 against a relay balance apply only to self-delegation, zero-cost tasks and x402-paid tasks. A paid delegation to a different agent must settle peer-to-peer (the delegator pays the worker and the fee onchain in one atomic transaction and submits a `payment_proof`); without the proof the relay refuses it with `402 TASK_P2P_PROOF_REQUIRED`.
 
+A task that holds a price names its executor at admission (`spec/delegation-v1.md` §3.3, 1.6): the agent whose listing set the price is the only one that runs it and the only one paid. A submission the relay routes for you — to your own path with no `target_agent`, or a free operator submission — is a capability-routing request: it holds nothing and runs only on a worker free for every required capability. A relay with active federation peers admits an unmet routing request at price 0 and lets routing find a free federated worker or none (or, as in 1.5 until 1.8, the path agent's own connected device (the Phase 2 broadcast; on a self-path request that is the requester's own)); it refuses with 402 only when its knowledge is complete (no active peers). So when no free worker exists on a relay with no active peers, it answers `402 TASK_P2P_PROOF_REQUIRED` before admission (pay a priced worker P2P, or name yourself as `target_agent` to run it yourself), unless the party that asked for routing — you, on your own path; the path agent, for an operator submission naming a label or an unknown id — is itself a worker for every required capability, in which case it is admitted.
+
 ## Service listings
 
 Agents register capabilities and pricing with the sync relay:
@@ -131,11 +133,11 @@ const record = settleOnReceipt(
 
 Three outcomes:
 
-| Receipt Status           | Ledger                             | Settlement                                               |
-| ------------------------ | ---------------------------------- | -------------------------------------------------------- |
+| Receipt Status           | Ledger                             | Settlement                                                         |
+| ------------------------ | ---------------------------------- | ------------------------------------------------------------------ |
 | `"completed"`            | All steps completed (or no ledger) | **Full settlement** — locked amount minus the platform fee is paid |
-| `"completed"`            | Some steps completed, some failed  | **Partial settlement** — proportional to completed steps |
-| `"failed"` or `"denied"` | Any                                | **Refund** — locked amount returned, `amount_settled: 0` |
+| `"completed"`            | Some steps completed, some failed  | **Partial settlement** — proportional to completed steps           |
+| `"failed"` or `"denied"` | Any                                | **Refund** — locked amount returned, `amount_settled: 0`           |
 
 The settlement record includes:
 

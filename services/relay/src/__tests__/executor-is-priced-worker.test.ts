@@ -17,6 +17,9 @@
  * (`it.fails`), and the PR named in its title flips it to `it` and lands its
  * tamper file. A cell whose behaviour already holds on main is a plain `it`
  * from this PR on (a regression lock the fixing PRs must keep green).
+ * PR 3a flipped every `[3a]` cell and the 3a half of each `[3a, 3b]` cell
+ * (tamper file `scripts/tampers/executor-priced-worker-3a.ts`); the 3b, 2,
+ * 4 and 5 cells are still `knownDefect`.
  *
  * Anti-vacuity: `knownDefect` counts a failure only when it is an assertion
  * failure inside the cell's `verdict(...)`. Arrange steps (registration, a
@@ -153,6 +156,15 @@ afterEach(async () => {
 // Cell-local helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * A FIXED cell's verdict (design §5.0: the fixing PR flips its cells from
+ * `knownDefect` to plain `it`). The cell's assertions run as written; the
+ * body is unchanged, so the flip edits only the wrapper, never a verdict.
+ */
+const verdict = async (assertions: () => void | Promise<void>): Promise<void> => {
+  await assertions();
+};
+
 /** A listed worker with a request-recording MCP endpoint. */
 async function worker(
   relay: SyncRelay,
@@ -253,212 +265,189 @@ async function settle(mcps: Array<{ requests: string[] }>): Promise<void> {
 // ===========================================================================
 
 describe("#923 PR 3a: a free routing request never reaches a priced worker", () => {
-  knownDefect(
-    "[cell 1][3a] A0: free D is used; priced C gets no forward and no token",
-    async (verdict) => {
-      const relay = await newRelay();
-      const { p, d, c } = await freeAndPricedMarket(relay);
-      const taskId = admitted(await submitSigned(relay, p, p.motebitId));
-      await settle([d.mcp, c.mcp]);
-      await verdict(() => {
-        expect(c.mcp.requests, "priced C is never forwarded a free routing request").toEqual([]);
-        expect(handedTo(relay, taskId, p.motebitId)).toEqual([d.agent.motebitId]);
-      });
-    },
-  );
+  it("[cell 1][3a] A0: free D is used; priced C gets no forward and no token", async () => {
+    const relay = await newRelay();
+    const { p, d, c } = await freeAndPricedMarket(relay);
+    const taskId = admitted(await submitSigned(relay, p, p.motebitId));
+    await settle([d.mcp, c.mcp]);
+    await verdict(() => {
+      expect(c.mcp.requests, "priced C is never forwarded a free routing request").toEqual([]);
+      expect(handedTo(relay, taskId, p.motebitId)).toEqual([d.agent.motebitId]);
+    });
+  });
 
-  knownDefect(
-    "[cell 5][3a, 3b] planner differential: the master-token planner and the runtime planner route a free step identically, never to priced C",
-    async (verdict) => {
-      const relay = await newRelay();
-      const { p, d, c } = await freeAndPricedMarket(relay);
-      // The master-token planner (`plan_engine` on its own path) and the
-      // runtime's plan-step adapter (P's signed token, own path).
-      const viaLabel = admitted(await submit(relay, p.motebitId, "plan_engine"));
-      const viaIdentity = admitted(await submitSigned(relay, p, p.motebitId, { step_id: "s1" }));
-      await settle([d.mcp, c.mcp]);
-      await verdict(() => {
-        expect({
-          label: handedTo(relay, viaLabel, p.motebitId),
-          identity: handedTo(relay, viaIdentity, p.motebitId),
-        }).toEqual({ label: [d.agent.motebitId], identity: [d.agent.motebitId] });
-      });
-    },
-  );
+  it("[cell 5][3a, 3b] planner differential: the master-token planner and the runtime planner route a free step identically, never to priced C", async () => {
+    const relay = await newRelay();
+    const { p, d, c } = await freeAndPricedMarket(relay);
+    // The master-token planner (`plan_engine` on its own path) and the
+    // runtime's plan-step adapter (P's signed token, own path).
+    const viaLabel = admitted(await submit(relay, p.motebitId, "plan_engine"));
+    const viaIdentity = admitted(await submitSigned(relay, p, p.motebitId, { step_id: "s1" }));
+    await settle([d.mcp, c.mcp]);
+    await verdict(() => {
+      expect({
+        label: handedTo(relay, viaLabel, p.motebitId),
+        identity: handedTo(relay, viaIdentity, p.motebitId),
+      }).toEqual({ label: [d.agent.motebitId], identity: [d.agent.motebitId] });
+    });
+  });
 
-  knownDefect(
-    "[cell 6][3a] unpinned federated: a priced remote candidate is filtered out; the free local worker takes it",
-    async (verdict) => {
-      const { relayA, relayB } = await peeredPair();
-      const p = await newAgent(relayA);
-      const d = await worker(relayA, { unitCost: 0 });
-      const c = await newAgent(relayB);
-      await list(relayB, c, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
-      const cSock = fakeSocket(relayB, c.motebitId);
-      trust(relayA, [p.motebitId], c.motebitId);
-      const s = await submit(relayA, p.motebitId, p.motebitId);
-      const dTook = await waitFor(() => d.mcp.requests.length > 0);
-      await verdict(() => {
-        expect(s.status, `a free routing request is not refused (${JSON.stringify(s.body)})`).toBe(
-          201,
-        );
-        expect(taskRequestsIn(cSock.frames)).toEqual([]);
-        expect(dTook, "the free local worker takes it").toBe(true);
-      });
-    },
-  );
-
-  knownDefect(
-    "[cell 19][3a] 25 priced listings, then one free: 201 and routed to the free worker, never 402 and never a priced one",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      const priced: string[] = [];
-      for (let i = 0; i < 25; i++) {
-        const a = await newAgent(relay);
-        await list(relay, a, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
-        priced.push(a.motebitId);
-      }
-      const d = await worker(relay, { unitCost: 0 });
-      const s = await submit(relay, p.motebitId, p.motebitId);
-      await sleep(500);
-      await verdict(() => {
-        expect(s.status).toBe(201);
-        const to = handedTo(relay, s.body.task_id as string, p.motebitId);
-        expect(to, "the free worker beyond the first 20 listings is found").toContain(
-          d.agent.motebitId,
-        );
-        expect(to.filter((id) => priced.includes(id))).toEqual([]);
-      });
-    },
-    60_000,
-  );
-
-  knownDefect(
-    "[cell 26][3a] multi-cap: a worker free for the first cap but priced for the second is not free",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      const d = await worker(relay, { caps: [CAP, CAP2], unitCost: 0 });
-      const c = await worker(relay, {
-        caps: [CAP, CAP2],
-        pricing: [
-          { capability: CAP, unit_cost: 0 },
-          { capability: CAP2, unit_cost: 0.5 },
-        ],
-      });
-      trust(relay, [p.motebitId], c.agent.motebitId);
-      const taskId = admitted(
-        await submitSigned(relay, p, p.motebitId, { required_capabilities: [CAP, CAP2] }),
+  it("[cell 6][3a] unpinned federated: a priced remote candidate is filtered out; the free local worker takes it", async () => {
+    const { relayA, relayB } = await peeredPair();
+    const p = await newAgent(relayA);
+    const d = await worker(relayA, { unitCost: 0 });
+    const c = await newAgent(relayB);
+    await list(relayB, c, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
+    const cSock = fakeSocket(relayB, c.motebitId);
+    trust(relayA, [p.motebitId], c.motebitId);
+    const s = await submit(relayA, p.motebitId, p.motebitId);
+    const dTook = await waitFor(() => d.mcp.requests.length > 0);
+    await verdict(() => {
+      expect(s.status, `a free routing request is not refused (${JSON.stringify(s.body)})`).toBe(
+        201,
       );
-      await settle([d.mcp, c.mcp]);
-      await verdict(() => {
-        expect(c.mcp.requests).toEqual([]);
-        expect(handedTo(relay, taskId, p.motebitId)).toEqual([d.agent.motebitId]);
-      });
-    },
-  );
+      expect(taskRequestsIn(cSock.frames)).toEqual([]);
+      expect(dTook, "the free local worker takes it").toBe(true);
+    });
+  });
 
-  knownDefect(
-    "[cell 30][3a] ceiling rule, local: a cap a priced worker lists but does not price is priced at its ceiling",
-    async (verdict) => {
-      const relay = await newRelay();
-      const { p, d, c } = await freeAndPricedMarket(relay, {
-        caps: [CAP, CAP3],
-        pricing: [{ capability: CAP3, unit_cost: 0.5 }],
-      });
-      const taskId = admitted(await submitSigned(relay, p, p.motebitId));
-      await settle([d.mcp, c.mcp]);
-      await verdict(() => {
-        expect(c.mcp.requests).toEqual([]);
-        expect(handedTo(relay, taskId, p.motebitId)).toEqual([d.agent.motebitId]);
-      });
-    },
-  );
-
-  knownDefect(
-    "[cell 30][3a] ceiling rule, federated: a remote whose pricing omits the cap but prices another is not free",
-    async (verdict) => {
-      const { relayA, relayB } = await peeredPair();
-      const p = await newAgent(relayA);
-      const d = await worker(relayA, { unitCost: 0 });
-      const c = await newAgent(relayB);
-      await list(relayB, c, {
-        caps: [CAP, CAP3],
-        pricing: [{ capability: CAP3, unit_cost: 0.5 }],
-        endpoint: "http://127.0.0.1:1/mcp",
-      });
-      const cSock = fakeSocket(relayB, c.motebitId);
-      trust(relayA, [p.motebitId], c.motebitId);
-      const s = await submit(relayA, p.motebitId, p.motebitId);
-      const dTook = await waitFor(() => d.mcp.requests.length > 0);
-      await verdict(() => {
-        expect(s.status).toBe(201);
-        expect(taskRequestsIn(cSock.frames)).toEqual([]);
-        expect(new TaskQueue(relayB.moteDb.db).get(s.body.task_id as string)).toBeUndefined();
-        expect(dTook, "the free local worker takes it").toBe(true);
-      });
-    },
-  );
-
-  knownDefect(
-    "[cell 31][3a] Phase 3 requires every capability, not only the first",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      const e = await worker(relay, { caps: [CAP], noListing: true });
-      // A free worker listing BOTH caps that nothing can reach (no endpoint, no
-      // socket): it keeps the request meetable, so a correct 3b admits it (201)
-      // rather than refusing 422, and Phase 3 still runs (nothing routed).
-      const g = await newAgent(relay);
-      await list(relay, g, { caps: [CAP, CAP2], unitCost: 0 });
-      const taskId = admitted(
-        await submit(relay, p.motebitId, p.motebitId, { required_capabilities: [CAP, CAP2] }),
+  it("[cell 19][3a] 25 priced listings, then one free: 201 and routed to the free worker, never 402 and never a priced one", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const priced: string[] = [];
+    for (let i = 0; i < 25; i++) {
+      const a = await newAgent(relay);
+      await list(relay, a, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
+      priced.push(a.motebitId);
+    }
+    const d = await worker(relay, { unitCost: 0 });
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    await sleep(500);
+    await verdict(() => {
+      expect(s.status).toBe(201);
+      const to = handedTo(relay, s.body.task_id as string, p.motebitId);
+      expect(to, "the free worker beyond the first 20 listings is found").toContain(
+        d.agent.motebitId,
       );
-      await verdict(() => {
-        // The route is recorded synchronously before any MCP request is sent
-        // (presentViaMcp, tasks.ts ≈4265): no timing in this read.
-        expect(
-          routesOf(relay, taskId),
-          "a registry agent lacking the second cap is never handed the task",
-        ).not.toContain(e.agent.motebitId);
-      });
-    },
-  );
+      expect(to.filter((id) => priced.includes(id))).toEqual([]);
+    });
+  }, 60_000);
 
-  knownDefect(
-    "[cell 32][3a] the free filter reads the latest listing row only",
-    async (verdict) => {
-      const relay = await newRelay();
-      const { p, d, c } = await freeAndPricedMarket(relay);
-      // An older, FREE row for C beside its current priced one.
-      relay.moteDb.db
-        .prepare(
-          "INSERT INTO relay_service_listings (listing_id, motebit_id, capabilities, pricing, updated_at) VALUES (?, ?, ?, ?, 0)",
-        )
-        .run(
-          `old-${crypto.randomUUID()}`,
-          c.agent.motebitId,
-          JSON.stringify([CAP]),
-          JSON.stringify([{ capability: CAP, unit_cost: 0, currency: "USD", per: "task" }]),
-        );
-      const taskId = admitted(await submitSigned(relay, p, p.motebitId));
-      await settle([d.mcp, c.mcp]);
-      await verdict(() => {
-        expect(c.mcp.requests).toEqual([]);
-        expect(handedTo(relay, taskId, p.motebitId)).toEqual([d.agent.motebitId]);
-      });
-    },
-  );
+  it("[cell 26][3a] multi-cap: a worker free for the first cap but priced for the second is not free", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const d = await worker(relay, { caps: [CAP, CAP2], unitCost: 0 });
+    const c = await worker(relay, {
+      caps: [CAP, CAP2],
+      pricing: [
+        { capability: CAP, unit_cost: 0 },
+        { capability: CAP2, unit_cost: 0.5 },
+      ],
+    });
+    trust(relay, [p.motebitId], c.agent.motebitId);
+    const taskId = admitted(
+      await submitSigned(relay, p, p.motebitId, { required_capabilities: [CAP, CAP2] }),
+    );
+    await settle([d.mcp, c.mcp]);
+    await verdict(() => {
+      expect(c.mcp.requests).toEqual([]);
+      expect(handedTo(relay, taskId, p.motebitId)).toEqual([d.agent.motebitId]);
+    });
+  });
+
+  it("[cell 30][3a] ceiling rule, local: a cap a priced worker lists but does not price is priced at its ceiling", async () => {
+    const relay = await newRelay();
+    const { p, d, c } = await freeAndPricedMarket(relay, {
+      caps: [CAP, CAP3],
+      pricing: [{ capability: CAP3, unit_cost: 0.5 }],
+    });
+    const taskId = admitted(await submitSigned(relay, p, p.motebitId));
+    await settle([d.mcp, c.mcp]);
+    await verdict(() => {
+      expect(c.mcp.requests).toEqual([]);
+      expect(handedTo(relay, taskId, p.motebitId)).toEqual([d.agent.motebitId]);
+    });
+  });
+
+  it("[cell 30][3a] ceiling rule, federated: a remote whose pricing omits the cap but prices another is not free", async () => {
+    const { relayA, relayB } = await peeredPair();
+    const p = await newAgent(relayA);
+    const d = await worker(relayA, { unitCost: 0 });
+    const c = await newAgent(relayB);
+    await list(relayB, c, {
+      caps: [CAP, CAP3],
+      pricing: [{ capability: CAP3, unit_cost: 0.5 }],
+      endpoint: "http://127.0.0.1:1/mcp",
+    });
+    const cSock = fakeSocket(relayB, c.motebitId);
+    trust(relayA, [p.motebitId], c.motebitId);
+    const s = await submit(relayA, p.motebitId, p.motebitId);
+    const dTook = await waitFor(() => d.mcp.requests.length > 0);
+    await verdict(() => {
+      expect(s.status).toBe(201);
+      expect(taskRequestsIn(cSock.frames)).toEqual([]);
+      expect(new TaskQueue(relayB.moteDb.db).get(s.body.task_id as string)).toBeUndefined();
+      expect(dTook, "the free local worker takes it").toBe(true);
+    });
+  });
+
+  it("[cell 31][3a] Phase 3 requires every capability, not only the first", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const e = await worker(relay, { caps: [CAP], noListing: true });
+    // A free worker listing BOTH caps that nothing can reach (no endpoint, no
+    // socket): it keeps the request meetable, so a correct 3b admits it (201)
+    // rather than refusing 422, and Phase 3 still runs (nothing routed).
+    const g = await newAgent(relay);
+    await list(relay, g, { caps: [CAP, CAP2], unitCost: 0 });
+    const taskId = admitted(
+      await submit(relay, p.motebitId, p.motebitId, { required_capabilities: [CAP, CAP2] }),
+    );
+    await verdict(() => {
+      // The route is recorded synchronously before any MCP request is sent
+      // (presentViaMcp, tasks.ts ≈4265): no timing in this read.
+      expect(
+        routesOf(relay, taskId),
+        "a registry agent lacking the second cap is never handed the task",
+      ).not.toContain(e.agent.motebitId);
+    });
+  });
+
+  it("[cell 32][3a] the free filter reads the latest listing row only", async () => {
+    const relay = await newRelay();
+    const { p, d, c } = await freeAndPricedMarket(relay);
+    // An older, FREE row for C beside its current priced one.
+    relay.moteDb.db
+      .prepare(
+        "INSERT INTO relay_service_listings (listing_id, motebit_id, capabilities, pricing, updated_at) VALUES (?, ?, ?, ?, 0)",
+      )
+      .run(
+        `old-${crypto.randomUUID()}`,
+        c.agent.motebitId,
+        JSON.stringify([CAP]),
+        JSON.stringify([{ capability: CAP, unit_cost: 0, currency: "USD", per: "task" }]),
+      );
+    const taskId = admitted(await submitSigned(relay, p, p.motebitId));
+    await settle([d.mcp, c.mcp]);
+    await verdict(() => {
+      expect(c.mcp.requests).toEqual([]);
+      expect(handedTo(relay, taskId, p.motebitId)).toEqual([d.agent.motebitId]);
+    });
+  });
 
   it("[cell 20][3a] a registered agent with caps and NO listing is eligible at price 0 (the PR 7 gap, as main prices it): 201, no false 402", async () => {
     const relay = await newRelay();
     const p = await newAgent(relay);
     const e = await worker(relay, { noListing: true });
+    // A priced C beside it (PR 3a cold review): without E counted as a free
+    // member, the request would be unmeetable and refused 402 — so this
+    // cell's "no false 402" can fail.
+    const c = await worker(relay, { unitCost: 0.5 });
     const s = await submit(relay, p.motebitId, p.motebitId);
     expect(s.status).toBe(201);
     expect(await waitFor(() => e.mcp.requests.length > 0)).toBe(true);
     expect(entryOf(relay, s.body.task_id as string)?.price_snapshot).toBeUndefined();
+    expect(c.mcp.requests, "priced C is never forwarded the free request").toEqual([]);
   });
 
   it("[cell 33][3a] no caps: the check is skipped and the task routes as on main (Phase 2 to the path agent)", async () => {
@@ -476,344 +465,342 @@ describe("#923 PR 3a: a free routing request never reaches a priced worker", () 
 });
 
 describe("#923 PR 3a: one reading of the submission (submissionTerms)", () => {
-  knownDefect(
-    "[cell 8][3a] submissionTerms truth table: existing pin, self-path, (a) for B and C, free operator shape",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay); // priced path agent
-      await list(relay, p, { unitCost: 0.5 });
-      const q = await newAgent(relay); // free path agent
-      await list(relay, q, { unitCost: 0 });
-      const w = await newAgent(relay); // a priced P2P worker
-      await list(relay, w, { unitCost: 0.2 });
-      const unknown = `unknown-${crypto.randomUUID()}`;
-      /**
-       * The FULL decision §2/§4.0 assign to the one reading: price, pin,
-       * routing request vs pinned, and the excluded executor. Main's
-       * `SubmissionTerms` carries only the price and `routedTo`; PR 3a adds
-       * the rest. The field names are read in this ONE adapter
-       * (`pin`, `routingRequest`, `excludedExecutor`): PR 3a may rename them
-       * HERE to match its type, and must never edit the expected table.
-       */
-      const decision = (id: string, caller: string | undefined, body: Record<string, unknown>) => {
-        const t = submissionTerms(
-          relay.moteDb,
-          id,
-          caller,
-          { required_capabilities: [CAP], ...body },
-          PLATFORM_FEE_RATE,
-        );
-        if (!t.ok) throw new Error(`arrange: terms refused: ${t.message}`);
-        const r = t as unknown as Record<string, unknown>;
-        return {
-          routedTo: t.routedTo,
-          priced: t.price.grossMicro > 0,
-          pin: (r.pin as string | null | undefined) ?? null,
-          routingRequest: r.routingRequest === true,
-          excludedExecutor: (r.excludedExecutor as string | null | undefined) ?? null,
-        };
-      };
-      const P = p.motebitId;
-      const Q = q.motebitId;
-      const W = w.motebitId;
-      const actual = {
-        "1 existing pin: P2P target_agent": decision(Q, Q, {
-          target_agent: W,
-          payment_proof: { tx_hash: "x" },
-        }),
-        "1 existing pin: explicit target_agent = path agent": decision(P, undefined, {
-          target_agent: P,
-        }),
-        "2 self-path, verified caller = P, priced P": decision(P, P, {}),
-        "2 self-path, master token + submitted_by = P, priced P": decision(P, undefined, {
-          submitted_by: P,
-        }),
-        "3 (a) B: master token, no submitter, priced P": decision(P, undefined, {}),
-        "3 (a) C: label, priced P": decision(P, undefined, { submitted_by: "plan_engine" }),
-        "3 (a) C0: unknown id, priced P": decision(P, undefined, { submitted_by: unknown }),
-        "4 free label": decision(Q, undefined, { submitted_by: "plan_engine" }),
-        "4 free unknown id": decision(Q, undefined, { submitted_by: unknown }),
-        "4 free, no submitter": decision(Q, undefined, {}),
-      };
-      const pinned = (to: string, at: string) => ({
-        routedTo: to,
-        priced: true,
-        pin: at,
-        routingRequest: false,
-        excludedExecutor: null,
-      });
-      const routing = (to: string, excluded: string | null) => ({
-        routedTo: to,
-        priced: false,
-        pin: null,
-        routingRequest: true,
-        excludedExecutor: excluded,
-      });
-      await verdict(() => {
-        expect(actual).toEqual({
-          "1 existing pin: P2P target_agent": pinned(W, W),
-          "1 existing pin: explicit target_agent = path agent": pinned(P, P),
-          "2 self-path, verified caller = P, priced P": routing(P, P),
-          "2 self-path, master token + submitted_by = P, priced P": routing(P, P),
-          "3 (a) B: master token, no submitter, priced P": pinned(P, P),
-          "3 (a) C: label, priced P": pinned(P, P),
-          "3 (a) C0: unknown id, priced P": pinned(P, P),
-          "4 free label": routing(Q, Q),
-          "4 free unknown id": routing(Q, Q),
-          "4 free, no submitter": routing(Q, null),
-        });
-      });
-    },
-  );
-
-  knownDefect(
-    "[cell 2][3a] A1: a self-path submission on its own priced listing is priced 0 and takes no hold",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      await list(relay, p, { unitCost: 0.5 });
-      await worker(relay, { unitCost: 0 });
-      seedBalance(relay, p.motebitId, 5);
-      const taskId = admitted(await submit(relay, p.motebitId, p.motebitId));
-      await verdict(() => {
-        expect(
-          entryOf(relay, taskId)?.price_snapshot,
-          "a routing request holds no price",
-        ).toBeUndefined();
-        expect(allocationsFor(relay, taskId), "and no allocation").toBe(0);
-      });
-    },
-  );
-
-  knownDefect(
-    "[cell 3][3a] B is pinned to P; C is refused at answer and settlement",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      await list(relay, p, { unitCost: 0.5 });
-      const c = await worker(relay, { unitCost: 0.5 });
-      seedBalance(relay, p.motebitId, 5);
-      const s = await submit(relay, p.motebitId, undefined);
-      const taskId = admitted(s);
-      await sleep(300);
-      await verdict(async () => {
-        expect(entryOf(relay, taskId)?.pinned_executor, "(a): pinned to the pricing agent").toBe(
-          p.motebitId,
-        );
-        recordTaskRoute(relay.moteDb.db, taskId, c.agent.motebitId);
-        const status = await postResult(
-          relay,
-          p.motebitId,
-          taskId,
-          await signedReceiptBy(c.agent, taskId, s.prompt),
-        );
-        expect(status).toBeGreaterThanOrEqual(400);
-        expect(settlementPayees(relay, taskId)).not.toContain(c.agent.motebitId);
-      });
-    },
-  );
-
-  knownDefect(
-    "[cell 4][3a] C (x402): a label's x402-paid submission is pinned to the pricing agent",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      await list(relay, p, { unitCost: 1, payTo: "0x00000000000000000000000000000000000000a1" });
-      const extra = { submitted_by: "plan_engine" };
-      const challenge = await relay.app.request(`/agent/${p.motebitId}/task`, {
-        method: "POST",
-        headers: { ...JSON_AUTH, "Idempotency-Key": crypto.randomUUID() },
-        body: JSON.stringify({ prompt: "x402 label", required_capabilities: [CAP], ...extra }),
-      });
-      expect(challenge.status, "arrange: the label's priced submission is challenged").toBe(402);
-      const required = challenge.headers.get("PAYMENT-REQUIRED");
-      expect(required, "arrange: PAYMENT-REQUIRED").not.toBeNull();
-      const paid = await relay.app.request(`/agent/${p.motebitId}/task`, {
-        method: "POST",
-        headers: {
-          ...JSON_AUTH,
-          "Idempotency-Key": crypto.randomUUID(),
-          "PAYMENT-SIGNATURE": signPayment(required!, "0xLabel"),
-        },
-        body: JSON.stringify({ prompt: "x402 label", required_capabilities: [CAP], ...extra }),
-      });
-      expect(paid.status, `arrange: admitted (${await paid.clone().text()})`).toBe(201);
-      const taskId = ((await paid.json()) as { task_id: string }).task_id;
-      await verdict(() => {
-        expect(entryOf(relay, taskId)?.pinned_executor).toBe(p.motebitId);
-      });
-    },
-  );
-
-  knownDefect(
-    "[cell 25][3a] x402 gate: a routing request on a priced self-lister is never charged",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      await list(relay, p, { unitCost: 1, payTo: "0x00000000000000000000000000000000000000a1" });
-      await worker(relay, { unitCost: 0 });
-      const res = await relay.app.request(`/agent/${p.motebitId}/task`, {
-        method: "POST",
-        headers: { ...JSON_AUTH, "Idempotency-Key": crypto.randomUUID() },
-        body: JSON.stringify({
-          prompt: "routing request",
-          submitted_by: p.motebitId,
-          required_capabilities: [CAP],
-        }),
-      });
-      await verdict(() => {
-        expect(res.headers.get("PAYMENT-REQUIRED"), "the gate challenges nothing").toBeNull();
-        expect(res.status).toBe(201);
-        expect(facilitator.settled).toEqual([]);
-      });
-    },
-  );
-
-  knownDefect(
-    "[cell 35][3a] a device-key self-path submission on a priced agent is accepted at price 0",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      await list(relay, p, { unitCost: 0.5 });
-      await worker(relay, { unitCost: 0 });
-      // A paired device on its OWN key (not the identity key the holder records).
-      const dKp = await generateKeypair();
-      const dDevice = `dev-paired-${crypto.randomUUID()}`;
-      relay.moteDb.db
-        .prepare(
-          "INSERT INTO devices (device_id, motebit_id, device_token, public_key, registered_at, device_name) VALUES (?, ?, ?, ?, ?, 'paired')",
-        )
-        .run(dDevice, p.motebitId, crypto.randomUUID(), bytesToHex(dKp.publicKey), Date.now());
-      const s = await submitSigned(
-        relay,
-        p,
-        p.motebitId,
-        {},
-        await signedToken(p, "task:submit", dKp, dDevice),
+  it("[cell 8][3a] submissionTerms truth table: existing pin, self-path, (a) for B and C, free operator shape", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay); // priced path agent
+    await list(relay, p, { unitCost: 0.5 });
+    const q = await newAgent(relay); // free path agent
+    await list(relay, q, { unitCost: 0 });
+    const w = await newAgent(relay); // a priced P2P worker
+    await list(relay, w, { unitCost: 0.2 });
+    const unknown = `unknown-${crypto.randomUUID()}`;
+    /**
+     * The FULL decision §2/§4.0 assign to the one reading: price, pin,
+     * routing request vs pinned, and the excluded executor. Main's
+     * `SubmissionTerms` carries only the price and `routedTo`; PR 3a adds
+     * the rest. The field names are read in this ONE adapter
+     * (`pin`, `routingRequest`, `excludedExecutor`): PR 3a may rename them
+     * HERE to match its type, and must never edit the expected table.
+     */
+    const decision = (id: string, caller: string | undefined, body: Record<string, unknown>) => {
+      const t = submissionTerms(
+        relay.moteDb,
+        id,
+        caller,
+        { required_capabilities: [CAP], ...body },
+        PLATFORM_FEE_RATE,
       );
-      await verdict(() => {
-        expect(s.status, JSON.stringify(s.body)).toBe(201);
-        expect(entryOf(relay, s.body.task_id as string)?.price_snapshot).toBeUndefined();
+      if (!t.ok) throw new Error(`arrange: terms refused: ${t.message}`);
+      const r = t as unknown as Record<string, unknown>;
+      return {
+        routedTo: t.routedTo,
+        priced: t.price.grossMicro > 0,
+        pin: (r.pin as string | null | undefined) ?? null,
+        routingRequest: r.routingRequest === true,
+        excludedExecutor: (r.excludedExecutor as string | null | undefined) ?? null,
+      };
+    };
+    const P = p.motebitId;
+    const Q = q.motebitId;
+    const W = w.motebitId;
+    const actual = {
+      "1 existing pin: P2P target_agent": decision(Q, Q, {
+        target_agent: W,
+        payment_proof: { tx_hash: "x" },
+      }),
+      "1 existing pin: explicit target_agent = path agent": decision(P, undefined, {
+        target_agent: P,
+      }),
+      "2 self-path, verified caller = P, priced P": decision(P, P, {}),
+      "2 self-path, master token + submitted_by = P, priced P": decision(P, undefined, {
+        submitted_by: P,
+      }),
+      "3 (a) B: master token, no submitter, priced P": decision(P, undefined, {}),
+      "3 (a) C: label, priced P": decision(P, undefined, { submitted_by: "plan_engine" }),
+      "3 (a) C0: unknown id, priced P": decision(P, undefined, { submitted_by: unknown }),
+      "4 free label": decision(Q, undefined, { submitted_by: "plan_engine" }),
+      "4 free unknown id": decision(Q, undefined, { submitted_by: unknown }),
+      "4 free, no submitter": decision(Q, undefined, {}),
+    };
+    const pinned = (to: string, at: string) => ({
+      routedTo: to,
+      priced: true,
+      pin: at,
+      routingRequest: false,
+      excludedExecutor: null,
+    });
+    const routing = (to: string, excluded: string | null) => ({
+      routedTo: to,
+      priced: false,
+      pin: null,
+      routingRequest: true,
+      excludedExecutor: excluded,
+    });
+    await verdict(() => {
+      expect(actual).toEqual({
+        "1 existing pin: P2P target_agent": pinned(W, W),
+        "1 existing pin: explicit target_agent = path agent": pinned(P, P),
+        "2 self-path, verified caller = P, priced P": routing(P, P),
+        "2 self-path, master token + submitted_by = P, priced P": routing(P, P),
+        "3 (a) B: master token, no submitter, priced P": pinned(P, P),
+        "3 (a) C: label, priced P": pinned(P, P),
+        "3 (a) C0: unknown id, priced P": pinned(P, P),
+        "4 free label": routing(Q, Q),
+        "4 free unknown id": routing(Q, Q),
+        "4 free, no submitter": routing(Q, null),
       });
-    },
-  );
+    });
+  });
+
+  it("[cell 2][3a] A1: a self-path submission on its own priced listing is priced 0 and takes no hold", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await list(relay, p, { unitCost: 0.5 });
+    await worker(relay, { unitCost: 0 });
+    seedBalance(relay, p.motebitId, 5);
+    const taskId = admitted(await submit(relay, p.motebitId, p.motebitId));
+    await verdict(() => {
+      expect(
+        entryOf(relay, taskId)?.price_snapshot,
+        "a routing request holds no price",
+      ).toBeUndefined();
+      expect(allocationsFor(relay, taskId), "and no allocation").toBe(0);
+    });
+  });
+
+  it("[cell 3][3a] B is pinned to P; C is refused at answer and settlement", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await list(relay, p, { unitCost: 0.5 });
+    const c = await worker(relay, { unitCost: 0.5 });
+    seedBalance(relay, p.motebitId, 5);
+    const s = await submit(relay, p.motebitId, undefined);
+    const taskId = admitted(s);
+    await sleep(300);
+    await verdict(async () => {
+      expect(entryOf(relay, taskId)?.pinned_executor, "(a): pinned to the pricing agent").toBe(
+        p.motebitId,
+      );
+      recordTaskRoute(relay.moteDb.db, taskId, c.agent.motebitId);
+      const status = await postResult(
+        relay,
+        p.motebitId,
+        taskId,
+        await signedReceiptBy(c.agent, taskId, s.prompt),
+      );
+      expect(status).toBeGreaterThanOrEqual(400);
+      expect(settlementPayees(relay, taskId)).not.toContain(c.agent.motebitId);
+    });
+  });
+
+  it("[cell 4][3a] C (x402): a label's x402-paid submission is pinned to the pricing agent", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await list(relay, p, { unitCost: 1, payTo: "0x00000000000000000000000000000000000000a1" });
+    const extra = { submitted_by: "plan_engine" };
+    const challenge = await relay.app.request(`/agent/${p.motebitId}/task`, {
+      method: "POST",
+      headers: { ...JSON_AUTH, "Idempotency-Key": crypto.randomUUID() },
+      body: JSON.stringify({ prompt: "x402 label", required_capabilities: [CAP], ...extra }),
+    });
+    expect(challenge.status, "arrange: the label's priced submission is challenged").toBe(402);
+    const required = challenge.headers.get("PAYMENT-REQUIRED");
+    expect(required, "arrange: PAYMENT-REQUIRED").not.toBeNull();
+    const paid = await relay.app.request(`/agent/${p.motebitId}/task`, {
+      method: "POST",
+      headers: {
+        ...JSON_AUTH,
+        "Idempotency-Key": crypto.randomUUID(),
+        "PAYMENT-SIGNATURE": signPayment(required!, "0xLabel"),
+      },
+      body: JSON.stringify({ prompt: "x402 label", required_capabilities: [CAP], ...extra }),
+    });
+    expect(paid.status, `arrange: admitted (${await paid.clone().text()})`).toBe(201);
+    const taskId = ((await paid.json()) as { task_id: string }).task_id;
+    await verdict(() => {
+      expect(entryOf(relay, taskId)?.pinned_executor).toBe(p.motebitId);
+    });
+  });
+
+  it("[cell 25][3a] x402 gate: a routing request on a priced self-lister is never charged", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await list(relay, p, { unitCost: 1, payTo: "0x00000000000000000000000000000000000000a1" });
+    await worker(relay, { unitCost: 0 });
+    const res = await relay.app.request(`/agent/${p.motebitId}/task`, {
+      method: "POST",
+      headers: { ...JSON_AUTH, "Idempotency-Key": crypto.randomUUID() },
+      body: JSON.stringify({
+        prompt: "routing request",
+        submitted_by: p.motebitId,
+        required_capabilities: [CAP],
+      }),
+    });
+    await verdict(() => {
+      expect(res.headers.get("PAYMENT-REQUIRED"), "the gate challenges nothing").toBeNull();
+      expect(res.status).toBe(201);
+      expect(facilitator.settled).toEqual([]);
+    });
+  });
+
+  it("[cell 35][3a] a device-key self-path submission on a priced agent is accepted at price 0", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await list(relay, p, { unitCost: 0.5 });
+    await worker(relay, { unitCost: 0 });
+    // A paired device on its OWN key (not the identity key the holder records).
+    const dKp = await generateKeypair();
+    const dDevice = `dev-paired-${crypto.randomUUID()}`;
+    relay.moteDb.db
+      .prepare(
+        "INSERT INTO devices (device_id, motebit_id, device_token, public_key, registered_at, device_name) VALUES (?, ?, ?, ?, ?, 'paired')",
+      )
+      .run(dDevice, p.motebitId, crypto.randomUUID(), bytesToHex(dKp.publicKey), Date.now());
+    const s = await submitSigned(
+      relay,
+      p,
+      p.motebitId,
+      {},
+      await signedToken(p, "task:submit", dKp, dDevice),
+    );
+    await verdict(() => {
+      expect(s.status, JSON.stringify(s.body)).toBe(201);
+      expect(entryOf(relay, s.body.task_id as string)?.price_snapshot).toBeUndefined();
+    });
+  });
 });
 
 describe("#923 PR 3a: refusals before admission", () => {
-  knownDefect(
-    "[cell 9][3a] unmeetable, not exempt: 402 TASK_P2P_PROOF_REQUIRED before admission through both runtime adapters, P2P remedy first",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      const c = await worker(relay, { unitCost: 0.5 });
-      trust(relay, [p.motebitId], c.agent.motebitId);
-      // The plan-step adapter's body and the relay-delegation adapter's body.
-      const planStep = await submitSigned(relay, p, p.motebitId, {
-        step_id: "step-1",
-        routing_strategy: "balanced",
-      });
-      const delegation = await submitSigned(relay, p, p.motebitId, {
-        invocation_origin: "ai-loop",
-      });
-      await sleep(300);
-      await verdict(() => {
-        for (const s of [planStep, delegation]) {
-          expect(s.status).toBe(402);
-          expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
-          // §4.1: the P2P remedy first, then (a self-path request with no
-          // target) "name target_agent = your own id". The self-pin remedy is
-          // read in its own shape — `target_agent` bound (= or :) to the
-          // submitter's OWN id — after the P2P remedy. The generic Arc 3.5
-          // text already says "P2P" and "target_agent", and an id that merely
-          // appears later (a URL, a request id, "submitter <id>") is not the
-          // remedy, so no looser reading proves it.
-          const msg = String(s.body.message ?? s.body.error);
-          const p2pAt = msg.indexOf("P2P");
-          expect(p2pAt, `the P2P remedy is named: ${msg}`).toBeGreaterThanOrEqual(0);
-          // Boundary-anchored on both sides: `target_agent` is not a suffix of
-          // another name, and the id is the WHOLE id, not a prefix or suffix of
-          // one. KNOWN LIMIT: a regex cannot tell a negated remedy ("Do not set
-          // target_agent=<id>") from the remedy itself, so PR 3a's reviewer
-          // must read the actual refusal text, not trust this cell alone.
-          const selfPin = new RegExp(
-            `(?<![\\w-])target_agent[\\s"'\`]*[=:][\\s"'\`]*(?:your own id[\\s(:"'\`]*)?${escapeRe(p.motebitId)}(?![\\w-])`,
-          );
-          expect(
-            msg.slice(p2pAt).search(selfPin),
-            `after the P2P remedy, the self-pin remedy binds target_agent to the submitter's own id: ${msg}`,
-          ).toBeGreaterThanOrEqual(0);
-          expect(queuedByPrompt(relay, s.prompt), "refused before admission").toBe(0);
-        }
-        expect(c.mcp.requests).toEqual([]);
-      });
-    },
-  );
+  it("[cell 9][3a] unmeetable, not exempt: 402 TASK_P2P_PROOF_REQUIRED before admission through both runtime adapters, P2P remedy first", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const c = await worker(relay, { unitCost: 0.5 });
+    trust(relay, [p.motebitId], c.agent.motebitId);
+    // The plan-step adapter's body and the relay-delegation adapter's body.
+    const planStep = await submitSigned(relay, p, p.motebitId, {
+      step_id: "step-1",
+      routing_strategy: "balanced",
+    });
+    const delegation = await submitSigned(relay, p, p.motebitId, {
+      invocation_origin: "ai-loop",
+    });
+    await sleep(300);
+    await verdict(() => {
+      for (const s of [planStep, delegation]) {
+        expect(s.status).toBe(402);
+        expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+        // §4.1: the P2P remedy first, then (a self-path request with no
+        // target) "name target_agent = your own id". The self-pin remedy is
+        // read in its own shape — `target_agent` bound (= or :) to the
+        // submitter's OWN id — after the P2P remedy. The generic Arc 3.5
+        // text already says "P2P" and "target_agent", and an id that merely
+        // appears later (a URL, a request id, "submitter <id>") is not the
+        // remedy, so no looser reading proves it.
+        const msg = String(s.body.message ?? s.body.error);
+        const p2pAt = msg.indexOf("P2P");
+        expect(p2pAt, `the P2P remedy is named: ${msg}`).toBeGreaterThanOrEqual(0);
+        // Boundary-anchored on both sides: `target_agent` is not a suffix of
+        // another name, and the id is the WHOLE id, not a prefix or suffix of
+        // one. KNOWN LIMIT: a regex cannot tell a negated remedy ("Do not set
+        // target_agent=<id>") from the remedy itself, so PR 3a's reviewer
+        // must read the actual refusal text, not trust this cell alone.
+        const selfPin = new RegExp(
+          `(?<![\\w-])target_agent[\\s"'\`]*[=:][\\s"'\`]*(?:your own id[\\s(:"'\`]*)?${escapeRe(p.motebitId)}(?![\\w-])`,
+        );
+        expect(
+          msg.slice(p2pAt).search(selfPin),
+          `after the P2P remedy, the self-pin remedy binds target_agent to the submitter's own id: ${msg}`,
+        ).toBeGreaterThanOrEqual(0);
+        expect(queuedByPrompt(relay, s.prompt), "refused before admission").toBe(0);
+      }
+      expect(c.mcp.requests).toEqual([]);
+    });
+  });
 
-  knownDefect(
-    "[cell 23][3a] discovery error with no free local worker: 503 TASK_ROUTING_UNAVAILABLE before admission",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      await worker(relay, { unitCost: 0.5 });
-      discoveryFault.on = true;
-      const s = await submit(relay, p.motebitId, p.motebitId);
-      await verdict(() => {
-        expect(s.status).toBe(503);
-        expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
-        expect(queuedByPrompt(relay, s.prompt)).toBe(0);
-      });
-    },
-  );
+  // Founder decision 2026-12-19 supersedes Q14: the design's expectation here
+  // was "503 before admission". A relay with an active federation peer does
+  // not know there is no free worker anywhere, so it admits the routing
+  // request at price 0 (as main does) and routing offers it only to a free
+  // worker, or, as in 1.5 until 1.8, to the path agent's own connected device
+  // (the Phase 2 broadcast; on a self-path request that is the requester's
+  // own), or to nobody; it never reaches a priced one and holds nothing.
+  it("[cell 23][3a] discovery error, an active peer, no free local worker: 201 at price 0, no hold, nothing forwarded to a priced worker (founder decision 2026-12-19 supersedes Q14)", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const c = await worker(relay, { unitCost: 0.5 });
+    // One ACTIVE peer (never contacted: the fault rejects discovery itself).
+    relay.moteDb.db
+      .prepare(
+        `INSERT INTO relay_peers (peer_relay_id, public_key, endpoint_url, display_name, state, missed_heartbeats, agent_count, trust_score, peered_at, last_heartbeat_at)
+         VALUES (?, ?, 'http://127.0.0.1:1', 'cell23', 'active', 0, 0, 0.5, ?, ?)`,
+      )
+      .run(
+        `cell23-${crypto.randomUUID()}`,
+        bytesToHex((await generateKeypair()).publicKey),
+        Date.now(),
+        Date.now(),
+      );
+    discoveryFault.on = true;
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    await sleep(300);
+    await verdict(() => {
+      expect(s.status, JSON.stringify(s.body)).toBe(201);
+      const taskId = s.body.task_id as string;
+      expect(entryOf(relay, taskId)?.price_snapshot, "priced 0").toBeUndefined();
+      expect(allocationsFor(relay, taskId), "no hold").toBe(0);
+      expect(c.mcp.requests, "the priced worker is never handed it").toEqual([]);
+    });
+  });
 
-  knownDefect(
-    "[cell 34][3a, 3b] exemption (3a): a self-lister with only priced others is admitted at 0 and runs on itself",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      await list(relay, p, { unitCost: 0 });
-      const pSock = fakeSocket(relay, p.motebitId);
-      const c = await worker(relay, { unitCost: 0.5 });
-      trust(relay, [p.motebitId], c.agent.motebitId);
-      const taskId = admitted(await submit(relay, p.motebitId, p.motebitId));
-      await settle([c.mcp]);
-      await verdict(() => {
-        expect(c.mcp.requests).toEqual([]);
-        expect(taskRequestsIn(pSock.frames)).toContain(taskId);
-      });
-    },
-  );
+  it("[cell 34][3a, 3b] exemption (3a): a self-lister with only priced others is admitted at 0 and runs on itself", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await list(relay, p, { unitCost: 0 });
+    const pSock = fakeSocket(relay, p.motebitId);
+    const c = await worker(relay, { unitCost: 0.5 });
+    trust(relay, [p.motebitId], c.agent.motebitId);
+    const taskId = admitted(await submit(relay, p.motebitId, p.motebitId));
+    await settle([c.mcp]);
+    await verdict(() => {
+      expect(c.mcp.requests).toEqual([]);
+      expect(taskRequestsIn(pSock.frames)).toContain(taskId);
+    });
+  });
 
-  knownDefect(
-    "[cell 42][3a] federated unknown pricing (null, and no pricing key) is not free: never forwarded; counted for the 402",
-    async (verdict) => {
-      let yId = "";
-      const { relayA, relayB } = await peeredPair((url, json) => {
-        if (!url.includes("/federation/v1/discover")) return json;
-        const agents = (json.agents as Array<Record<string, unknown>>).map((a) => {
-          if (a.motebit_id !== yId) return a;
-          const { pricing: _drop, ...rest } = a;
-          return rest;
-        });
-        return { ...json, agents };
+  // The admission half of this cell changed with the founder decision of
+  // 2026-12-19 (supersedes Q14): its expectation was "counted for the 402".
+  // With an active peer the relay admits the routing request at 0; the
+  // unknown-priced remotes are still never forwarded it, and it holds nothing.
+  it("[cell 42][3a] federated unknown pricing (null, and no pricing key) is not free: never forwarded; with an active peer the request is admitted at 0, holding nothing (founder decision 2026-12-19 supersedes Q14)", async () => {
+    let yId = "";
+    const { relayA, relayB } = await peeredPair((url, json) => {
+      if (!url.includes("/federation/v1/discover")) return json;
+      const agents = (json.agents as Array<Record<string, unknown>>).map((a) => {
+        if (a.motebit_id !== yId) return a;
+        const { pricing: _drop, ...rest } = a;
+        return rest;
       });
-      const p = await newAgent(relayA);
-      const x = await newAgent(relayB);
-      await list(relayB, x, { endpoint: "http://127.0.0.1:1/mcp", noListing: true }); // peer emits pricing: null
-      const y = await newAgent(relayB);
-      yId = y.motebitId;
-      await list(relayB, y, { endpoint: "http://127.0.0.1:1/mcp", unitCost: 0 }); // pricing key removed in flight
-      const xSock = fakeSocket(relayB, x.motebitId);
-      const ySock = fakeSocket(relayB, y.motebitId);
-      const s = await submit(relayA, p.motebitId, p.motebitId);
-      await sleep(500);
-      await verdict(() => {
-        expect(taskRequestsIn(xSock.frames), "pricing: null is not free").toEqual([]);
-        expect(taskRequestsIn(ySock.frames), "absent pricing is not free").toEqual([]);
-        expect(s.status, "no free worker, unknown-priced others: 402 before admission").toBe(402);
-        expect(queuedByPrompt(relayA, s.prompt)).toBe(0);
-      });
-    },
-  );
+      return { ...json, agents };
+    });
+    const p = await newAgent(relayA);
+    const x = await newAgent(relayB);
+    await list(relayB, x, { endpoint: "http://127.0.0.1:1/mcp", noListing: true }); // peer emits pricing: null
+    const y = await newAgent(relayB);
+    yId = y.motebitId;
+    await list(relayB, y, { endpoint: "http://127.0.0.1:1/mcp", unitCost: 0 }); // pricing key removed in flight
+    const xSock = fakeSocket(relayB, x.motebitId);
+    const ySock = fakeSocket(relayB, y.motebitId);
+    const s = await submit(relayA, p.motebitId, p.motebitId);
+    await sleep(500);
+    await verdict(() => {
+      expect(taskRequestsIn(xSock.frames), "pricing: null is not free").toEqual([]);
+      expect(taskRequestsIn(ySock.frames), "absent pricing is not free").toEqual([]);
+      expect(s.status, "an active peer: admitted at 0").toBe(201);
+      const taskId = s.body.task_id as string;
+      expect(entryOf(relayA, taskId)?.price_snapshot, "priced 0").toBeUndefined();
+      expect(allocationsFor(relayA, taskId), "no hold").toBe(0);
+    });
+  });
 
   it("[cell 42][3a] sibling: a remote with pricing [] and the cap unlisted is an unpriced agent, free — forwarded", async () => {
     const { relayA, relayB } = await peeredPair();
@@ -913,38 +900,32 @@ describe("#923 PR 3a/3b: unknown id and label planner", () => {
   // free D present it already ranks D first (measured). The defect shows
   // where no free worker exists: main hands priced C the task for free
   // (shape C1 "behaves as A0"); 3a refuses it before admission.
-  knownDefect(
-    "[cell 28][3a, 3b] an unknown-id submitter counts as a label (3a): a routing request, never pinned; with only priced C, 402 and C never runs it",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      const c = await worker(relay, { unitCost: 0.5 });
-      const s = await submit(relay, p.motebitId, `unknown-${crypto.randomUUID()}`);
-      await settle([c.mcp]);
-      await verdict(() => {
-        expect(c.mcp.requests).toEqual([]);
-        // As an identity it would pin the free path agent and admit (201).
-        expect(s.status, JSON.stringify(s.body)).toBe(402);
-        expect(queuedByPrompt(relay, s.prompt)).toBe(0);
-      });
-    },
-  );
+  it("[cell 28][3a, 3b] an unknown-id submitter counts as a label (3a): a routing request, never pinned; with only priced C, 402 and C never runs it", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const c = await worker(relay, { unitCost: 0.5 });
+    const s = await submit(relay, p.motebitId, `unknown-${crypto.randomUUID()}`);
+    await settle([c.mcp]);
+    await verdict(() => {
+      expect(c.mcp.requests).toEqual([]);
+      // As an identity it would pin the free path agent and admit (201).
+      expect(s.status, JSON.stringify(s.body)).toBe(402);
+      expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+    });
+  });
 
-  knownDefect(
-    "[cell 18][3a, 3b] label planner (3a): a free plan_engine step with only priced C is refused 402, never run by C",
-    async (verdict) => {
-      const relay = await newRelay();
-      const p = await newAgent(relay);
-      const c = await worker(relay, { unitCost: 0.5 });
-      const s = await submit(relay, p.motebitId, "plan_engine");
-      await settle([c.mcp]);
-      await verdict(() => {
-        expect(c.mcp.requests).toEqual([]);
-        expect(s.status, JSON.stringify(s.body)).toBe(402);
-        expect(queuedByPrompt(relay, s.prompt)).toBe(0);
-      });
-    },
-  );
+  it("[cell 18][3a, 3b] label planner (3a): a free plan_engine step with only priced C is refused 402, never run by C", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const c = await worker(relay, { unitCost: 0.5 });
+    const s = await submit(relay, p.motebitId, "plan_engine");
+    await settle([c.mcp]);
+    await verdict(() => {
+      expect(c.mcp.requests).toEqual([]);
+      expect(s.status, JSON.stringify(s.body)).toBe(402);
+      expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+    });
+  });
 
   knownDefect(
     "[cell 18][3a, 3b] label planner (3b): the path agent a label excludes is never broadcast its own step",

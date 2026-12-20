@@ -119,24 +119,31 @@ describe("#459 — settlement-amplification relay fixes", () => {
   it("a task with no snapshot and no allocation settles at gross 0 — never at the executing agent's listing price", async () => {
     const workerKp = await generateKeypair();
     const worker = await createAgent(relay, bytesToHex(workerKp.publicKey));
-    // Register with a NON-zero listing — the incident's invented gross came
-    // from exactly this listing being consulted at receipt time.
+    // The worker's listing is NON-zero when the receipt arrives — the
+    // incident's invented gross came from exactly this listing being
+    // consulted at receipt time. Since delegation-v1 1.6 (#923 PR 3a) a free
+    // routing request is handed only to a worker free at admission, so the
+    // worker is free when the task is routed to it and priced by the time it
+    // answers (the listing moved mid-flight): the executing agent's CURRENT
+    // listing is priced, the task's snapshot is not.
+    const listWorker = (unitCost: number) =>
+      relay.app.request(`/api/v1/agents/${worker.motebitId}/listing`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({
+          capabilities: ["web_search", "read_url"],
+          pricing: [
+            { capability: "web_search", unit_cost: unitCost, currency: "USD", per: "task" },
+            { capability: "read_url", unit_cost: unitCost, currency: "USD", per: "task" },
+          ],
+          sla: { max_latency_ms: 5000, availability_guarantee: 0.99 },
+          description: "459 pricing-honesty worker",
+        }),
+      });
     await registerAgentWithEndpoint(relay, worker.motebitId, "http://localhost:9999/mcp", [
       "web_search",
     ]);
-    await relay.app.request(`/api/v1/agents/${worker.motebitId}/listing`, {
-      method: "POST",
-      headers: JSON_AUTH,
-      body: JSON.stringify({
-        capabilities: ["web_search", "read_url"],
-        pricing: [
-          { capability: "web_search", unit_cost: 0.003, currency: "USD", per: "task" },
-          { capability: "read_url", unit_cost: 0.003, currency: "USD", per: "task" },
-        ],
-        sla: { max_latency_ms: 5000, availability_guarantee: 0.99 },
-        description: "459 pricing-honesty worker",
-      }),
-    });
+    await listWorker(0);
 
     // Self-delegation (Arc 3 carve-out) at ZERO submission cost: pricingAgent
     // is the URL agent whose listing IS priced — but submit as a free task by
@@ -161,6 +168,8 @@ describe("#459 — settlement-amplification relay fixes", () => {
     });
     expect(submit.status, await submit.clone().text()).toBe(201);
     const { task_id: taskId } = (await submit.json()) as { task_id: string };
+    // The listing moves to a priced one before the receipt (see above).
+    expect((await listWorker(0.003)).status).toBeLessThan(300);
 
     // The LISTED worker signs and delivers the receipt (the incident shape:
     // the executing agent's listing was then used to invent gross=6316).

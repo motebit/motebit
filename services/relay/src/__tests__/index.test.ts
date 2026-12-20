@@ -1303,26 +1303,16 @@ describe("Sync Relay — agent protocol", () => {
       { ws: serviceWs as never, deviceId: serviceDeviceId, capabilities: ["web_search"] },
     ]);
 
-    // Price the TARGET motebit too: `price_snapshot` (and therefore the
-    // submission-time allocation hold) derives from the target's listing.
-    // Without it the task is unfunded and settlement skips fail-closed.
-    await relay.app.request(`/api/v1/agents/${MOTEBIT_ID}/listing`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...AUTH_HEADER },
-      body: JSON.stringify({
-        capabilities: ["web_search"],
-        pricing: [{ capability: "web_search", unit_cost: 1.0, currency: "USD", per: "task" }],
-      }),
-    });
-
-    // Fund the delegator's virtual account — stands in for the x402
-    // payment leg the test harness can't perform. Settlement credits are
-    // funded by the allocation hold this deposit backs; an unfunded task is
-    // (correctly) skipped fail-closed by the settlement funding claim.
-    seedBalance(relay, MOTEBIT_ID, 5.0);
+    // An operator submission (master token, no submitter) to the PRICED
+    // service agent's path: since delegation-v1 1.6 it is pinned to that
+    // agent at its own price (#923 PR 3a, (a)) — the operator can no longer
+    // have one agent's listing price a task another agent executes and is
+    // paid for. The delegator (no submitter ⇒ the path agent) is funded —
+    // stands in for the x402 payment leg the harness can't perform.
+    seedBalance(relay, serviceMotebitId, 5.0);
 
     // Submit task — x402 handles payment at HTTP layer, no max_budget needed
-    const submitRes = await relay.app.request(`/agent/${MOTEBIT_ID}/task`, {
+    const submitRes = await relay.app.request(`/agent/${serviceMotebitId}/task`, {
       method: "POST",
       headers: jsonAuthWithIdempotency(),
       body: JSON.stringify({
@@ -1350,7 +1340,7 @@ describe("Sync Relay — agent protocol", () => {
     };
     const receipt = await signExecutionReceipt(unsigned, serviceKeypair.privateKey);
 
-    const resultRes = await relay.app.request(`/agent/${MOTEBIT_ID}/task/${task_id}/result`, {
+    const resultRes = await relay.app.request(`/agent/${serviceMotebitId}/task/${task_id}/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...AUTH_HEADER },
       body: JSON.stringify(receipt),
@@ -1358,7 +1348,7 @@ describe("Sync Relay — agent protocol", () => {
     expect(resultRes.status).toBe(200);
 
     // Verify settlement via /settlements endpoint
-    const settleRes = await relay.app.request(`/agent/${MOTEBIT_ID}/settlements`, {
+    const settleRes = await relay.app.request(`/agent/${serviceMotebitId}/settlements`, {
       method: "GET",
       headers: AUTH_HEADER,
     });
@@ -1518,24 +1508,14 @@ describe("Sync Relay — agent protocol", () => {
       { ws: serviceWs as never, deviceId: refDeviceId, capabilities: ["web_search"] },
     ]);
 
-    // Price the TARGET motebit too: `price_snapshot` (and therefore the
-    // submission-time allocation hold) derives from the target's listing.
-    // Without it the task is unfunded and settlement skips fail-closed.
-    await relay.app.request(`/api/v1/agents/${MOTEBIT_ID}/listing`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...AUTH_HEADER },
-      body: JSON.stringify({
-        capabilities: ["web_search"],
-        pricing: [{ capability: "web_search", unit_cost: 1.0, currency: "USD", per: "task" }],
-      }),
-    });
-
-    // Fund the delegator — the refund path below must return this hold in
-    // full (unfunded tasks skip settlement entirely, fail-closed).
-    seedBalance(relay, MOTEBIT_ID, 5.0);
+    // An operator submission to the PRICED service agent's path is pinned to
+    // it at its own price (delegation-v1 1.6, #923 PR 3a (a)); the delegator
+    // (no submitter ⇒ the path agent) is funded — the refund path below must
+    // return this hold in full (unfunded tasks skip settlement, fail-closed).
+    seedBalance(relay, serviceMotebitId, 5.0);
 
     // Submit task
-    const submitRes = await relay.app.request(`/agent/${MOTEBIT_ID}/task`, {
+    const submitRes = await relay.app.request(`/agent/${serviceMotebitId}/task`, {
       method: "POST",
       headers: jsonAuthWithIdempotency(),
       body: JSON.stringify({
@@ -1562,14 +1542,14 @@ describe("Sync Relay — agent protocol", () => {
     };
     const receipt = await signExecutionReceipt(unsigned, serviceKeypair.privateKey);
 
-    await relay.app.request(`/agent/${MOTEBIT_ID}/task/${task_id}/result`, {
+    await relay.app.request(`/agent/${serviceMotebitId}/task/${task_id}/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...AUTH_HEADER },
       body: JSON.stringify(receipt),
     });
 
     // Verify refund via /settlements endpoint
-    const settleRes = await relay.app.request(`/agent/${MOTEBIT_ID}/settlements`, {
+    const settleRes = await relay.app.request(`/agent/${serviceMotebitId}/settlements`, {
       method: "GET",
       headers: AUTH_HEADER,
     });
@@ -1586,7 +1566,7 @@ describe("Sync Relay — agent protocol", () => {
 
     // The settlement RECORD carries zeros; the refund MONEY is the full
     // hold returned to the delegator's virtual account.
-    const balanceRes = await relay.app.request(`/api/v1/agents/${MOTEBIT_ID}/balance`, {
+    const balanceRes = await relay.app.request(`/api/v1/agents/${serviceMotebitId}/balance`, {
       headers: AUTH_HEADER,
     });
     const balanceBody = (await balanceRes.json()) as { balance: number };
@@ -2978,9 +2958,14 @@ describe("Sync Relay — relay-custody fee split honors the injected platformFee
     relay.connections.set(workerId, [
       { ws: workerWs as never, deviceId: workerDeviceId, capabilities: ["web_search"] },
     ]);
-    seedBalance(relay, DELEGATOR, 5.0);
+    // An operator submission (no submitter) to the PRICED worker's own path:
+    // since delegation-v1 1.6 the price-setting agent is the executor and
+    // payee (#923 PR 3a (a)). The delegator (no submitter ⇒ the path agent)
+    // is funded. Before 1.6 this test posted to DELEGATOR's path and let the
+    // ranked worker be paid at DELEGATOR's price — the defect #923 closes.
+    seedBalance(relay, workerId, 5.0);
 
-    const submitRes = await relay.app.request(`/agent/${DELEGATOR}/task`, {
+    const submitRes = await relay.app.request(`/agent/${workerId}/task`, {
       method: "POST",
       headers: jsonAuthWithIdempotency(),
       body: JSON.stringify({ prompt: "q", required_capabilities: ["web_search"] }),
@@ -3005,14 +2990,14 @@ describe("Sync Relay — relay-custody fee split honors the injected platformFee
       },
       kp.privateKey,
     );
-    const resultRes = await relay.app.request(`/agent/${DELEGATOR}/task/${task_id}/result`, {
+    const resultRes = await relay.app.request(`/agent/${workerId}/task/${task_id}/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...AUTH_HEADER },
       body: JSON.stringify(receipt),
     });
     expect(resultRes.status).toBe(200);
 
-    const settleRes = await relay.app.request(`/agent/${DELEGATOR}/settlements`, {
+    const settleRes = await relay.app.request(`/agent/${workerId}/settlements`, {
       headers: AUTH_HEADER,
     });
     const body = (await settleRes.json()) as {

@@ -34,6 +34,17 @@ Or use the full automated script:
 ./scripts/deploy-money-loop.sh
 ```
 
+### Drain before deploy (#923 straddle gate)
+
+The `Deploy Sync Relay` workflow (`.github/workflows/deploy-sync.yml`, `deploy` job) runs `services/relay/scripts/straddle-drain.sh` before "Deploy to Fly.io". It runs the census of the RUNNING release over SSH (`flyctl ssh console -a motebit-sync -C "node /app/dist/scripts/straddle-census.js"`), which counts queue entries that are unpinned, priced, relay-custody, not `expired_unclaimed` and unsettled. Such an entry keeps the pre-#923 semantics, and the drain makes sure none is queued when the new semantics start.
+
+- **Clear** (`blocking_count: 0`): the deploy proceeds.
+- **Draining:** the census is re-run every 60 s for up to 15 minutes (task TTL 10 min + one 60 s cleanup tick + margin).
+- **Stuck:** entries still counted after 15 minutes are listed by `task_id` and state (`claimed-renewing`, `claimed-undetermined`, `answered-unsettled`, `pending`) and the job fails. Re-run later, or resolve them through the existing paths (let the claim settle; `POST /api/v1/admin/allocations/:id/resolve-blocked`; review the undetermined allocation).
+- **Fail closed:** an SSH, census or JSON failure fails the step. The census itself refuses (and prints no count) on a wrong database path, a missing table or an unparseable row.
+- **Override:** run the workflow by hand (`workflow_dispatch`) with `skip_straddle_drain: true` and a non-blank `skip_straddle_drain_reason`. The reason and a census snapshot are recorded in the step summary. Skipping is safe for holds; the cost is that the counted entries settle with the pre-#923 attribution. The override is refused on a push and without a reason.
+- **After the deploy:** the new relay logs `straddle.unpinned_priced_entry_present` at boot with the ids of any such entry still queued (the residual: admitted between the last census and the machine swap, or by a deploy that bypassed the workflow). Read-only; it never blocks boot. A hand-run `fly deploy` (above) skips the drain: run the census yourself first.
+
 ### Environment Variables
 
 Set via `fly secrets set -a motebit-sync KEY=VALUE`.

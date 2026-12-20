@@ -134,6 +134,43 @@ export function takeStraddleCensus(db: DatabaseDriver, dbPath: string): Straddle
   };
 }
 
+/**
+ * The boot alarm (#923 PR 3a, design §4.6). At startup the relay names every
+ * queue entry the census predicate counts — an unpinned priced entry admitted
+ * under the previous release that the deploy's drain did not see out (the
+ * drain residual, or a deploy that bypassed the workflow): warn
+ * `straddle.unpinned_priced_entry_present` with the ids and states. Such an
+ * entry keeps main's semantics (no PR 3a door reads it differently), so the
+ * alarm is visibility only: it READS (the census's own reading, over the
+ * relay's open handle), never writes, and never refuses boot — a census that
+ * cannot complete is logged (`straddle.boot_census_failed`) and boot goes on.
+ */
+export function straddleBootAlarm(
+  db: DatabaseDriver,
+  log: {
+    warn(msg: string, data?: Record<string, unknown>): void;
+    error(msg: string, data?: Record<string, unknown>): void;
+  },
+): StraddleCensus | null {
+  let census: StraddleCensus;
+  try {
+    census = takeStraddleCensus(db, "relay database (boot)");
+  } catch (err: unknown) {
+    log.error("straddle.boot_census_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+  if (census.blocking_count > 0) {
+    log.warn("straddle.unpinned_priced_entry_present", {
+      count: census.blocking_count,
+      task_ids: census.blocking.map((b) => b.task_id),
+      entries: census.blocking,
+    });
+  }
+  return census;
+}
+
 export interface StraddleCensusIo {
   env: { MOTEBIT_DB_PATH?: string };
   /** Opens the database read-only; the file must exist (scripts/straddle-census-open.ts). */

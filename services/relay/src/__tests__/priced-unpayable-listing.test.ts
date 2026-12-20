@@ -134,6 +134,8 @@ async function submitSelfTask(r: SyncRelay, motebitId: string): Promise<Response
       prompt: "search",
       required_capabilities: ["web_search"],
       submitted_by: motebitId,
+      // delegation-v1 1.6 §9: a self-delegation names itself (#923 PR 3a).
+      target_agent: motebitId,
     }),
   });
 }

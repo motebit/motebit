@@ -144,6 +144,10 @@ async function submitTask(
     body: JSON.stringify({
       prompt: "Do something",
       submitted_by: workerId,
+      // delegation-v1 1.6 §9: a self-delegation names itself as
+      // `target_agent`; without it a self-path submission is a priced-0
+      // capability-routing request (#923 PR 3a).
+      target_agent: workerId,
       required_capabilities: [cap],
     }),
   });
