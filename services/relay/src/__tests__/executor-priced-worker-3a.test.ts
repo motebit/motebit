@@ -13,6 +13,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import type { Server, ServerResponse } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import {
+  bytesToHex,
+  generateKeypair,
+  // eslint-disable-next-line no-restricted-imports -- tests need direct keypair generation
+} from "@motebit/encryption";
 import { PLATFORM_FEE_RATE } from "@motebit/protocol";
 import { getListingUnitCost, submissionTerms } from "../tasks.js";
 import { localFreeFor, peerFreeFor } from "../free-for.js";
@@ -350,5 +358,193 @@ describe("#923 PR 3a: multi-capability, free for the first cap but priced for th
     expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
     expect(queuedByPrompt(relay, s.prompt)).toBe(0);
     expect(cMcp.requests).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stub peers (cold review, round 2): real `node:http` servers on 127.0.0.1,
+// inserted as ACTIVE `relay_peers` rows, so discovery runs through the real
+// router and the real transport — a timeout, malformed JSON, a refusal, a
+// complete answer and a full page.
+// ---------------------------------------------------------------------------
+
+type StubHandler = (path: string, body: string, res: ServerResponse) => void;
+type TestRelay = Awaited<ReturnType<typeof newRelay>>;
+
+/** A stub peer relay on 127.0.0.1; `handle` answers each request (or never does). */
+async function stubPeer(
+  relay: TestRelay,
+  handle: StubHandler,
+): Promise<{ id: string; url: string; requests: Array<{ path: string; body: string }> }> {
+  const requests: Array<{ path: string; body: string }> = [];
+  const sockets = new Set<Socket>();
+  const server: Server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c: Buffer) => {
+      body += c.toString("utf8");
+    });
+    req.on("end", () => {
+      requests.push({ path: req.url ?? "", body });
+      handle(req.url ?? "", body, res);
+    });
+  });
+  server.on("connection", (s: Socket) => {
+    sockets.add(s);
+    s.on("close", () => sockets.delete(s));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  cleanups.push(
+    () =>
+      new Promise<void>((r) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => r());
+      }),
+  );
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const id = `stub-peer-${crypto.randomUUID()}`;
+  relay.moteDb.db
+    .prepare(
+      `INSERT INTO relay_peers (peer_relay_id, public_key, endpoint_url, display_name, state, missed_heartbeats, agent_count, trust_score, peered_at, last_heartbeat_at)
+       VALUES (?, ?, ?, ?, 'active', 0, 0, 0.5, ?, ?)`,
+    )
+    .run(id, bytesToHex((await generateKeypair()).publicKey), url, id, Date.now(), Date.now());
+  return { id, url, requests };
+}
+
+const reply = (res: ServerResponse, status: number, body: unknown): void => {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(typeof body === "string" ? body : JSON.stringify(body));
+};
+
+/** A discover answer listing `agents` (every other path answers 200 `{}`). */
+const discoverAnswer =
+  (agents: Array<Record<string, unknown>>): StubHandler =>
+  (path, _body, res) => {
+    reply(res, 200, path.includes("/federation/v1/discover") ? { agents } : {});
+  };
+
+const remoteAgent = (
+  caps: string[],
+  pricing: Array<{ capability: string; unit_cost: number }> | null,
+): Record<string, unknown> => ({
+  motebit_id: `remote-${crypto.randomUUID()}`,
+  capabilities: caps,
+  pricing: pricing?.map((p) => ({ ...p, currency: "USD", per: "task" })) ?? null,
+  endpoint_url: "http://127.0.0.1:1/mcp",
+  source_relay: "stub",
+});
+
+const countRows = (relay: TestRelay, table: string): number =>
+  (relay.moteDb.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+
+/** A local priced worker C with a recording MCP endpoint. */
+async function pricedLocal(relay: TestRelay, caps = [CAP]): Promise<{ requests: string[] }> {
+  const c = await newAgent(relay);
+  const mcp = await recordingServer();
+  await list(relay, c, { caps, unitCost: 0.5, endpoint: mcp.url });
+  return mcp;
+}
+
+describe("#923 PR 3a: stub peers on the wire (discovery outcomes)", () => {
+  it("a peer that times out: 503, nothing queued, no idempotency claim held, no allocation", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const cMcp = await pricedLocal(relay);
+    await stubPeer(relay, () => {
+      /* never answers: the router's 5 s discovery timeout fires */
+    });
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(503);
+    expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
+    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+    expect(countRows(relay, "relay_idempotency_keys"), "the key is freed").toBe(0);
+    expect(countRows(relay, "relay_allocations")).toBe(0);
+    expect(cMcp.requests).toEqual([]);
+  }, 20_000);
+
+  it("a peer that answers 200 with malformed JSON: 503", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await pricedLocal(relay);
+    await stubPeer(relay, (_path, _body, res) => {
+      reply(res, 200, '{"agents": [ not json');
+    });
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(503);
+    expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
+    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+  });
+
+  it("mixed peers: one refuses, another answers with a free remote — 201, routed to the free remote, priced local C untouched", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const cMcp = await pricedLocal(relay);
+    await stubPeer(relay, (_path, _body, res) => {
+      reply(res, 500, { error: "down" });
+    });
+    const free = remoteAgent([CAP], [{ capability: CAP, unit_cost: 0 }]);
+    const good = await stubPeer(relay, discoverAnswer([free]));
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    expect(
+      await waitFor(() =>
+        good.requests.some((r) => r.path.includes("/federation/v1/task/forward")),
+      ),
+      "the task is forwarded to the peer hosting the free remote",
+    ).toBe(true);
+    const forward = good.requests.find((r) => r.path.includes("/federation/v1/task/forward"))!;
+    expect(forward.body).toContain(free.motebit_id as string);
+    await sleep(200);
+    expect(cMcp.requests, "the priced local worker is never handed the task").toEqual([]);
+  });
+
+  it("multi-cap federated admission: the peer's only candidate is free for CAP and priced for CAP2 — 402", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await stubPeer(
+      relay,
+      discoverAnswer([
+        remoteAgent(
+          [CAP, CAP2],
+          [
+            { capability: CAP, unit_cost: 0 },
+            { capability: CAP2, unit_cost: 0.5 },
+          ],
+        ),
+      ]),
+    );
+    const s = await submit(relay, p.motebitId, p.motebitId, {
+      required_capabilities: [CAP, CAP2],
+    });
+    expect(s.status, JSON.stringify(s.body)).toBe(402);
+    expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+  });
+
+  it("all-caps membership at the origin: a free remote holding only CAP does not make a [CAP, CAP2] request meetable — 402", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await pricedLocal(relay, [CAP, CAP2]);
+    await stubPeer(relay, discoverAnswer([remoteAgent([CAP], [])]));
+    const s = await submit(relay, p.motebitId, p.motebitId, {
+      required_capabilities: [CAP, CAP2],
+    });
+    expect(s.status, JSON.stringify(s.body)).toBe(402);
+    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+  });
+
+  it("limit20multi: a peer answer that fills the page (20 CAP-only agents) is not complete — 503, not 402", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await pricedLocal(relay, [CAP, CAP2]);
+    // The peer limits its CAP query to 20 BEFORE the origin's [CAP, CAP2]
+    // filter: a free [CAP, CAP2] agent may sit past the page.
+    await stubPeer(relay, discoverAnswer(Array.from({ length: 20 }, () => remoteAgent([CAP], []))));
+    const s = await submit(relay, p.motebitId, p.motebitId, {
+      required_capabilities: [CAP, CAP2],
+    });
+    expect(s.status, JSON.stringify(s.body)).toBe(503);
+    expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
+    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
   });
 });

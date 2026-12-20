@@ -52,14 +52,16 @@ census() {
   fi
   # The census prints exactly one JSON line on success (an SSH banner, if
   # any, is not JSON). Anything else — none, or more than one — is not a
-  # census this step can trust: fail closed, never pick one.
+  # census this step can trust: fail closed, never pick one. A line counts as
+  # JSON whatever its leading whitespace, so an indented second census is
+  # still a second census.
   local json_lines
-  json_lines="$(printf '%s\n' "${out}" | grep -cE '^\{')"
+  json_lines="$(printf '%s\n' "${out}" | grep -cE '^[[:space:]]*\{')"
   if [ "${json_lines}" -ne 1 ]; then
     echo "census printed ${json_lines} JSON lines (exactly 1 required)" >&2
     return 1
   fi
-  line="$(printf '%s\n' "${out}" | grep -E '^\{')"
+  line="$(printf '%s\n' "${out}" | grep -E '^[[:space:]]*\{')"
   if ! printf '%s' "${line}" | jq -e '
       (.blocking_count | type == "number") and
       (.total_rows | type == "number") and

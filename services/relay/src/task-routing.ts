@@ -56,6 +56,9 @@ import {
 } from "./credential-store.js";
 
 const logger = createLogger({ service: "relay", module: "task-routing" });
+
+/** The page size the origin asks a peer's discovery for (`fetchFederatedCandidates`). */
+export const DISCOVER_PAGE_LIMIT = 20;
 const circuitBreakerLogger = createLogger({ service: "relay", module: "circuit-breaker" });
 
 /**
@@ -247,12 +250,27 @@ export interface TaskRouter {
       reliability: number;
     }>;
     /**
-     * Active peers whose discovery did not answer (#923 PR 3a): a transport
-     * error, a non-2xx, or an open circuit. A peer that answered — even with
-     * no candidates — is not here. Never fatal to routing; the routing
-     * request's admission reads it (`routingRequestAdmissible`).
+     * ACTIVE peers whose discovery did not answer (#923 PR 3a): a transport
+     * error or timeout, a non-2xx, an unreadable body, or a closed circuit.
+     * A peer that answered — even with no candidates — is not here. The bound,
+     * stated: a peer counts as failed only while it is `active`. A failed
+     * discovery feeds the circuit breaker, and the call that opens a peer's
+     * circuit also suspends it, so a persistently down peer is suspended
+     * after a few failures and then dropped from the active-peer read: from
+     * then on the relay treats it as absent (no failure, so no 503), until it
+     * is active again. Never fatal to routing; admission reads it
+     * (`routingRequestAdmissible`).
      */
     failedPeers: string[];
+    /**
+     * Active peers that answered with a FULL page (`DISCOVER_PAGE_LIMIT`
+     * agents or more). The peer applies its limit before any filter the
+     * origin needs (multi-capability, price), so a full page is not known to
+     * be complete: admission treats such a peer as unknown, like a failed one,
+     * unless a free candidate was found (#923 PR 3a, §4.1 "no LIMIT before
+     * the filter"). Routing ignores it.
+     */
+    incompletePeers: string[];
   }>;
   queryLocalAgents(
     capability?: string,
@@ -618,6 +636,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
       reliability: number;
     }>;
     failedPeers: string[];
+    incompletePeers: string[];
   }> {
     const peers = db
       .prepare(
@@ -626,11 +645,19 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
       .all() as Array<{ peer_relay_id: string; endpoint_url: string; trust_score: number }>;
 
     if (peers.length === 0) {
-      return { candidates: [], federationEdges: [], peerRelayNodes: [], failedPeers: [] };
+      return {
+        candidates: [],
+        federationEdges: [],
+        peerRelayNodes: [],
+        failedPeers: [],
+        incompletePeers: [],
+      };
     }
-    // Peers whose discovery did not answer (an open circuit, a non-2xx, a
-    // transport error). Routing stays best-effort; admission reads this.
+    // Active peers whose discovery did not answer, and those whose answer
+    // filled the page (see the interface). Routing stays best-effort;
+    // admission reads both.
     const failedPeers: string[] = [];
+    const incompletePeers: string[] = [];
 
     const queryId = crypto.randomUUID();
     const visited = [relayIdentity.relayMotebitId];
@@ -663,6 +690,11 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
           peerRelay: peer.endpoint_url,
           peerId: peer.peer_relay_id,
         });
+        // Believed unreachable in practice (an equivalent mutant):
+        // `recordPeerForwardResult` suspends a peer in the same call that
+        // opens its circuit, so the active-peer read above no longer returns
+        // it. Kept so an open circuit on a still-active peer can never read
+        // as a complete answer.
         failedPeers.push(peer.peer_relay_id);
         return [];
       }
@@ -671,7 +703,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
         // Originating hop: sign as sender_relay = this relay (== origin_relay
         // here, since we're the query's origin). relay-federation@1.3 §4.1.
         const discoverBody = await signDiscoverBody(db, relayIdentity, peer.peer_relay_id, {
-          query: { capability: requiredCaps[0], limit: 20 },
+          query: { capability: requiredCaps[0], limit: DISCOVER_PAGE_LIMIT },
           hop_count: 0,
           max_hops: 1, // Only one hop for task routing candidates
           visited,
@@ -713,6 +745,8 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
           }>;
         };
         if (data.agents == null || data.agents.length === 0) return [];
+        // A full page may have been cut before the filters the origin needs.
+        if (data.agents.length >= DISCOVER_PAGE_LIMIT) incompletePeers.push(peer.peer_relay_id);
 
         const MAX_CANDIDATES_PER_PEER = 50;
         const agents = (data.agents ?? []).slice(0, MAX_CANDIDATES_PER_PEER);
@@ -828,7 +862,13 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
       .flatMap((r) => r.value)
       .slice(0, MAX_TOTAL_FEDERATED);
 
-    return { candidates, federationEdges: allFederationEdges, peerRelayNodes, failedPeers };
+    return {
+      candidates,
+      federationEdges: allFederationEdges,
+      peerRelayNodes,
+      failedPeers,
+      incompletePeers,
+    };
   }
 
   // Helper: query local agent_registry -- shared by discover endpoint and federation handler

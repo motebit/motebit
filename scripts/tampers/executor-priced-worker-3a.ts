@@ -86,7 +86,13 @@ const CELL = {
 };
 const DISC = "#923 PR 3a: a peer whose discovery does not answer (503 before admission)";
 const MULTI = "#923 PR 3a: multi-capability, free for the first cap but priced for the second";
+const STUB = "#923 PR 3a: stub peers on the wire (discovery outcomes)";
 const PIN = {
+  stubMixed: `${STUB} mixed peers: one refuses, another answers with a free remote — 201, routed to the free remote, priced local C untouched`,
+  stubMalformed: `${STUB} a peer that answers 200 with malformed JSON: 503`,
+  stubAllCaps: `${STUB} all-caps membership at the origin: a free remote holding only CAP does not make a [CAP, CAP2] request meetable — 402`,
+  stubMultiCap: `${STUB} multi-cap federated admission: the peer's only candidate is free for CAP and priced for CAP2 — 402`,
+  stubLimit20Multi: `${STUB} limit20multi: a peer answer that fills the page (20 CAP-only agents) is not complete — 503, not 402`,
   peerDown503: `${DISC} only a priced local worker and a peer whose discovery answers 500: 503 TASK_ROUTING_UNAVAILABLE, nothing admitted, the key freed`,
   exemptionOverrides503: `${DISC} the self-lister exemption overrides it: a peer down, the requester lists the cap itself: 201`,
   noPeersNever503: `${DISC} a relay with no active peers never answers 503: only a priced local worker is a 402`,
@@ -401,8 +407,8 @@ const TAMPERS: TamperEntry[] = [
     [
       {
         file: ADMISSIBLE,
-        from: "  if (failedPeers.length > 0) {\n",
-        to: "  if ((false as boolean) && failedPeers.length > 0) {\n",
+        from: "  if (unknownPeers.length > 0) {\n",
+        to: "  if ((false as boolean) && unknownPeers.length > 0) {\n",
       },
     ],
     PINS,
@@ -437,8 +443,8 @@ const TAMPERS: TamperEntry[] = [
     [
       {
         file: ADMISSIBLE,
-        from: "  if (failedPeers.length > 0) {\n",
-        to: "  if (failedPeers.length > 0 || federated.length === 0) {\n",
+        from: "  if (unknownPeers.length > 0) {\n",
+        to: "  if (unknownPeers.length > 0 || federated.length === 0) {\n",
       },
     ],
     PINS,
@@ -453,12 +459,86 @@ const TAMPERS: TamperEntry[] = [
       },
       {
         file: DRAIN,
-        from: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^\\{')\"\n",
-        to: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^\\{' | tail -n 1)\"\n",
+        from: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^[[:space:]]*\\{')\"\n",
+        to: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^[[:space:]]*\\{' | tail -n 1)\"\n",
       },
     ],
     test: DRAIN_TEST,
     red: `${D} fails closed when two census JSON lines`,
+  },
+
+  // ── Cold review round 2: the 503 law on the wire (stub peers) ───────────
+  cell(
+    "MA: unknown peers are checked before the free federated candidate (a free remote refused)",
+    PIN.stubMixed,
+    [
+      {
+        file: ADMISSIBLE,
+        from: "  if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, caps))) return { ok: true };\n",
+        to: '  if (unknownPeers.length > 0) {\n    return { ok: false, refusal: "discovery_unavailable", cause: null };\n  }\n  if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, caps))) return { ok: true };\n',
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "MC: a thrown discovery (timeout, unreadable body) is not recorded as a failed peer",
+    PIN.stubMalformed,
+    [
+      {
+        file: ROUTING,
+        from: "        failedPeers.push(peer.peer_relay_id);\n        return []; // Best-effort: peer failure doesn't block local routing\n",
+        to: "        return []; // Best-effort: peer failure doesn't block local routing\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "MD: the origin's all-caps membership filter on peer agents dropped",
+    PIN.stubAllCaps,
+    [
+      {
+        file: ROUTING,
+        from: "            if (!requiredCaps.every((cap) => agent.capabilities?.includes(cap))) continue;\n",
+        to: "",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "ME: the admission federated filter prices only the first cap",
+    PIN.stubMultiCap,
+    [
+      {
+        file: ADMISSIBLE,
+        from: "  if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, caps))) return { ok: true };\n",
+        to: "  if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, [caps[0]!]))) return { ok: true };\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "F3: a peer answer that fills the page is read as complete",
+    PIN.stubLimit20Multi,
+    [
+      {
+        file: ROUTING,
+        from: "        if (data.agents.length >= DISCOVER_PAGE_LIMIT) incompletePeers.push(peer.peer_relay_id);\n",
+        to: "",
+      },
+    ],
+    PINS,
+  ),
+  {
+    name: "F5: an indented census line is not counted",
+    edits: [
+      {
+        file: DRAIN,
+        from: "  json_lines=\"$(printf '%s\\n' \"${out}\" | grep -cE '^[[:space:]]*\\{')\"\n",
+        to: "  json_lines=\"$(printf '%s\\n' \"${out}\" | grep -cE '^\\{')\"\n",
+      },
+    ],
+    test: DRAIN_TEST,
+    red: `${D} fails closed when an indented second census JSON line`,
   },
 
   // ── The drain gate ──────────────────────────────────────────────────────

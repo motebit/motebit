@@ -256,6 +256,12 @@ describe("straddle-drain.sh (behaviour, fake flyctl)", () => {
       "two census JSON lines",
       { stdout: `${census([{ task_id: "t1", state: "pending" }])}\n${census([])}\n` },
     ],
+    // A clear census then an INDENTED blocking one: still two censuses (a
+    // count of `^\{` lines alone would see one, read "clear" and pass).
+    [
+      "an indented second census JSON line",
+      { stdout: `${census([])}\n   ${census([{ task_id: "t1", state: "pending" }])}\n` },
+    ],
   ])("fails closed when %s", (_label, reply) => {
     const r = runDrain([reply]);
     expect(r.code).toBe(1);
