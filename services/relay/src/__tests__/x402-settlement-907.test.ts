@@ -117,6 +117,20 @@ async function pricedAgent(): Promise<string> {
   return id;
 }
 
+/**
+ * These tests' priced submissions are SELF-delegations (`submitted_by` = the
+ * path agent). Since delegation-v1 1.6 §9 a self-delegation names itself as
+ * `target_agent` — without it a self-path submission is a priced-0
+ * capability-routing request that x402 never charges (#923 PR 3a). The
+ * helper adds it to exactly that shape, so every challenge and every paid
+ * retry carry the same body.
+ */
+const asSelfDelegation = (agent: string, body: unknown): unknown => {
+  if (body == null || typeof body !== "object" || Array.isArray(body)) return body;
+  const b = body as Record<string, unknown>;
+  return b.submitted_by === agent && b.target_agent == null ? { ...b, target_agent: agent } : b;
+};
+
 const submit = (agent: string, key: string, body: unknown, payment?: string) =>
   relay.app.request(`/agent/${agent}/task`, {
     method: "POST",
@@ -125,7 +139,7 @@ const submit = (agent: string, key: string, body: unknown, payment?: string) =>
       "Idempotency-Key": key,
       ...(payment != null ? { "PAYMENT-SIGNATURE": payment } : {}),
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify(asSelfDelegation(agent, body)),
   });
 
 /** Ask for the challenge (under a throwaway key) and sign it as `payer`. */

@@ -263,6 +263,8 @@ If any step fails, the self-test fails. The expected output:
 
 If the relay refuses the submission, the line names its HTTP status and a hint. When a 402 carries a relay error code, the hint is that code and the relay's own message, for example `Hint: INSUFFICIENT_FUNDS: …`. Only a 402 with no code (the x402 payment challenge) reads `Fund the agent's budget on the relay.`, because a deposit does not clear every 402.
 
+Naming itself as `target_agent` is what makes the self-test a self-delegation. Since `spec/delegation-v1.md` 1.6, a submission to your own path with no `target_agent` is a capability-routing request instead: it holds no price and runs only on a worker free for every capability. An older client that omits `target_agent` and does not list the capability itself, with only priced workers on the relay, gets `402 TASK_P2P_PROOF_REQUIRED`, and its message ends with the remedy `target_agent = <your id>`.
+
 This is adversarial onboarding by design. Every developer who runs `npm run start` exercises the security boundary. If the boundary breaks, onboarding breaks.
 
 The `dev` script omits `--self-test` because the relay cannot reach `localhost` — self-test only works when the agent has a public URL.

@@ -955,6 +955,10 @@ describe("#959 — KNOWN RESIDUAL: the relay-mode row's column is the path agent
   // delegation-e2e settlement tests, booted-bridge-activation) read the row
   // under the path agent. When the column is fixed, flip this test.
   it("a free task whose receipt comes from another worker: column = path agent, signed body = the worker", async () => {
+    // B lists web_search FREE here: since delegation-v1 1.6 (#923 PR 3a) a
+    // free routing request is handed only to a worker free for every
+    // required capability, never to a priced one (beforeEach prices B).
+    await list(B, "web_search", 0, B_ADDR);
     const res = await relay.app.request(`/agent/${X.motebitId}/task`, {
       method: "POST",
       headers: jsonAuthWithIdempotency(),

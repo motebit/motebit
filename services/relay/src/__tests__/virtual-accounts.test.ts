@@ -409,6 +409,8 @@ describe("Virtual Accounts", () => {
       body: JSON.stringify({
         prompt: "Do something",
         submitted_by: workerId,
+        // delegation-v1 1.6 §9: a self-delegation names itself (#923 PR 3a).
+        target_agent: workerId,
         required_capabilities: ["test-cap"],
       }),
     });
@@ -502,6 +504,8 @@ describe("Virtual Accounts", () => {
       body: JSON.stringify({
         prompt: "Settle this",
         submitted_by: workerId,
+        // delegation-v1 1.6 §9: a self-delegation names itself (#923 PR 3a).
+        target_agent: workerId,
         required_capabilities: ["settle-cap"],
       }),
     });
@@ -580,6 +584,8 @@ describe("Virtual Accounts", () => {
       body: JSON.stringify({
         prompt: "Fee test",
         submitted_by: workerId,
+        // delegation-v1 1.6 §9: a self-delegation names itself (#923 PR 3a).
+        target_agent: workerId,
         required_capabilities: ["fee-cap"],
       }),
     });

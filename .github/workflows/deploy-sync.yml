@@ -13,6 +13,18 @@ on:
       - "pnpm-lock.yaml"
       - "package.json"
   workflow_dispatch:
+    inputs:
+      # The #923 drain override (design rev 7.1 §4.6). Skipping is safe for
+      # holds; the cost is that counted entries settle with main's pre-#923
+      # attribution. A skip with a blank reason fails the step.
+      skip_straddle_drain:
+        description: "Skip the #923 straddle drain (requires skip_straddle_drain_reason)"
+        type: boolean
+        default: false
+      skip_straddle_drain_reason:
+        description: "Why the drain is skipped (recorded in the step summary)"
+        type: string
+        default: ""
 
 concurrency:
   group: deploy-relay-${{ github.ref }}
@@ -125,12 +137,34 @@ jobs:
     # only main (scripts/__tests__/workflow-credential-confinement.test.ts).
     environment: deploy
     # The Fly remote build gets the whole budget, not what the gate left over.
-    timeout-minutes: 30
+    # 50 = the #923 drain (≤ 17 min step) + the deploy (12) + its one stall
+    # retry (12) + setup margin (design rev 7.1 §4.6 step 7);
+    # scripts/__tests__/deploy-sync-straddle-drain.test.ts holds the sum.
+    timeout-minutes: 50
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # master
+
+      # #923 PR 3a: drain before deploy (founder decision B). The census of the
+      # RUNNING release counts unpinned priced queue entries; the deploy waits
+      # (≤ 15 min, polled every 60 s) until none is left, lists any that stay
+      # as stuck (id and state), and FAILS CLOSED on any census, SSH or JSON
+      # failure. Here, not in `gate`: FLY_API_TOKEN is confined to this job's
+      # environment (workflow-credential-confinement.test.ts). The override
+      # is a workflow_dispatch input with a required reason. Logic and its
+      # tests: services/relay/scripts/straddle-drain.sh,
+      # scripts/__tests__/deploy-sync-straddle-drain.test.ts.
+      - name: Drain unpinned priced tasks before deploy (#923)
+        timeout-minutes: 17
+        run: bash services/relay/scripts/straddle-drain.sh
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_APP: motebit-sync
+          EVENT_NAME: ${{ github.event_name }}
+          SKIP_STRADDLE_DRAIN: ${{ inputs.skip_straddle_drain }}
+          SKIP_STRADDLE_DRAIN_REASON: ${{ inputs.skip_straddle_drain_reason }}
 
       # A HANG must fail, not vanish.
       #

@@ -3234,11 +3234,18 @@ describe("Federation E2E", () => {
       ]);
       await establishPeering(relayA, relayB);
       const alice = await registerAgent(relayA, "alice-888-noproof", ["web-search"]);
+      // The throw point is the forward-time price check, reached after
+      // admission. Since delegation-v1 1.6 (#923 PR 3a) an UNPINNED request
+      // never gets there with a priced remote (it is refused 402 before
+      // admission, or never offered one), so the cell addresses bob directly:
+      // a PINNED remote (alice submits to bob's path), which still forwards as
+      // on main until PR 2 prices it before admission.
       const refusal = await expectOneTaskPerKey(
-        `/agent/${alice.motebitId}/task`,
+        `/agent/${bob.motebitId}/task`,
         {
           prompt: `888 noproof ${crypto.randomUUID()}`,
           required_capabilities: ["cap-888-noproof"],
+          submitted_by: alice.motebitId,
         },
         402,
       );

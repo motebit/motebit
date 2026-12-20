@@ -1118,24 +1118,17 @@ describe("Delegation E2E", () => {
       { ws: workerWs as never, deviceId: "worker-device", capabilities: ["stdio_mcp"] },
     ]);
 
-    // Price the TARGET motebit too: `price_snapshot` (and therefore the
-    // submission-time allocation hold) derives from the target's listing.
-    // Without it the task is unfunded and settlement skips fail-closed.
-    await relay.app.request(`/api/v1/agents/${MOTEBIT_ID}/listing`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...AUTH_HEADER },
-      body: JSON.stringify({
-        capabilities: ["stdio_mcp"],
-        pricing: [{ capability: "stdio_mcp", unit_cost: 1.0, currency: "USD", per: "task" }],
-      }),
-    });
-
-    // Fund the delegator — stands in for the x402 payment leg the harness
-    // can't perform; unfunded tasks are skipped fail-closed at settlement.
-    seedBalance(relay, MOTEBIT_ID, 5.0);
+    // An operator submission (no submitter) to the PRICED worker's own path:
+    // since delegation-v1 1.6 it is pinned to the agent whose listing prices
+    // it (#923 PR 3a (a)), so the worker both executes and is paid. Before
+    // 1.6 this test posted to MOTEBIT_ID's path, priced the task on
+    // MOTEBIT_ID's listing and let the routed worker be paid at that price
+    // (shape B, the defect #923 closes). The delegator (no submitter ⇒ the
+    // path agent) is funded — stands in for the x402 payment leg.
+    seedBalance(relay, workerMotebitId, 5.0);
 
     // Submit task — x402 handles payment at HTTP layer
-    const taskRes = await relay.app.request(`/agent/${MOTEBIT_ID}/task`, {
+    const taskRes = await relay.app.request(`/agent/${workerMotebitId}/task`, {
       method: "POST",
       headers: jsonAuthWithIdempotency(),
       body: JSON.stringify({
@@ -1148,7 +1141,7 @@ describe("Delegation E2E", () => {
 
     // Worker posts successful receipt
     const receipt = await makeReceipt(taskId);
-    const receiptRes = await relay.app.request(`/agent/${MOTEBIT_ID}/task/${taskId}/result`, {
+    const receiptRes = await relay.app.request(`/agent/${workerMotebitId}/task/${taskId}/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...AUTH_HEADER },
       body: JSON.stringify(receipt),
@@ -1156,7 +1149,7 @@ describe("Delegation E2E", () => {
     expect(receiptRes.status).toBe(200);
 
     // Verify settlement via /settlements endpoint
-    const settleRes = await relay.app.request(`/agent/${MOTEBIT_ID}/settlements`, {
+    const settleRes = await relay.app.request(`/agent/${workerMotebitId}/settlements`, {
       headers: AUTH_HEADER,
     });
     expect(settleRes.status).toBe(200);
@@ -1204,23 +1197,17 @@ describe("Delegation E2E", () => {
       { ws: workerWs as never, deviceId: "worker-device", capabilities: ["stdio_mcp"] },
     ]);
 
-    // Price the TARGET motebit too: `price_snapshot` (and therefore the
-    // submission-time allocation hold) derives from the target's listing.
-    // Without it the task is unfunded and settlement skips fail-closed.
-    await relay.app.request(`/api/v1/agents/${MOTEBIT_ID}/listing`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...AUTH_HEADER },
-      body: JSON.stringify({
-        capabilities: ["stdio_mcp"],
-        pricing: [{ capability: "stdio_mcp", unit_cost: 1.0, currency: "USD", per: "task" }],
-      }),
-    });
-
-    // Fund the delegator — see the settlement-audit test above.
-    seedBalance(relay, MOTEBIT_ID, 5.0);
+    // The worker's own socket (the pinned executor's), and an operator
+    // submission to the PRICED worker's path: pinned to it at its own price
+    // since delegation-v1 1.6 (#923 PR 3a (a); see the settlement-audit test
+    // above). The delegator (no submitter ⇒ the path agent) is funded.
+    relay.connections.set(workerMotebitId, [
+      { ws: workerWs as never, deviceId: "worker-device", capabilities: ["stdio_mcp"] },
+    ]);
+    seedBalance(relay, workerMotebitId, 5.0);
 
     // Submit task
-    const taskRes = await relay.app.request(`/agent/${MOTEBIT_ID}/task`, {
+    const taskRes = await relay.app.request(`/agent/${workerMotebitId}/task`, {
       method: "POST",
       headers: jsonAuthWithIdempotency(),
       body: JSON.stringify({
@@ -1233,7 +1220,7 @@ describe("Delegation E2E", () => {
 
     // First receipt — should succeed and create settlement
     const receipt = await makeReceipt(taskId);
-    const res1 = await relay.app.request(`/agent/${MOTEBIT_ID}/task/${taskId}/result`, {
+    const res1 = await relay.app.request(`/agent/${workerMotebitId}/task/${taskId}/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...AUTH_HEADER },
       body: JSON.stringify(receipt),
@@ -1243,7 +1230,7 @@ describe("Delegation E2E", () => {
     expect(body1.status).not.toBe("already_settled");
 
     // Second receipt (duplicate) — should return already_settled
-    const res2 = await relay.app.request(`/agent/${MOTEBIT_ID}/task/${taskId}/result`, {
+    const res2 = await relay.app.request(`/agent/${workerMotebitId}/task/${taskId}/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...AUTH_HEADER },
       body: JSON.stringify(receipt),
@@ -1253,7 +1240,7 @@ describe("Delegation E2E", () => {
     expect(body2.status).toBe("already_settled");
 
     // Verify only one settlement exists
-    const settleRes = await relay.app.request(`/agent/${MOTEBIT_ID}/settlements`, {
+    const settleRes = await relay.app.request(`/agent/${workerMotebitId}/settlements`, {
       headers: AUTH_HEADER,
     });
     const settleBody = (await settleRes.json()) as {

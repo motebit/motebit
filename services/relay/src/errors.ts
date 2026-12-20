@@ -255,6 +255,10 @@ export class TaskError extends RelayError {
       | "TASK_X402_OUTCOME_PENDING"
       | "TASK_X402_PAYMENT_REPLAYED"
       | "TASK_GRANT_REVOKED"
+      // A capability-routing request refused before admission because
+      // federated discovery failed and no free local worker exists (#923
+      // PR 3a, delegation-v1 1.6); the Idempotency-Key is freed.
+      | "TASK_ROUTING_UNAVAILABLE"
       // The relay-wide freeze code, carried by an x402 outcome the freeze
       // left uncredited (`X402OutcomeUnknownError` phase "frozen").
       | "EMERGENCY_FROZEN",

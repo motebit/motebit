@@ -210,6 +210,7 @@ import type { SettlementRecoveryDeps, SettlementRecoveryReport } from "./settlem
 import { registerTaskRoutes, TASK_TTL_MS, workerKeyFor } from "./tasks.js";
 import { ExpoPushAdapter } from "./push-adapter.js";
 import { TaskQueue, installSettlementGuards, holdsUnsettledClaim } from "./task-queue.js";
+import { straddleBootAlarm } from "./straddle-census.js";
 import {
   registerCommandRoutes,
   handleCommandResponse,
@@ -1251,6 +1252,10 @@ export async function createSyncRelay(config: SyncRelayConfig): Promise<SyncRela
   // and the task queue's settlement columns — so the guard set is the same on
   // a first boot as on a restart.
   installFreezeMoneyGuards(moteDb.db);
+  // #923 PR 3a boot alarm (design §4.6): any unpinned priced entry still
+  // queued (admitted under the previous release, past the deploy's drain)
+  // is named in the log. Read-only, and never a boot gate.
+  straddleBootAlarm(moteDb.db, createLogger({ service: "relay", module: "straddle" }));
 
   // --- Relay Identity: persistent Ed25519 keypair ---
   // One outbound URL policy for every persisted callback the relay will contact.

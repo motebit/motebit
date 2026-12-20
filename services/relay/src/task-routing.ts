@@ -48,6 +48,7 @@ import { createLogger } from "./logger.js";
 import { UNSETTLED_CLAIM_IN_ARCHIVE, UNSETTLED_CLAIM_IN_QUEUE } from "./task-queue.js";
 import { ON_SHELF, ON_SHELF_PREDICATE } from "./registry-delist.js";
 import { identityKey, verificationKeyFor } from "./identity-keys.js";
+import { localFreeFor } from "./free-for.js";
 import { settlementAddressHonoured } from "./settlement-destination.js";
 import {
   readBoundReputationCredentialsForRouting,
@@ -111,6 +112,88 @@ function computeFreshness(lastSeenAt: number, now: number): AgentFreshness {
   return "cold";
 }
 
+/**
+ * A federated candidate's listing (#923 PR 3a). `pricing` is what the peer's
+ * discover response carried, or `null` when it carried none (`null`, or no
+ * `pricing` key: the peer has no listing for the agent, or skipped a malformed
+ * one). Null is UNKNOWN, and an unknown price is not free (`peerFreeFor`):
+ * it is never read as `[]`. The listing itself is kept, so its
+ * `capabilities` still drive multi-capability narrowing. Every reader of
+ * `pricing` must handle null (`pricing?.find(...)`).
+ */
+export type FederatedListing = Omit<NonNullable<CandidateProfile["listing"]>, "pricing"> & {
+  pricing: CapabilityPrice[] | null;
+};
+/** A candidate profile discovered through a peer relay. */
+export type FederatedCandidateProfile = Omit<CandidateProfile, "listing"> & {
+  listing: FederatedListing | null;
+};
+/** One federated candidate, as `fetchFederatedCandidates` returns it. */
+export interface FederatedCandidate {
+  profile: FederatedCandidateProfile;
+  _source_relay_endpoint: string;
+  /**
+   * Remote worker's onchain settlement address (Solana base58), null if
+   * undeclared. Carried from federated discovery so the origin relay can
+   * validate the delegator's direct-P2P payment leg to a cross-relay worker
+   * (cross-operator P2P funding — the relay never transmits).
+   */
+  _settlement_address: string | null;
+  _public_key: string | null;
+}
+
+/**
+ * Capability MEMBERSHIP for a routing request's local listing candidates
+ * (#923 PR 3a, §4.1): every required capability, the agent's LATEST listing
+ * row only (the row `getListingUnitCost` prices), on the shelf and not
+ * revoked, and NO `LIMIT` — price is decided after, in TypeScript
+ * (`localFreeFor`), and any limit applies to what is left. One builder, read
+ * by Phase 1 (`buildCandidateProfiles` with `requiredCaps`) and by the
+ * admission check (`routingRequestAdmissible`). Bind: each capability.
+ */
+export function listingMembershipSql(capCount: number): string {
+  const caps = Array.from(
+    { length: capCount },
+    () => "AND EXISTS (SELECT 1 FROM json_each(l.capabilities) WHERE value = ?)",
+  ).join(" ");
+  return `SELECT l.*, r.public_key, r.last_heartbeat, r.guardian_public_key, r.endpoint_url AS agent_endpoint_url
+           FROM relay_service_listings l
+           LEFT JOIN agent_registry r ON l.motebit_id = r.motebit_id
+           WHERE l.listing_id = (SELECT l2.listing_id FROM relay_service_listings l2 WHERE l2.motebit_id = l.motebit_id ORDER BY l2.updated_at DESC LIMIT 1)
+             ${caps}
+             AND r.${ON_SHELF_PREDICATE} AND (r.revoked IS NULL OR r.revoked = 0)`;
+}
+
+/**
+ * Capability MEMBERSHIP for Phase 3's registry set (#923 PR 3a, §4.1): main's
+ * set (live, with an MCP endpoint, on the shelf) narrowed to agents whose
+ * registry capabilities hold EVERY required capability — never only the
+ * first. Each row carries the agent's LATEST listing `pricing` (null when it
+ * has none) for `localFreeFor`. Bind: `now`, then each capability. No LIMIT.
+ */
+export function registryMembershipSql(capCount: number): string {
+  const caps = Array.from(
+    { length: capCount },
+    () => "AND EXISTS (SELECT 1 FROM json_each(r.capabilities) WHERE value = ?)",
+  ).join(" ");
+  return `SELECT r.motebit_id, r.endpoint_url,
+             (SELECT l.pricing FROM relay_service_listings l WHERE l.motebit_id = r.motebit_id ORDER BY l.updated_at DESC LIMIT 1) AS pricing
+           FROM agent_registry r
+           WHERE r.expires_at > ? AND r.endpoint_url != '' AND r.${ON_SHELF_PREDICATE}
+             ${caps}`;
+}
+
+/**
+ * A task's candidate query (#923 PR 3a). With `requiredCaps`, membership is
+ * every capability on the latest listing row with no LIMIT
+ * (`listingMembershipSql`); `freeOnly` (a routing request) then keeps only
+ * workers `localFreeFor` every capability, and `limit` applies last.
+ */
+export interface CandidateQuery {
+  requiredCaps: readonly string[];
+  freeOnly: boolean;
+}
+
 export interface TaskRouterDeps {
   db: DatabaseDriver;
   relayIdentity: RelayIdentity;
@@ -138,23 +221,13 @@ export interface TaskRouter {
     maxBudget?: number,
     limit?: number,
     callerMotebitId?: string,
+    opts?: CandidateQuery,
   ): { profiles: CandidateProfile[]; requirements: TaskRequirements };
   fetchFederatedCandidates(
     requiredCaps: string[],
     callerMotebitId?: string,
   ): Promise<{
-    candidates: {
-      profile: CandidateProfile;
-      _source_relay_endpoint: string;
-      /**
-       * Remote worker's onchain settlement address (Solana base58), null if
-       * undeclared. Carried from federated discovery so the origin relay can
-       * validate the delegator's direct-P2P payment leg to a cross-relay worker
-       * (cross-operator P2P funding — the relay never transmits).
-       */
-      _settlement_address: string | null;
-      _public_key: string | null;
-    }[];
+    candidates: FederatedCandidate[];
     federationEdges: Array<{
       from: string;
       to: string;
@@ -275,6 +348,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
     maxBudget?: number,
     limit = 20,
     callerMotebitId?: string,
+    opts?: CandidateQuery,
   ): { profiles: CandidateProfile[]; requirements: TaskRequirements } {
     const now = Date.now();
 
@@ -288,7 +362,18 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
     // `is_online` instead of the old `expires_at > now` gate (which
     // created a visibility deadlock with Fly.io auto_stop).
     let listingRows: Array<Record<string, unknown>>;
-    if (capabilityFilter) {
+    if (opts != null && opts.requiredCaps.length > 0) {
+      // A task's candidates (#923 PR 3a): membership in SQL, price here, the
+      // limit last, so a free worker past the first `limit` priced listings
+      // is still found.
+      const caps = opts.requiredCaps;
+      const members = db.prepare(listingMembershipSql(caps.length)).all(...caps) as Array<
+        Record<string, unknown>
+      >;
+      listingRows = members
+        .filter((row) => !opts.freeOnly || localFreeFor(row.pricing as string | null, caps))
+        .slice(0, limit);
+    } else if (capabilityFilter) {
       listingRows = db
         .prepare(
           `SELECT l.*, r.public_key, r.last_heartbeat, r.guardian_public_key, r.endpoint_url AS agent_endpoint_url
@@ -483,7 +568,12 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
     });
 
     const requirements: TaskRequirements = {
-      required_capabilities: capabilityFilter ? [capabilityFilter] : [],
+      required_capabilities:
+        opts != null && opts.requiredCaps.length > 0
+          ? [...opts.requiredCaps]
+          : capabilityFilter
+            ? [capabilityFilter]
+            : [],
       max_budget: maxBudget,
     };
 
@@ -501,18 +591,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
     requiredCaps: string[],
     _callerMotebitId?: string,
   ): Promise<{
-    candidates: {
-      profile: CandidateProfile;
-      _source_relay_endpoint: string;
-      /**
-       * Remote worker's onchain settlement address (Solana base58), null if
-       * undeclared. Carried from federated discovery so the origin relay can
-       * validate the delegator's direct-P2P payment leg to a cross-relay worker
-       * (cross-operator P2P funding — the relay never transmits).
-       */
-      _settlement_address: string | null;
-      _public_key: string | null;
-    }[];
+    candidates: FederatedCandidate[];
     federationEdges: Array<{
       from: string;
       to: string;
@@ -644,12 +723,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
           reliability: 0.99,
         });
 
-        const results: {
-          profile: CandidateProfile;
-          _source_relay_endpoint: string;
-          _settlement_address: string | null;
-          _public_key: string | null;
-        }[] = [];
+        const results: FederatedCandidate[] = [];
 
         for (const agent of agents) {
           // Filter to agents matching ALL required capabilities
@@ -690,11 +764,13 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
                 // come from the peer's discover response (queryLocalAgents
                 // spreads pricing). Carrying pricing here is what lets the origin
                 // relay set a budget and initiate the §7 settlement chain for a
-                // cross-relay paid task; an absent listing falls back to [].
+                // cross-relay paid task. Pricing the peer did not report (null,
+                // or no key) stays NULL: unknown, never `[]`, which would read
+                // as an unpriced (free) agent (#923 PR 3a, `peerFreeFor`).
                 listing_id: `federated-${agent.motebit_id}` as unknown as ListingId,
                 motebit_id: asMotebitId(agent.motebit_id),
                 capabilities: agent.capabilities ?? [],
-                pricing: agent.pricing ?? [],
+                pricing: agent.pricing ?? null,
                 sla: { max_latency_ms: 5000, availability_guarantee: 0.99 },
                 description: "",
                 updated_at: Date.now(),
@@ -730,18 +806,7 @@ export function createTaskRouter(deps: TaskRouterDeps): TaskRouter {
     const settled = await Promise.allSettled(promises);
     const MAX_TOTAL_FEDERATED = 100;
     const candidates = settled
-      .filter(
-        (
-          r,
-        ): r is PromiseFulfilledResult<
-          {
-            profile: CandidateProfile;
-            _source_relay_endpoint: string;
-            _settlement_address: string | null;
-            _public_key: string | null;
-          }[]
-        > => r.status === "fulfilled",
-      )
+      .filter((r): r is PromiseFulfilledResult<FederatedCandidate[]> => r.status === "fulfilled")
       .flatMap((r) => r.value)
       .slice(0, MAX_TOTAL_FEDERATED);
 

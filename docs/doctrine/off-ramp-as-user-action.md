@@ -102,7 +102,7 @@ The registry membership IS the protocol-vs-product wall: if `"MOTE"` is ever add
 
 The Arc 3.5 gate fires at task **submission** (`POST /agent/:motebitId/task`) on the predicate `settlementMode === "relay" && !x402Paid && unitCostAtSubmission > 0 && submittedBy != null && submittedBy !== motebitId`. There are **three** submission carve-outs (they never reach the gate):
 
-1. **Self-delegation** (`submittedBy === motebitId` — worker is the delegator). Same-party flow; no third party. `isSelfDelegation` in `services/relay/src/tasks.ts` gates the trust/credential side effects.
+1. **Self-delegation** (`submittedBy === motebitId` — worker is the delegator). Same-party flow; no third party. `isSelfDelegation` in `services/relay/src/tasks.ts` gates the trust/credential side effects. Since #923 PR 3a (`spec/delegation-v1.md` 1.6) a self-path submission with no `target_agent` is a **capability-routing request**, not a self-delegation: it is priced 0 (no hold, no x402 charge), runs only on a worker free for every required capability, and with no free worker but priced ones is refused 402 `TASK_P2P_PROOF_REQUIRED` before admission — the same code and the same P2P remedy as this gate, then `target_agent = <own id>`. A real self-delegation names itself as `target_agent`. An operator submission (no submitter, a label, an unknown id) to a priced agent is pinned to that agent, so every priced task has a named executor: the relay never chooses a worker for a task that holds money.
 
 2. **Zero-cost direct delegation** (`unitCostAtSubmission === 0`). No funds move; the audit record exists for completeness.
 

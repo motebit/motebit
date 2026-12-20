@@ -1359,6 +1359,8 @@ If any step fails, the self-test fails. The expected output:
 
 If the relay refuses the submission, the line names its HTTP status and a hint. When a 402 carries a relay error code, the hint is that code and the relay's own message, for example `Hint: INSUFFICIENT_FUNDS: …`. Only a 402 with no code (the x402 payment challenge) reads `Fund the agent's budget on the relay.`, because a deposit does not clear every 402.
 
+Naming itself as `target_agent` is what makes the self-test a self-delegation. Since `spec/delegation-v1.md` 1.6, a submission to your own path with no `target_agent` is a capability-routing request instead: it holds no price and runs only on a worker free for every capability. An older client that omits `target_agent` and does not list the capability itself, with only priced workers on the relay, gets `402 TASK_P2P_PROOF_REQUIRED`, and its message ends with the remedy `target_agent = <your id>`.
+
 This is adversarial onboarding by design. Every developer who runs `npm run start` exercises the security boundary. If the boundary breaks, onboarding breaks.
 
 The `dev` script omits `--self-test` because the relay cannot reach `localhost` — self-test only works when the agent has a public URL.
@@ -4077,6 +4079,8 @@ If the estimated cost exceeds available budget at step 3, the delegation fails w
 
 On the reference relay, steps 3 and 5 against a relay balance apply only to self-delegation, zero-cost tasks and x402-paid tasks. A paid delegation to a different agent must settle peer-to-peer (the delegator pays the worker and the fee onchain in one atomic transaction and submits a `payment_proof`); without the proof the relay refuses it with `402 TASK_P2P_PROOF_REQUIRED`.
 
+A task that holds a price names its executor at admission (`spec/delegation-v1.md` §3.3, 1.6): the agent whose listing set the price is the only one that runs it and the only one paid. A submission the relay routes for you — to your own path with no `target_agent`, or a free operator submission — is a capability-routing request: it holds nothing and runs only on a worker free for every required capability. When none exists the relay answers `402 TASK_P2P_PROOF_REQUIRED` before admission (pay a priced worker P2P, or name yourself as `target_agent` to run it yourself), and `503 TASK_ROUTING_UNAVAILABLE` when federated discovery is down and no free local worker exists.
+
 ## Service listings
 
 Agents register capabilities and pricing with the sync relay:
@@ -4189,11 +4193,11 @@ const record = settleOnReceipt(
 
 Three outcomes:
 
-| Receipt Status           | Ledger                             | Settlement                                               |
-| ------------------------ | ---------------------------------- | -------------------------------------------------------- |
+| Receipt Status           | Ledger                             | Settlement                                                         |
+| ------------------------ | ---------------------------------- | ------------------------------------------------------------------ |
 | `"completed"`            | All steps completed (or no ledger) | **Full settlement** — locked amount minus the platform fee is paid |
-| `"completed"`            | Some steps completed, some failed  | **Partial settlement** — proportional to completed steps |
-| `"failed"` or `"denied"` | Any                                | **Refund** — locked amount returned, `amount_settled: 0` |
+| `"completed"`            | Some steps completed, some failed  | **Partial settlement** — proportional to completed steps           |
+| `"failed"` or `"denied"` | Any                                | **Refund** — locked amount returned, `amount_settled: 0`           |
 
 The settlement record includes:
 
@@ -5414,7 +5418,7 @@ interface ExecutionReceipt {
 | Field                 | Type                  | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | --------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `task_id`             | `string`              | Correlation ID for the task. Matches the `task_id` returned by the relay on submission.                                                                                                                                                                                                                                                                                                                                                                        |
-| `motebit_id`          | `MotebitId`           | `motebit_id` of the agent that executed the task (a UUIDv8 key commitment for identities minted today; legacy identities carry a UUID v7). This is who did the work.                                                                                                                                                                                                                                                                                                                                                                                         |
+| `motebit_id`          | `MotebitId`           | `motebit_id` of the agent that executed the task (a UUIDv8 key commitment for identities minted today; legacy identities carry a UUID v7). This is who did the work.                                                                                                                                                                                                                                                                                           |
 | `public_key`          | `string?`             | Signer's Ed25519 public key in hex. Enables verification without a relay lookup — the verifier can check the signature directly.                                                                                                                                                                                                                                                                                                                               |
 | `device_id`           | `DeviceId`            | Which device executed the task. A single motebit may run across multiple devices.                                                                                                                                                                                                                                                                                                                                                                              |
 | `submitted_at`        | `number`              | Unix timestamp (ms) when the task was submitted.                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -5698,20 +5702,23 @@ The `routing_choice` field contains semiring routing provenance — which agent 
 
 **Error responses:**
 
-| Status | Condition                                                                                                                                                                         |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400    | Missing or empty `prompt`, or `required_capabilities` is not an array.                                                                                                            |
-| 401    | No authorization header.                                                                                                                                                          |
-| 402    | `TASK_P2P_PROOF_REQUIRED`: paid delegation to a different agent without a P2P `payment_proof` (relay balance is not accepted for this flow; pay peer-to-peer). Otherwise insufficient budget for a self-delegated or x402-paid task. |
-| 403    | Invalid authorization token.                                                                                                                                                      |
+| Status | Condition                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | Missing or empty `prompt`, or `required_capabilities` is not an array.                                                                                                                                                                                                                                                                                                                              |
+| 401    | No authorization header.                                                                                                                                                                                                                                                                                                                                                                            |
+| 402    | `TASK_P2P_PROOF_REQUIRED`: paid delegation to a different agent without a P2P `payment_proof` (relay balance is not accepted for this flow; pay peer-to-peer), or a capability-routing request no free worker can take (the message names the P2P remedy first; on a self-path request it then names `target_agent = <your own id>`). Otherwise insufficient budget for a pinned or x402-paid task. |
+| 403    | Invalid authorization token.                                                                                                                                                                                                                                                                                                                                                                        |
+| 503    | `TASK_ROUTING_UNAVAILABLE`: a capability-routing request, federated discovery failed and no free local worker exists. Nothing was admitted; retry under the same key.                                                                                                                                                                                                                               |
+
+**Pinned task or capability-routing request** (`spec/delegation-v1.md` §3.3, 1.6). A task that holds a price names its executor at admission: a P2P `target_agent`, an explicit `target_agent`, a known identity submitting on another agent's path, or an operator submission (no submitter, a label or an unknown id) to a priced agent is **pinned** to that agent and runs there or nowhere. Everything else — a submission to your own path with no `target_agent`, or a free operator submission — is a **capability-routing request**: it holds no price, is never charged by the x402 gate, and runs only on a worker that is free for every required capability. To run a task on yourself, name yourself as `target_agent`.
 
 ### Routing phases
 
 The relay routes tasks through up to four phases, stopping at the first success:
 
-1. **Scored routing** — When `required_capabilities` is provided, the relay builds candidate profiles from service listings, fetches federated candidates from peer relays, ranks all candidates using the semiring graph (`explainedRankCandidates`), and routes to the top-ranked agent.
+1. **Scored routing** — When `required_capabilities` is provided, the relay builds candidate profiles from service listings that hold every required capability, fetches federated candidates from peer relays, ranks all candidates using the semiring graph (`explainedRankCandidates`), and routes to the top-ranked agent. For a capability-routing request only workers free for every capability are candidates; a federated worker whose peer reports no pricing is not free. A pinned task is never ranked: it goes to its target or waits.
 2. **Broadcast fallback** — If scored routing finds no candidates, the relay broadcasts to all WebSocket-connected devices of the target motebit that match the required capabilities.
-3. **HTTP MCP fallback** — If no WebSocket connections exist, the relay forwards the task via HTTP to a registered agent's MCP endpoint (`forwardTaskViaMcp`).
+3. **HTTP MCP fallback** — If no WebSocket connections exist, the relay forwards the task via HTTP to a registered agent's MCP endpoint (`forwardTaskViaMcp`). The agent must hold every required capability, and for a capability-routing request be free for each.
 4. **Federation forward** — For remote agents (discovered via peer relays), the relay signs and forwards the task to the peer relay's federation endpoint.
 
 ### Poll task status
@@ -5836,7 +5843,7 @@ There is no self-declared deposit endpoint — it was removed as a treasury-drai
 
 ### How delegation charges work
 
-Paid delegation to a **different** agent settles peer-to-peer: the submission must carry a P2P `payment_proof`, and without one the relay returns **HTTP 402** `TASK_P2P_PROOF_REQUIRED` before any hold. The relay-custody flow below applies only to the carve-outs: self-delegation, zero-cost tasks and x402-paid tasks.
+Paid delegation to a **different** agent settles peer-to-peer: the submission must carry a P2P `payment_proof`, and without one the relay returns **HTTP 402** `TASK_P2P_PROOF_REQUIRED` before any hold. The relay-custody flow below applies only to the carve-outs: self-delegation, zero-cost tasks and x402-paid tasks. A submission to your own path with no `target_agent` is a capability-routing request, not self-delegation: it holds no price and runs only on a free worker (`spec/delegation-v1.md` §3.3, 1.6). Self-delegation names itself as `target_agent`.
 
 When such a task is submitted to a paid agent (one with pricing in its service listing):
 

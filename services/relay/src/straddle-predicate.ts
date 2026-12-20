@@ -6,8 +6,8 @@
  * UNPINNED priced entry keeps main's semantics. The drain makes sure none is
  * queued when the new semantics start. ONE definition, pure (no I/O): the
  * census (`straddle-census.ts`, run as `node dist/scripts/straddle-census.js`)
- * uses it, and PR 3a's boot alarm (`straddle.unpinned_priced_entry_present`)
- * is to use it too, so the two cannot disagree.
+ * uses it, and PR 3a's boot alarm (`straddle.unpinned_priced_entry_present`,
+ * `straddleBootAlarm`) uses it through the census, so the two cannot disagree.
  */
 import { AgentTaskStatus } from "@motebit/sdk";
 import type { TaskQueueEntry } from "./tasks.js";

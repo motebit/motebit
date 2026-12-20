@@ -84,8 +84,9 @@ import {
   mintTaskDispatchToken,
   mintRelayMcpBearer,
   recordTaskRoute,
+  registryMembershipSql,
 } from "./task-routing.js";
-import type { TaskRouter } from "./task-routing.js";
+import type { FederatedCandidate, FederatedCandidateProfile, TaskRouter } from "./task-routing.js";
 import { getBondBackingAdapter } from "./bond-backing-adapter.js";
 import { getArchivedReceiptForKeyOwner } from "./receipts-store.js";
 import { admitReceipt, verifyAnswerSignature } from "./task-answer.js";
@@ -196,6 +197,8 @@ import {
 } from "./key-class.js";
 import type { ReconcileKeyConnections } from "./connection-ports.js";
 import { candidatesUnderPin, pinRefusesClaim, pinnedSelection, taskPinOf } from "./task-pin.js";
+import { routingRequestAdmissible, type RoutingAdmission } from "./routing-request.js";
+import { localFreeFor, peerFreeFor } from "./free-for.js";
 
 const logger = createLogger({ service: "tasks" });
 
@@ -560,6 +563,26 @@ export type SubmissionTerms =
        */
       routedTo: string;
       price: SubmissionPrice;
+      /**
+       * The executor this submission pins (stamped on the entry as
+       * `pinned_executor`), or null for a routing request. Decided here and
+       * nowhere else (#923 PR 3a, design §2).
+       */
+      pin: string | null;
+      /**
+       * An unpinned capability-routing request: priced 0, holds nothing, and
+       * may run only on a worker free for every required capability (§4.1).
+       * Exactly `pin === null`.
+       */
+      routingRequest: boolean;
+      /**
+       * The party that asked for routing (§2): the submitter on a self-path
+       * request, the path agent for a label or unknown id, nobody when there
+       * is no submitter; null for a pinned task. In PR 3a it is read only by
+       * the self-lister exemption (`routingRequestAdmissible`); PR 3b makes
+       * every self-execution door refuse it.
+       */
+      excludedExecutor: string | null;
     }
   | { ok: false; message: string };
 
@@ -568,6 +591,15 @@ export type SubmissionTerms =
  * gate and the submit handler. It decides the submitter, whether the
  * submission is P2P, the worker the task is ROUTED to, and the price — and
  * the price is always for the worker the task is routed to.
+ *
+ * Since #923 PR 3a (design rev 7.1 §2, delegation-v1 1.6) it also decides
+ * the pin, whether the submission is a capability-routing request, and the
+ * excluded executor, in one order: existing pins (priced as before) →
+ * self-path (a routing request, price 0) → (a) pin-on-price for an operator
+ * shape (no submitter, a label, an unknown id) on a priced path agent → a
+ * free operator shape (a routing request). So every priced task is pinned to
+ * the agent whose listing priced it, and the gate never charges a routing
+ * request. Proof: `executor-is-priced-worker.test.ts` cell 8.
  *
  * `target_agent` routes a task only on a P2P proof submission (the pinned
  * dispatch and the federated forward both key on it there, and the proof's
@@ -620,7 +652,63 @@ export function submissionTerms(
   }
   const routedTo = p2p && target != null ? target : pathAgentId;
   const price = priceSubmission(moteDb, routedTo, target != null, b, platformFeeRate);
-  return { ok: true, submitter, p2p, routedTo, price };
+  // #923 PR 3a: price, pin and exclusion are ONE decision (design §2), in
+  // this order. An unknown `submitted_by` counts as a label: only the
+  // verified caller or an id the relay knows is an identity.
+  const submitterIsIdentity =
+    submitter != null && (submitter === caller || isKnownIdentity(moteDb.db, submitter));
+  const pinned = (pin: string) =>
+    ({
+      ok: true,
+      submitter,
+      p2p,
+      routedTo,
+      price,
+      pin,
+      routingRequest: false,
+      excludedExecutor: null,
+    }) as const;
+  const routing = (excludedExecutor: string | null) =>
+    ({
+      ok: true,
+      submitter,
+      p2p,
+      routedTo,
+      // A routing request holds nothing: the relay chooses its worker only
+      // among workers free for every capability, so there is no price to
+      // hold, charge (the x402 gate reads this) or settle.
+      price: {
+        pricingAgent: routedTo,
+        pricingCapability: undefined,
+        unitCost: 0,
+        grossMicro: 0,
+        payTo: null,
+      },
+      pin: null,
+      routingRequest: true,
+      excludedExecutor,
+    }) as const;
+  // 1. The existing pins (task-pin.ts), priced as before: a P2P target, an
+  //    explicit `target_agent`, an identity submitter on another's path.
+  const existingPin = taskPinOf({
+    submitter,
+    submitterIsIdentity,
+    p2p,
+    routedTo,
+    pathAgentId,
+    explicitTarget: target,
+  });
+  if (existingPin != null) return pinned(existingPin);
+  // 2. Self-path: the submitter is the path agent. A routing request, price
+  //    0, excluding the submitter. (a) never applies to it.
+  if (submitter != null && submitter === pathAgentId) return routing(submitter);
+  // 3. (a) pin-on-price, operator shapes only (no submitter, a label or an
+  //    unknown id): a priced path agent is pinned at its own price, so the
+  //    agent whose listing set the price is the agent that executes.
+  if (price.grossMicro > 0) return pinned(pathAgentId);
+  // 4. A free operator shape: a routing request. A label or unknown id
+  //    excludes the path agent; no submitter excludes nobody.
+  return routing(submitter != null ? pathAgentId : null);
 }
 
 /**
@@ -650,6 +738,54 @@ export function requiresP2pProof(args: {
     args.submittedBy != null &&
     args.submittedBy !== args.workerId
   );
+}
+
+/**
+ * A federated profile as the ranker reads it (#923 PR 3a). A remote whose
+ * peer reported no pricing (null) never reaches the ranker on a routing
+ * request (`peerFreeFor` filtered it); it reaches Phase 1 only as a PINNED
+ * target, which `pinnedSelection` selects by id and route alone. Its listing
+ * is withheld from that view rather than read as `[]` (unpriced, free):
+ * unknown is never converted to free.
+ */
+function rankerView(p: FederatedCandidateProfile): CandidateProfile {
+  const listing = p.listing;
+  if (listing == null) return { ...p, listing: null };
+  const { pricing } = listing;
+  return pricing == null ? { ...p, listing: null } : { ...p, listing: { ...listing, pricing } };
+}
+
+/**
+ * The refusal for a routing request `routingRequestAdmissible` did not admit
+ * (#923 PR 3a, §4.1). Unmeetable: 402 `TASK_P2P_PROOF_REQUIRED`, the P2P
+ * remedy FIRST, then — on a self-path request, which never names a target —
+ * how to run the task on the submitter itself: `target_agent = <its own id>`.
+ * Discovery unavailable: 503 `TASK_ROUTING_UNAVAILABLE`.
+ */
+function routingRefusal(
+  admission: Extract<RoutingAdmission, { ok: false }>,
+  ctx: {
+    caps: readonly string[];
+    selfPath: boolean;
+    submitter: string | undefined;
+    pathAgentId: string;
+  },
+): TaskError {
+  const caps = ctx.caps.join(", ");
+  if (admission.refusal === "discovery_unavailable") {
+    return new TaskError(
+      "TASK_ROUTING_UNAVAILABLE",
+      `No free local worker offers [${caps}] and federated discovery is unavailable, so this routing request cannot be placed now. Nothing was admitted and nothing was charged; retry the same request (its Idempotency-Key is free).`,
+      503,
+      { cause: admission.cause },
+    );
+  }
+  const others = ctx.selfPath ? "other than you" : `other than ${ctx.pathAgentId}`;
+  const p2p = `No worker ${others} offers [${caps}] for free, and the relay routes an unpinned request only to free workers. To hire a priced worker, pay it P2P: submit with target_agent set to that worker's id and a payment_proof (the delegator settles the worker and the platform fee onchain in one atomic transaction).`;
+  const self = ctx.selfPath
+    ? ` To run the task on yourself instead, pin it to yourself: target_agent = ${ctx.submitter}.`
+    : "";
+  return new TaskError("TASK_P2P_PROOF_REQUIRED", p2p + self, 402);
 }
 
 /** A replayed dispatch token this close to `exp` will not survive the hop — treat as expired. */
@@ -3103,24 +3239,13 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
     const callerMotebitId = c.get("callerMotebitId" as never) as string | undefined;
     // (`submissionTerms`: the verified caller, else a non-empty `submitted_by`.)
     const submittedBy = terms.submitter;
-    // The executor this submission pins, if any (task-pin.ts) — read ONCE,
-    // from the same terms that priced it, and stamped on the entry. A pinned
-    // task is executed by that target or by no one: every routing phase below
-    // narrows its candidates to it, and the claim, answer and settlement
-    // doors refuse anyone else.
-    const pin = taskPinOf({
-      submitter: submittedBy,
-      submitterIsIdentity:
-        submittedBy != null &&
-        (submittedBy === callerMotebitId || isKnownIdentity(moteDb.db, submittedBy)),
-      p2p: terms.p2p,
-      routedTo: terms.routedTo,
-      pathAgentId: motebitId,
-      explicitTarget:
-        typeof body.target_agent === "string" && body.target_agent !== ""
-          ? body.target_agent
-          : null,
-    });
+    // The executor this submission pins, if any — decided ONCE, by the same
+    // terms that priced it (`submissionTerms`, #923 PR 3a), and stamped on
+    // the entry. A pinned task is executed by that target or by no one: every
+    // routing phase below narrows its candidates to it, and the claim, answer
+    // and settlement doors refuse anyone else. Unpinned is a routing request
+    // (`terms.routingRequest`): priced 0, routed only to free workers.
+    const pin = terms.pin;
 
     // A P2P proof already bound to an admitted task (#918). The refusal names
     // that task only to a caller entitled to see it (`mayDiscloseAdmittedTask`).
@@ -3659,6 +3784,33 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
       );
     }
 
+    // === #923 PR 3a: a routing request must be meetable, decided BEFORE
+    // admission (routing-request.ts; spec/delegation-v1.md 1.6). A routing
+    // request holds no price, so it may run only on a worker free for every
+    // required capability. None (other than the party that asked for
+    // routing), with priced or unknown-priced workers present: 402, P2P
+    // first. Discovery failed with no free local worker: 503. Both refuse
+    // before any task exists, so the key is freed; nothing below COMMIT
+    // refuses a routing request for want of a free worker.
+    if (terms.routingRequest) {
+      const routingCaps = task.required_capabilities ?? [];
+      const admission = await routingRequestAdmissible({
+        db: moteDb.db,
+        fetchFederated: (caps) => taskRouter.fetchFederatedCandidates(caps, callerMotebitId),
+        caps: routingCaps,
+        excludedExecutor: terms.excludedExecutor,
+        now: Date.now(),
+      });
+      if (!admission.ok) {
+        throw routingRefusal(admission, {
+          caps: routingCaps,
+          selfPath: submittedBy != null && submittedBy === motebitId,
+          submitter: submittedBy,
+          pathAgentId: motebitId,
+        });
+      }
+    }
+
     // === Federated P2P: discover and validate BEFORE admission (#888 r2) ===
     // A paid delegation to a pinned REMOTE worker is refused here, before any
     // task exists, when the worker is not discoverable, its settlement address
@@ -3694,14 +3846,7 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
           : [],
       );
       if (submittedBy) fedExclude.add(submittedBy);
-      let fc:
-        | {
-            profile: CandidateProfile;
-            _source_relay_endpoint: string;
-            _settlement_address: string | null;
-            _public_key: string | null;
-          }
-        | undefined;
+      let fc: FederatedCandidate | undefined;
       try {
         const fedResult = await taskRouter.fetchFederatedCandidates(fedCaps, callerMotebitId);
         fc = fedResult.candidates.find(
@@ -3718,7 +3863,9 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
       }
       const peerEndpoint = fc._source_relay_endpoint;
       const workerAddr = fc._settlement_address;
-      const fedPrice = fc.profile.listing?.pricing.find((p) =>
+      // A peer that reported no pricing (null) has no priced listing here:
+      // the 400 below, before admission — never a throw on null (#923 PR 3a).
+      const fedPrice = fc.profile.listing?.pricing?.find((p) =>
         (fedCaps as readonly string[]).includes(p.capability),
       );
       if (!workerAddr) {
@@ -4562,11 +4709,15 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
       requiredCaps.length > 0
     ) {
       try {
+        // Membership over EVERY required capability on each agent's latest
+        // listing row, priced after (a routing request keeps only workers
+        // free for every capability), limited last (#923 PR 3a, §4.1).
         const { profiles, requirements } = taskRouter.buildCandidateProfiles(
           requiredCaps[0],
           undefined,
           20,
           callerMotebitId,
+          { requiredCaps, freeOnly: terms.routingRequest },
         );
         // Narrow to candidates matching ALL required capabilities (not just the first)
         const multiCapProfiles =
@@ -4605,12 +4756,7 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
         );
 
         // Phase 4: Fetch federated candidates from active peer relays (best-effort, non-blocking)
-        let federatedCandidates: {
-          profile: CandidateProfile;
-          _source_relay_endpoint: string;
-          _settlement_address: string | null;
-          _public_key: string | null;
-        }[] = [];
+        let federatedCandidates: FederatedCandidate[] = [];
         let peerRelayNodes: Array<{
           peerRelayId: string;
           trust: number;
@@ -4624,7 +4770,16 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
             requiredCaps,
             callerMotebitId,
           );
-          federatedCandidates = fedResult.candidates;
+          // A routing request runs only on a remote free for every capability
+          // as its peer reported it; unknown (null or absent) pricing is not
+          // free (#923 PR 3a, `peerFreeFor`). Filtered before ranking, so a
+          // priced or unknown-priced remote is never selected, forwarded or
+          // refused after COMMIT.
+          federatedCandidates = terms.routingRequest
+            ? fedResult.candidates.filter((fc) =>
+                peerFreeFor(fc.profile.listing?.pricing, requiredCaps),
+              )
+            : fedResult.candidates;
           // `fedResult.federationEdges` (peer → agent topology) is deliberately
           // not fed to the ranking graph: each remote profile carries
           // `reachable_via`, so `buildRoutingGraph` builds that leg from the
@@ -4659,7 +4814,7 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
               pin,
               federatedCandidates
                 .filter((fc) => !excludeSet.has(fc.profile.motebit_id))
-                .map((fc) => fc.profile),
+                .map((fc) => rankerView(fc.profile)),
               (p) => p.motebit_id,
             );
         const allProfiles = [...eligibleProfiles, ...federatedProfiles];
@@ -4809,7 +4964,12 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
                 const fedProfile = federatedCandidates.find(
                   (fc) => fc.profile.motebit_id === selId,
                 )?.profile;
-                const fedPrice = fedProfile?.listing?.pricing.find((p) =>
+                // Null pricing (the peer reported none) is "no priced entry"
+                // here, never a throw after COMMIT that the routing catch would
+                // swallow (#923 PR 3a). Only a PINNED remote reaches this point
+                // with it (a routing request filtered it out above); it forwards
+                // as before. PR 2 refuses unknown pricing before admission.
+                const fedPrice = fedProfile?.listing?.pricing?.find((p) =>
                   (requiredCaps as readonly string[]).includes(p.capability),
                 );
                 if (fedPrice != null && fedPrice.unit_cost > 0) {
@@ -4965,18 +5125,21 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
       // of the 2026-07-29 routing cycle).
       // Pinned: the query asks for the target alone (a self-pin is not
       // self-excluded), and the row still passes the one pin filter
-      // (task-pin.ts) — the target or nothing. Unpinned: main's query.
+      // (task-pin.ts) — the target or nothing. Unpinned (a routing request,
+      // #923 PR 3a): main's registry set, narrowed to agents holding EVERY
+      // required capability and free for every one (`localFreeFor`, the
+      // latest listing; no listing prices at 0, the stated PR 7 gap), the
+      // submitter excluded — membership in SQL, price here, the first after.
+      const freeOther = (r: unknown): boolean => {
+        const row = r as { motebit_id: string; pricing: string | null };
+        return row.motebit_id !== (submittedBy ?? "") && localFreeFor(row.pricing, requiredCaps);
+      };
       const httpRow = (
         pin == null
           ? moteDb.db
-              .prepare(
-                `SELECT r.motebit_id, r.endpoint_url FROM agent_registry r
-           WHERE r.expires_at > ? AND r.endpoint_url != '' AND r.${ON_SHELF_PREDICATE}
-             AND r.motebit_id != ?
-             AND EXISTS (SELECT 1 FROM json_each(r.capabilities) WHERE value = ?)
-           LIMIT 1`,
-              )
-              .get(now, submittedBy ?? "", capFilter)
+              .prepare(registryMembershipSql(requiredCaps.length))
+              .all(now, ...requiredCaps)
+              .find(freeOther)
           : moteDb.db
               .prepare(
                 `SELECT r.motebit_id, r.endpoint_url FROM agent_registry r
