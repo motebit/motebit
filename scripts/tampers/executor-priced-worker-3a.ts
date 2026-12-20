@@ -10,7 +10,8 @@
  *   - the x402 gate (tasks.ts): M34 the gate re-prices the path agent.
  *     Red: cell 25.
  *   - `free-for.ts`: M43 / M44 the ceiling rule dropped, local / federated;
- *     M61 (b) null peer pricing read as free. Red: cells 30, 42.
+ *     M61 (b) null peer pricing read as free. Red: cells 30, 42 and the
+ *     `peerFreeFor` unit test.
  *   - `buildCandidateProfiles` / `listingMembershipSql` (task-routing.ts):
  *     M3 the Phase 1 local filter dropped, M29 the limit before the filter,
  *     M46 any listing row; M61 (a) `?? []` restored at discovery.
@@ -93,7 +94,8 @@ const PIN = {
   noPeers402: `${ACTIVE} (a) no active peers, only a priced local worker: 402 TASK_P2P_PROOF_REQUIRED before admission`,
   stubNoWorker: `${STUB} (b) one active peer offering no worker, only a priced local worker: 201 at price 0, no hold, priced C untouched, nothing forwarded`,
   stubSuspended: `${STUB} (e) a SUSPENDED-only peer counts as no active peers: 402 before admission`,
-  stubAllCaps: `${STUB} all-caps membership at the origin: a free remote holding only CAP is never forwarded a [CAP, CAP2] request (201)`,
+  peerFreeForNull:
+    "#923 PR 3a: localFreeFor reads getListingUnitCost's rules peerFreeFor: null, absent and unreadable pricing are not free; [] is",
   multiPhase3: `${MULTI} Phase 3: a registered worker priced for CAP2 is never handed a [CAP, CAP2] routing request by the MCP fallback`,
   multiFederated: `${MULTI} Phase 1 federated: a remote priced for CAP2 is never forwarded a [CAP, CAP2] routing request`,
   multiAdmission: `${MULTI} admission: with only a worker priced for CAP2, a [CAP, CAP2] routing request is refused 402 before admission`,
@@ -174,13 +176,23 @@ const TAMPERS: TamperEntry[] = [
       to: "                pricing: agent.pricing ?? [],\n",
     },
   ]),
-  cell("M61 (b): the federated filter treats null pricing as free", CELL.c42, [
-    {
-      file: FREE_FOR,
-      from: "  if (pricing == null || !Array.isArray(pricing)) return false;\n",
-      to: "  if (pricing == null) return true;\n  if (!Array.isArray(pricing)) return false;\n",
-    },
-  ]),
+  // Measured after the founder decision of 2026-12-19: against cell 42 this
+  // mutant is GREEN. Admission no longer reads peer pricing, and Phase 1's
+  // ranker is handed a null-priced remote with no listing (`rankerView`),
+  // which it does not select, so cell 42 cannot see the filter alone. The
+  // reading itself is pinned by `peerFreeFor`'s own unit test.
+  cell(
+    "M61 (b): the federated filter treats null pricing as free",
+    PIN.peerFreeForNull,
+    [
+      {
+        file: FREE_FOR,
+        from: "  if (pricing == null || !Array.isArray(pricing)) return false;\n",
+        to: "  if (pricing == null) return true;\n  if (!Array.isArray(pricing)) return false;\n",
+      },
+    ],
+    PINS,
+  ),
 
   // ── Phase 1 local / federated, Phase 3 ──────────────────────────────────
   cell("M3: the Phase 1 local free filter dropped", CELL.c1, [
@@ -441,18 +453,11 @@ const TAMPERS: TamperEntry[] = [
   ]),
 
   // ── Phase 1 federated on the wire (stub peers) ──────────────────────────
-  cell(
-    "MD: the origin's all-caps membership filter on peer agents dropped (Phase 1 forwards a CAP-only remote)",
-    PIN.stubAllCaps,
-    [
-      {
-        file: ROUTING,
-        from: "            if (!requiredCaps.every((cap) => agent.capabilities?.includes(cap))) continue;\n",
-        to: "",
-      },
-    ],
-    PINS,
-  ),
+  // MD (the origin's all-caps membership filter on peer agents dropped) was
+  // removed with the 503: measured GREEN once admission stopped reading peer
+  // candidates. Phase 1's ranker applies its own required-capabilities check,
+  // so a CAP-only remote is not selected for a [CAP, CAP2] request either way
+  // (an equivalent mutant at Phase 1). The all-caps test stays as a lock.
   {
     // The census line is identified by content; this reverts to the shape
     // rule (lines starting with optional whitespace and `{`), under which an
