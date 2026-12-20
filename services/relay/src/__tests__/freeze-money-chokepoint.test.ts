@@ -2124,29 +2124,50 @@ describe("freeze guards — registry and installation", () => {
     // TEMP triggers live on the connection that installed them. The relay's
     // one connection is opened in index.ts (which installs the guards); cli.ts
     // is the offline operator CLI (relay key backup), never the running relay.
+    // The walk covers the package's `scripts/` too: code shipped in the image
+    // is code that could open it. Keys are package-relative (`src/<file>`,
+    // `scripts/<file>`), so a file under `src/scripts/` never takes a
+    // `scripts/` entry's allowance.
     const ALLOWED: Record<string, string> = {
-      "index.ts": "the relay's one connection; installs the freeze guards",
-      "cli.ts": "offline operator CLI (relay key backup export/import), not the running relay",
+      "src/index.ts": "the relay's one connection; installs the freeze guards",
+      "src/cli.ts": "offline operator CLI (relay key backup export/import), not the running relay",
+      "scripts/straddle-census-open.ts":
+        "read-only (readonly + fileMustExist), separate process: the #923 straddle census",
     };
     const dir = join(__dirname, "..");
+    const scriptsDir = join(__dirname, "..", "..", "scripts");
+    // `\(\s*["']better-sqlite3["']\s*\)` catches any call that loads the
+    // driver by name: `require(...)` and `createRequire(...)("better-sqlite3")`.
     const opener =
-      /\b(createMotebitDatabase|openMotebitDatabase)\s*\(|new\s+Database\s*\(|from\s+["']better-sqlite3["']|require\(\s*["']better-sqlite3["']\s*\)|\bATTACH\s+DATABASE\b/;
+      /\b(createMotebitDatabase|openMotebitDatabase)\s*\(|new\s+Database\s*\(|from\s+["']better-sqlite3["']|\(\s*["']better-sqlite3["']\s*\)|\bATTACH\s+DATABASE\b/;
     const offenders: string[] = [];
-    const walk = (d: string): void => {
+    const visited = new Set<string>();
+    const matched = new Set<string>();
+    const walk = (d: string, prefix: string, base: string): void => {
       for (const e of readdirSync(d, { withFileTypes: true })) {
         if (e.isDirectory()) {
-          if (e.name !== "__tests__") walk(join(d, e.name));
-        } else if (e.name.endsWith(".ts")) {
-          const rel = join(d, e.name).slice(dir.length + 1);
+          if (e.name !== "__tests__") walk(join(d, e.name), prefix, base);
+        } else if (/\.(ts|mts|cts|js|mjs|cjs)$/.test(e.name)) {
+          const rel = prefix + join(d, e.name).slice(base.length + 1);
+          visited.add(rel);
           const src = readFileSync(join(d, e.name), "utf8")
             .split("\n")
             .filter((l) => !/^\s*(\/\/|\*)/.test(l))
             .join("\n");
-          if (opener.test(src) && !(rel in ALLOWED)) offenders.push(rel);
+          if (!opener.test(src)) continue;
+          matched.add(rel);
+          if (!(rel in ALLOWED)) offenders.push(rel);
         }
       }
     };
-    walk(dir);
+    walk(dir, "src/", dir);
+    walk(scriptsDir, "scripts/", scriptsDir);
+    // Every allowance is live: its file was walked AND opens a database. A
+    // walk that never ran, or a stale entry, fails here.
+    for (const key of Object.keys(ALLOWED)) {
+      expect(visited.has(key), `the walk visited ${key}`).toBe(true);
+      expect(matched.has(key), `${key} still opens a database (else drop its entry)`).toBe(true);
+    }
     expect(offenders, "open the relay database only in index.ts").toEqual([]);
     const index = readFileSync(join(dir, "index.ts"), "utf8");
     expect(index).toMatch(/installFreezeMoneyGuards\(moteDb\.db\)/);

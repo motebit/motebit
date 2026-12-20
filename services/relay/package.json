@@ -18,14 +18,14 @@
     ]
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b . scripts",
     "dev": "sh -c 'set -a; [ -f .env ] && . ./.env; set +a; exec tsx watch src/server.ts'",
     "start": "node dist/server.js",
     "relay-key": "node dist/cli.js",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src/",
+    "lint": "eslint src/ scripts/",
     "clean": "rm -rf dist .turbo *.tsbuildinfo"
   },
   "dependencies": {

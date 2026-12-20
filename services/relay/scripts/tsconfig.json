@@ -1,0 +1,14 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../dist/scripts",
+    "rootDirs": ["..", "../src"],
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "tsBuildInfoFile": "../tsconfig.scripts.tsbuildinfo"
+  },
+  "include": ["straddle-census.ts", "straddle-census-open.ts"],
+  "references": [{ "path": ".." }]
+}
