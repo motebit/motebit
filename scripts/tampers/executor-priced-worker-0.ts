@@ -98,8 +98,7 @@ const CONNECT_D = "#923 PR 0 follow-up: /connect sanitizes a refused registratio
 const SCHED_D = "#923 PR 0 follow-up: the scheduler sanitizes plan failure text";
 const POLL_BREAK =
   "          if (lastError.refusedSubmission === true || lastError.refusedPayment === true) {\n";
-const CODE_402 =
-  "      `The relay refused payment (${sanitizeRelayText(code, 64)}): ${sanitizeRelayText(words).slice(0, 300)}`,\n";
+const CODE_402 = "The relay refused payment (${sanitizeRelayText(code, 64)})";
 
 const TAMPERS: TamperEntry[] = [
   {
@@ -371,7 +370,7 @@ const TAMPERS: TamperEntry[] = [
       {
         file: CLI_DELEGATE,
         from: CODE_402,
-        to: "      `The relay refused payment (${code}): ${sanitizeRelayText(words).slice(0, 300)}`,\n",
+        to: "The relay refused payment (${code})",
       },
     ],
     pkg: "motebit",
@@ -384,7 +383,7 @@ const TAMPERS: TamperEntry[] = [
       {
         file: CLI_DELEGATE,
         from: CODE_402,
-        to: "      `The relay refused payment (${code}): ${sanitizeRelayText(words).slice(0, 300)}`,\n",
+        to: "The relay refused payment (${code})",
       },
     ],
     pkg: "motebit",
@@ -397,7 +396,7 @@ const TAMPERS: TamperEntry[] = [
       {
         file: CLI_DELEGATE,
         from: CODE_402,
-        to: "      `The relay refused payment (${sanitizeRelayText(code)}): ${sanitizeRelayText(words).slice(0, 300)}`,\n",
+        to: "The relay refused payment (${sanitizeRelayText(code)})",
       },
     ],
     pkg: "motebit",
@@ -597,7 +596,7 @@ const TAMPERS: TamperEntry[] = [
       {
         file: CLI_DELEGATE,
         from: '      if (out.stream === "error") console.error(out.text);\n',
-        to: '      if (out.stream === "never") console.error(out.text);\n',
+        to: '      if (out.stream === "error") console.log(out.text);\n',
       },
     ],
     pkg: "motebit",
