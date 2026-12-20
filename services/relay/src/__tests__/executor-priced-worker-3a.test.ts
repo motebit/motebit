@@ -221,7 +221,9 @@ describe("#923 PR 3a: the boot alarm", () => {
 // NO active federation peer the relay's knowledge is complete: an unmet
 // routing request is refused 402 before admission. With an active peer it is
 // admitted at price 0 and routing offers it only to a free federated worker,
-// or to nobody; admission never calls federated discovery.
+// or, as in 1.5 until 1.8, to the path agent's own connected device (the
+// Phase 2 broadcast; on a self-path request that is the requester's own), or
+// to nobody; admission never calls federated discovery.
 // ---------------------------------------------------------------------------
 
 /** Make every peer's discovery answer 500 (the transport, not the router). */

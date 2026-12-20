@@ -721,7 +721,9 @@ describe("#923 PR 3a: refusals before admission", () => {
   // was "503 before admission". A relay with an active federation peer does
   // not know there is no free worker anywhere, so it admits the routing
   // request at price 0 (as main does) and routing offers it only to a free
-  // worker, or to nobody; it never reaches a priced one and holds nothing.
+  // worker, or, as in 1.5 until 1.8, to the path agent's own connected device
+  // (the Phase 2 broadcast; on a self-path request that is the requester's
+  // own), or to nobody; it never reaches a priced one and holds nothing.
   it("[cell 23][3a] discovery error, an active peer, no free local worker: 201 at price 0, no hold, nothing forwarded to a priced worker (founder decision 2026-12-19 supersedes Q14)", async () => {
     const relay = await newRelay();
     const p = await newAgent(relay);
