@@ -26,7 +26,14 @@
  *   - sanitization, each site fed raw control bytes in a NON-JSON body or a
  *     parsed code: (A) `motebit delegate`'s non-402 refusal, (B) the REPL
  *     `/delegate`'s `err.body`, (C) the self-test's `detail`, (G) the
- *     self-test's 402 `code`, capped at 64.
+ *     self-test's 402 `code`, capped at 64;
+ *   - siblings: the polling plan-step adapter (`delegate --plan`) breaks on
+ *     typed `refusedPayment` / `refusedSubmission` markers, never on "HTTP
+ *     402" or "Relay task submission failed" in the message;
+ *     `describeDelegateSubmit402` sanitizes the 402 code (both `motebit
+ *     delegate` and the REPL `/delegate`); `motebit delegate` sanitizes a
+ *     discovery failure; the REPL's `relayFetch` sanitizes the text every
+ *     caller prints.
  *
  * Not tampered, and why: `RelayClient.SubmitTaskRequest.target_agent` is a
  * type only (removing it is a compile error in the REPL, not a behaviour);
@@ -67,6 +74,15 @@ const REFUSAL_D = "#923 PR 0 follow-up: the socket adapter's refusal marker";
 const SAN_A = "#923 PR 0 follow-up: motebit delegate sanitizes a non-402 refusal (site A)";
 const SAN_B = "#923 PR 0 follow-up: REPL /delegate sanitizes a non-402 refusal (site B)";
 const SAN_CG = "#923 PR 0 follow-up: cmdSelfTest sanitizes relay text (sites C, G)";
+const POLL = "packages/runtime/src/plan-step-adapter.ts";
+const T_POLL = "src/__tests__/polling-adapter-refusal-923.test.ts";
+const POLL_D = "#923 PR 0 follow-up: the polling adapter's refusal markers";
+const SAN_CLI = "#923 PR 0 follow-up: motebit delegate sanitizes relay text (402 code, discovery)";
+const SAN_REPL = "#923 PR 0 follow-up: REPL sanitizes relay text (402 code, relayFetch)";
+const POLL_BREAK =
+  "          if (lastError.refusedSubmission === true || lastError.refusedPayment === true) {\n";
+const CODE_402 =
+  "      `The relay refused payment (${sanitizeRelayText(code, 64)}): ${sanitizeRelayText(words).slice(0, 300)}`,\n";
 
 const TAMPERS: TamperEntry[] = [
   {
@@ -291,6 +307,111 @@ const TAMPERS: TamperEntry[] = [
     pkg: "@motebit/runtime",
     test: T_RUNTIME_SAN,
     red: `${SAN_CG} G: a 402 code with raw control bytes is printed clean and capped at 64`,
+  },
+  {
+    name: "polling adapter: the 402 marker is never set (a 402 is retried)",
+    edits: [{ file: POLL, from: "      err.refusedPayment = true;\n", to: "" }],
+    pkg: "@motebit/runtime",
+    test: T_POLL,
+    red: `${POLL_D} a 402 refusal is posted once, never retried`,
+  },
+  {
+    name: "polling adapter: the submission-refusal marker is never set (a refusal is retried)",
+    edits: [{ file: POLL, from: "      err.refusedSubmission = true;\n", to: "" }],
+    pkg: "@motebit/runtime",
+    test: T_POLL,
+    red: `${POLL_D} a 4xx refusal of the submission is posted once, never retried`,
+  },
+  {
+    name: "polling adapter: the 402 break matches '(HTTP 402)' in the message again",
+    edits: [
+      {
+        file: POLL,
+        from: POLL_BREAK,
+        to: '          if (lastError.refusedSubmission === true || lastError.message.includes("HTTP 402")) {\n',
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_POLL,
+    red: `${POLL_D} a worker's failed receipt whose text says '(HTTP 402)' is still retried on another worker`,
+  },
+  {
+    name: "polling adapter: the refusal break matches 'Relay task submission failed' again",
+    edits: [
+      {
+        file: POLL,
+        from: POLL_BREAK,
+        to: '          if (lastError.message.includes("Relay task submission failed") || lastError.refusedPayment === true) {\n',
+      },
+    ],
+    pkg: "@motebit/runtime",
+    test: T_POLL,
+    red: `${POLL_D} a worker's failed receipt whose text says 'Relay task submission failed' is still retried on another worker`,
+  },
+  {
+    name: "describeDelegateSubmit402 prints the 402 code raw (motebit delegate)",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: CODE_402,
+        to: "      `The relay refused payment (${code}): ${sanitizeRelayText(words).slice(0, 300)}`,\n",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_SAN,
+    red: `${SAN_CLI} a 402 code with raw control bytes is printed clean and capped at 64`,
+  },
+  {
+    name: "describeDelegateSubmit402 prints the 402 code raw (REPL /delegate)",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: CODE_402,
+        to: "      `The relay refused payment (${code}): ${sanitizeRelayText(words).slice(0, 300)}`,\n",
+      },
+    ],
+    pkg: "motebit",
+    test: T_REPL,
+    red: `${SAN_REPL} /delegate: a 402 code with raw control bytes is printed clean and capped at 64`,
+  },
+  {
+    name: "describeDelegateSubmit402 loses the code's 64-grapheme cap",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: CODE_402,
+        to: "      `The relay refused payment (${sanitizeRelayText(code)}): ${sanitizeRelayText(words).slice(0, 300)}`,\n",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_SAN,
+    red: `${SAN_CLI} a 402 code with raw control bytes is printed clean and capped at 64`,
+  },
+  {
+    name: "motebit delegate prints a discovery failure raw again",
+    edits: [
+      {
+        file: CLI_DELEGATE,
+        from: "        console.error(`Discovery failed (${discoverRes.status}): ${sanitizeRelayText(text)}`);\n",
+        to: "        console.error(`Discovery failed (${discoverRes.status}): ${text.slice(0, 200)}`);\n",
+      },
+    ],
+    pkg: "motebit",
+    test: T_CLI_SAN,
+    red: `${SAN_CLI} a discovery failure with raw control bytes in a non-JSON body prints clean and capped`,
+  },
+  {
+    name: "the REPL's relayFetch returns relay text raw again",
+    edits: [
+      {
+        file: REPL,
+        from: "    return { ok: false, status: resp.status, text: sanitizeRelayText(text) };\n",
+        to: "    return { ok: false, status: resp.status, text: text.slice(0, 200) };\n",
+      },
+    ],
+    pkg: "motebit",
+    test: T_REPL,
+    red: `${SAN_REPL} /discover: a relay failure with raw control bytes in a non-JSON body prints clean and capped`,
   },
 ];
 

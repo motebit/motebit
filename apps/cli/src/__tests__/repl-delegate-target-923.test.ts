@@ -140,3 +140,53 @@ describe("#923 PR 0 follow-up: REPL /delegate sanitizes a non-402 refusal (site 
     }
   });
 });
+
+describe("#923 PR 0 follow-up: REPL sanitizes relay text (402 code, relayFetch)", () => {
+  // eslint-disable-next-line no-control-regex
+  const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+  it("/delegate: a 402 code with raw control bytes is printed clean and capped at 64", async () => {
+    const printed: string[] = [];
+    const hostile402 = JSON.stringify({
+      error: "refused\u0007here",
+      code: "\u001b[31m" + "C".repeat(100) + "\u0007",
+      status: 402,
+    });
+    await replDelegate(OTHER, SELF, () => new Response(hostile402, { status: 402 }), printed);
+    expect(printed).toContain(
+      `The relay refused payment (${"C".repeat(64)}… (36 more characters)): refused here`,
+    );
+    for (const line of printed) expect(line).not.toMatch(CONTROL);
+  });
+
+  it("/discover: a relay failure with raw control bytes in a non-JSON body prints clean and capped", async () => {
+    const hostile = "\u001b]0;pwned\u0007\u001b[2Jrefused\u0007now " + "x".repeat(300);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(hostile, { status: 400 })),
+    );
+    const printed: string[] = [];
+    const record = (...a: unknown[]): void => {
+      printed.push(a.map(String).join(" "));
+    };
+    vi.spyOn(console, "log").mockImplementation(record);
+    vi.spyOn(console, "error").mockImplementation(record);
+    bindOperatorTokenForTest(
+      process.env["MOTEBIT_CONFIG_DIR"]!,
+      "http://relay.test",
+      "operator-token",
+    );
+    await handleSlashCommand(
+      "discover",
+      "",
+      {} as MotebitRuntime,
+      { syncUrl: "http://relay.test", syncToken: "operator-token" } as unknown as CliConfig,
+      undefined,
+      { moteDb: {} as MotebitDatabase, motebitId: SELF, mcpAdapters: [] } as ReplContext,
+    );
+    expect(printed).toContain(
+      `Discovery failed (400): refused now ${"x".repeat(188)}… (112 more characters)`,
+    );
+    for (const line of printed) expect(line).not.toMatch(CONTROL);
+  });
+});

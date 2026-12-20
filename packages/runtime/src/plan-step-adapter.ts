@@ -348,6 +348,15 @@ interface StepAttemptError extends Error {
   deliveryUncertain?: boolean;
   /** Positive evidence nothing more is owed under the key (#890 r4). */
   conclusive?: boolean;
+  /**
+   * The relay refused the submission before admission: a 402
+   * (`refusedPayment`) or any other non-5xx answer (`refusedSubmission`).
+   * Asking again asks the same question, so neither is retried. Set only
+   * where the submission's answer is read, never inferred from message text:
+   * a worker's failed `receipt.result` may contain any text (#923 PR 0).
+   */
+  refusedPayment?: boolean;
+  refusedSubmission?: boolean;
 }
 
 /**
@@ -463,6 +472,7 @@ function createPollingAdapter(opts: PollingAdapterConfig): StepDelegationAdapter
       const remedy = opts.describePaymentRequired?.(text) ?? text.slice(0, 200);
       const err: StepAttemptError = new Error(`${remedy} (HTTP 402)`);
       err.conclusive = true; // refused before admission
+      err.refusedPayment = true;
       throw err;
     }
     if (!resp.ok) {
@@ -474,6 +484,7 @@ function createPollingAdapter(opts: PollingAdapterConfig): StepDelegationAdapter
         `Relay task submission failed (${resp.status}): ${text.slice(0, 200)}`,
       );
       err.conclusive = true; // refused before admission
+      err.refusedSubmission = true;
       throw err;
     }
 
@@ -567,10 +578,10 @@ function createPollingAdapter(opts: PollingAdapterConfig): StepDelegationAdapter
           if (signal.aborted) throw new DelegationUndeterminedError(step.description, err);
           lastError = err instanceof Error ? err : new Error(String(err));
           if (lastError.failedAgentId) excludeAgents.push(lastError.failedAgentId);
-          if (
-            lastError.message.includes("Relay task submission failed") ||
-            lastError.message.includes("HTTP 402")
-          ) {
+          // A refusal before admission is not retried. Read from the typed
+          // markers set where the submission's answer is read, never from the
+          // message: a worker's failed receipt text can say anything.
+          if (lastError.refusedSubmission === true || lastError.refusedPayment === true) {
             break;
           }
           if (lastError.conclusive === true) {

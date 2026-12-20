@@ -418,7 +418,9 @@ export function describeDelegateSubmit402(
   }
   if (typeof code === "string" && code !== "INSUFFICIENT_FUNDS") {
     const words = typeof error === "string" ? error : bodyText;
-    return [`The relay refused payment (${code}): ${sanitizeRelayText(words).slice(0, 300)}`];
+    return [
+      `The relay refused payment (${sanitizeRelayText(code, 64)}): ${sanitizeRelayText(words).slice(0, 300)}`,
+    ];
   }
   if (codeless && worker === "unknown") {
     const p2p =
@@ -699,7 +701,7 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
       );
       if (!discoverRes.ok) {
         const text = await discoverRes.text();
-        console.error(`Discovery failed (${discoverRes.status}): ${text.slice(0, 200)}`);
+        console.error(`Discovery failed (${discoverRes.status}): ${sanitizeRelayText(text)}`);
         process.exit(1);
       }
       const discoverData = (await discoverRes.json()) as {
