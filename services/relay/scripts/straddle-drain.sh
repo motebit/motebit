@@ -50,18 +50,23 @@ census() {
     echo "census command failed (flyctl ssh console exit ${rc})" >&2
     return 1
   fi
-  # The census prints exactly one JSON line on success (an SSH banner, if
-  # any, is not JSON). Anything else — none, or more than one — is not a
-  # census this step can trust: fail closed, never pick one. A line counts as
-  # JSON whatever its leading whitespace, so an indented second census is
-  # still a second census.
-  local json_lines
-  json_lines="$(printf '%s\n' "${out}" | grep -cE '^[[:space:]]*\{')"
-  if [ "${json_lines}" -ne 1 ]; then
-    echo "census printed ${json_lines} JSON lines (exactly 1 required)" >&2
+  # The census line is identified by CONTENT, not shape: every line naming
+  # "blocking_count" is a census candidate, whatever precedes it (an ANSI
+  # escape, a banner, indentation). Exactly one is required, and that line,
+  # trimmed, must parse as ONE JSON object — a "banner {...}" line does not.
+  # Anything else is not a census this step can trust: fail closed, never
+  # pick one.
+  local census_lines
+  census_lines="$(printf '%s\n' "${out}" | grep -c '"blocking_count"')"
+  if [ "${census_lines}" -ne 1 ]; then
+    echo "census printed ${census_lines} census lines (exactly 1 required)" >&2
     return 1
   fi
-  line="$(printf '%s\n' "${out}" | grep -E '^[[:space:]]*\{')"
+  line="$(printf '%s\n' "${out}" | grep '"blocking_count"' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  if ! printf '%s' "${line}" | jq -se 'length == 1 and (.[0] | type == "object")' > /dev/null 2>&1; then
+    echo "census line is not one JSON object: ${line}" >&2
+    return 1
+  fi
   if ! printf '%s' "${line}" | jq -e '
       (.blocking_count | type == "number") and
       (.total_rows | type == "number") and

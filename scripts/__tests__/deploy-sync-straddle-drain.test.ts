@@ -256,6 +256,15 @@ describe("straddle-drain.sh (behaviour, fake flyctl)", () => {
       "two census JSON lines",
       { stdout: `${census([{ task_id: "t1", state: "pending" }])}\n${census([])}\n` },
     ],
+    // A clear census then an ANSI-prefixed blocking one: still two censuses
+    // (the line is identified by content, not by a leading `{`).
+    [
+      "an ANSI-prefixed second census line",
+      { stdout: `${census([])}\n\u001b[0m${census([{ task_id: "t1", state: "pending" }])}\n` },
+    ],
+    // One census line behind a banner on the SAME line: trimmed, it is not one
+    // JSON object, so it is not a census.
+    ["a banner before the census on one line", { stdout: `Connecting to fdaa::3 ${census([])}\n` }],
     // A clear census then an INDENTED blocking one: still two censuses (a
     // count of `^\{` lines alone would see one, read "clear" and pass).
     [

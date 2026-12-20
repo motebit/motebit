@@ -44,6 +44,15 @@ import {
   setRawPricing,
 } from "./executor-is-priced-worker.fixtures.js";
 import { COUNTED, NOT_COUNTED, seededRelayDbFile, tempDir } from "./straddle-census.fixtures.js";
+import { TaskQueue } from "../task-queue.js";
+
+/** Allocation rows for a task (a hold). */
+const allocationRows = (relay: Awaited<ReturnType<typeof newRelay>>, taskId: string): number =>
+  (
+    relay.moteDb.db
+      .prepare("SELECT COUNT(*) AS n FROM relay_allocations WHERE task_id = ?")
+      .get(taskId) as { n: number }
+  ).n;
 
 const logLines: string[] = [];
 beforeEach(() => {
@@ -208,13 +217,15 @@ describe("#923 PR 3a: the boot alarm", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Discovery that does not answer (cold review, item 1): the 503 is reached
-// through the REAL router — a peer whose /federation/v1/discover answers 500
-// on the wire — never through a mock of `fetchFederatedCandidates`.
+// The active-peer rule (founder decision 2026-12-19, superseding Q14). With
+// NO active federation peer the relay's knowledge is complete: an unmet
+// routing request is refused 402 before admission. With an active peer it is
+// admitted at price 0 and routing offers it only to a free federated worker,
+// or to nobody; admission never calls federated discovery.
 // ---------------------------------------------------------------------------
 
 /** Make every peer's discovery answer 500 (the transport, not the router). */
-function peerDiscoveryDown(): { restore: () => void } {
+function peerDiscoveryDown(): void {
   const inner = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
     const url =
@@ -222,32 +233,23 @@ function peerDiscoveryDown(): { restore: () => void } {
     if (url.includes("/federation/v1/discover")) return new Response("down", { status: 500 });
     return inner(input, init);
   });
-  return { restore: () => vi.stubGlobal("fetch", inner) };
 }
 
-describe("#923 PR 3a: a peer whose discovery does not answer (503 before admission)", () => {
-  it("only a priced local worker and a peer whose discovery answers 500: 503 TASK_ROUTING_UNAVAILABLE, nothing admitted, the key freed", async () => {
-    const { relayA } = await peeredPair();
-    const p = await newAgent(relayA);
-    const c = await newAgent(relayA);
+describe("#923 PR 3a: the active-peer rule (admission)", () => {
+  it("(a) no active peers, only a priced local worker: 402 TASK_P2P_PROOF_REQUIRED before admission", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const c = await newAgent(relay);
     const cMcp = await recordingServer();
-    await list(relayA, c, { unitCost: 0.5, endpoint: cMcp.url });
-    const down = peerDiscoveryDown();
-    const key = crypto.randomUUID();
-    const s = await submit(relayA, p.motebitId, p.motebitId, {}, { "Idempotency-Key": key });
-    expect(s.status, JSON.stringify(s.body)).toBe(503);
-    expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
-    expect(queuedByPrompt(relayA, s.prompt)).toBe(0);
+    await list(relay, c, { unitCost: 0.5, endpoint: cMcp.url });
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(402);
+    expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
     expect(cMcp.requests).toEqual([]);
-    // The key is free: the same key, with the peer answering again, is a
-    // fresh submission (no free worker anywhere: 402), never a replay of 503.
-    down.restore();
-    const again = await submit(relayA, p.motebitId, p.motebitId, {}, { "Idempotency-Key": key });
-    expect(again.status, JSON.stringify(again.body)).toBe(402);
-    expect(again.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
   });
 
-  it("the self-lister exemption overrides it: a peer down, the requester lists the cap itself: 201", async () => {
+  it("the self-lister exemption: an active peer whose discovery is down, the requester lists the cap itself: 201", async () => {
     const { relayA } = await peeredPair();
     const p = await newAgent(relayA);
     await list(relayA, p, { unitCost: 0 });
@@ -258,7 +260,7 @@ describe("#923 PR 3a: a peer whose discovery does not answer (503 before admissi
     expect(s.status, JSON.stringify(s.body)).toBe(201);
   });
 
-  it("a free local worker is read first: a peer down does not refuse the request", async () => {
+  it("a free local worker is read first: an active peer whose discovery is down does not change the outcome (201)", async () => {
     const { relayA } = await peeredPair();
     const p = await newAgent(relayA);
     const d = await newAgent(relayA);
@@ -269,24 +271,19 @@ describe("#923 PR 3a: a peer whose discovery does not answer (503 before admissi
     expect(s.status, JSON.stringify(s.body)).toBe(201);
   });
 
-  it("a peer that ANSWERED with only a priced candidate is not a failure: 402, not 503", async () => {
+  it("an active peer answering with only a priced candidate: 201 at price 0, no hold, never forwarded to it", async () => {
     const { relayA, relayB } = await peeredPair();
     const p = await newAgent(relayA);
     const x = await newAgent(relayB);
     await list(relayB, x, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
+    const xSock = fakeSocket(relayB, x.motebitId);
     const s = await submit(relayA, p.motebitId, p.motebitId);
-    expect(s.status, JSON.stringify(s.body)).toBe(402);
-    expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
-  });
-
-  it("a relay with no active peers never answers 503: only a priced local worker is a 402", async () => {
-    const relay = await newRelay();
-    const p = await newAgent(relay);
-    const c = await newAgent(relay);
-    await list(relay, c, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
-    const s = await submit(relay, p.motebitId, p.motebitId);
-    expect(s.status, JSON.stringify(s.body)).toBe(402);
-    expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    const taskId = s.body.task_id as string;
+    expect(new TaskQueue(relayA.moteDb.db).get(taskId)?.price_snapshot).toBeUndefined();
+    expect(allocationRows(relayA, taskId)).toBe(0);
+    await sleep(400);
+    expect(taskRequestsIn(xSock.frames), "the priced remote is never forwarded it").toEqual([]);
   });
 });
 
@@ -362,19 +359,21 @@ describe("#923 PR 3a: multi-capability, free for the first cap but priced for th
 });
 
 // ---------------------------------------------------------------------------
-// Stub peers (cold review, round 2): real `node:http` servers on 127.0.0.1,
-// inserted as ACTIVE `relay_peers` rows, so discovery runs through the real
-// router and the real transport — a timeout, malformed JSON, a refusal, a
-// complete answer and a full page.
+// Stub peers: real `node:http` servers on 127.0.0.1, inserted as
+// `relay_peers` rows, so Phase 1's federated discovery runs through the real
+// router and the real transport. With an active peer admission admits at 0
+// and never calls discovery; Phase 1 forwards only to a free federated worker
+// holding every capability (`peerFreeFor`, the origin's all-caps filter).
 // ---------------------------------------------------------------------------
 
 type StubHandler = (path: string, body: string, res: ServerResponse) => void;
 type TestRelay = Awaited<ReturnType<typeof newRelay>>;
 
-/** A stub peer relay on 127.0.0.1; `handle` answers each request (or never does). */
+/** A stub peer relay on 127.0.0.1; `handle` answers each request. */
 async function stubPeer(
   relay: TestRelay,
   handle: StubHandler,
+  state: "active" | "suspended" = "active",
 ): Promise<{ id: string; url: string; requests: Array<{ path: string; body: string }> }> {
   const requests: Array<{ path: string; body: string }> = [];
   const sockets = new Set<Socket>();
@@ -405,9 +404,17 @@ async function stubPeer(
   relay.moteDb.db
     .prepare(
       `INSERT INTO relay_peers (peer_relay_id, public_key, endpoint_url, display_name, state, missed_heartbeats, agent_count, trust_score, peered_at, last_heartbeat_at)
-       VALUES (?, ?, ?, ?, 'active', 0, 0, 0.5, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, 0, 0, 0.5, ?, ?)`,
     )
-    .run(id, bytesToHex((await generateKeypair()).publicKey), url, id, Date.now(), Date.now());
+    .run(
+      id,
+      bytesToHex((await generateKeypair()).publicKey),
+      url,
+      id,
+      state,
+      Date.now(),
+      Date.now(),
+    );
   return { id, url, requests };
 }
 
@@ -434,8 +441,8 @@ const remoteAgent = (
   source_relay: "stub",
 });
 
-const countRows = (relay: TestRelay, table: string): number =>
-  (relay.moteDb.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+const forwardsTo = (stub: { requests: Array<{ path: string; body: string }> }): string[] =>
+  stub.requests.filter((r) => r.path.includes("/federation/v1/task/forward")).map((r) => r.body);
 
 /** A local priced worker C with a recording MCP endpoint. */
 async function pricedLocal(relay: TestRelay, caps = [CAP]): Promise<{ requests: string[] }> {
@@ -445,63 +452,50 @@ async function pricedLocal(relay: TestRelay, caps = [CAP]): Promise<{ requests: 
   return mcp;
 }
 
-describe("#923 PR 3a: stub peers on the wire (discovery outcomes)", () => {
-  it("a peer that times out: 503, nothing queued, no idempotency claim held, no allocation", async () => {
+describe("#923 PR 3a: stub peers on the wire (the active-peer rule)", () => {
+  it("(b) one active peer offering no worker, only a priced local worker: 201 at price 0, no hold, priced C untouched, nothing forwarded", async () => {
     const relay = await newRelay();
     const p = await newAgent(relay);
     const cMcp = await pricedLocal(relay);
-    await stubPeer(relay, () => {
-      /* never answers: the router's 5 s discovery timeout fires */
-    });
-    const s = await submit(relay, p.motebitId, p.motebitId);
-    expect(s.status, JSON.stringify(s.body)).toBe(503);
-    expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
-    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
-    expect(countRows(relay, "relay_idempotency_keys"), "the key is freed").toBe(0);
-    expect(countRows(relay, "relay_allocations")).toBe(0);
-    expect(cMcp.requests).toEqual([]);
-  }, 20_000);
-
-  it("a peer that answers 200 with malformed JSON: 503", async () => {
-    const relay = await newRelay();
-    const p = await newAgent(relay);
-    await pricedLocal(relay);
-    await stubPeer(relay, (_path, _body, res) => {
-      reply(res, 200, '{"agents": [ not json');
-    });
-    const s = await submit(relay, p.motebitId, p.motebitId);
-    expect(s.status, JSON.stringify(s.body)).toBe(503);
-    expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
-    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
-  });
-
-  it("mixed peers: one refuses, another answers with a free remote — 201, routed to the free remote, priced local C untouched", async () => {
-    const relay = await newRelay();
-    const p = await newAgent(relay);
-    const cMcp = await pricedLocal(relay);
-    await stubPeer(relay, (_path, _body, res) => {
-      reply(res, 500, { error: "down" });
-    });
-    const free = remoteAgent([CAP], [{ capability: CAP, unit_cost: 0 }]);
-    const good = await stubPeer(relay, discoverAnswer([free]));
+    const peer = await stubPeer(relay, discoverAnswer([]));
     const s = await submit(relay, p.motebitId, p.motebitId);
     expect(s.status, JSON.stringify(s.body)).toBe(201);
-    expect(
-      await waitFor(() =>
-        good.requests.some((r) => r.path.includes("/federation/v1/task/forward")),
-      ),
-      "the task is forwarded to the peer hosting the free remote",
-    ).toBe(true);
-    const forward = good.requests.find((r) => r.path.includes("/federation/v1/task/forward"))!;
-    expect(forward.body).toContain(free.motebit_id as string);
-    await sleep(200);
-    expect(cMcp.requests, "the priced local worker is never handed the task").toEqual([]);
+    const taskId = s.body.task_id as string;
+    expect(new TaskQueue(relay.moteDb.db).get(taskId)?.price_snapshot).toBeUndefined();
+    expect(allocationRows(relay, taskId), "no hold").toBe(0);
+    await sleep(400);
+    expect(cMcp.requests, "the priced local worker is never handed it").toEqual([]);
+    expect(forwardsTo(peer), "no free worker at the peer: no forward").toEqual([]);
   });
 
-  it("multi-cap federated admission: the peer's only candidate is free for CAP and priced for CAP2 — 402", async () => {
+  it("(c) an active peer offering a free all-caps worker: 201, forwarded to it", async () => {
     const relay = await newRelay();
     const p = await newAgent(relay);
-    await stubPeer(
+    const cMcp = await pricedLocal(relay, [CAP, CAP2]);
+    const free = remoteAgent(
+      [CAP, CAP2],
+      [
+        { capability: CAP, unit_cost: 0 },
+        { capability: CAP2, unit_cost: 0 },
+      ],
+    );
+    const peer = await stubPeer(relay, discoverAnswer([free]));
+    const s = await submit(relay, p.motebitId, p.motebitId, {
+      required_capabilities: [CAP, CAP2],
+    });
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    expect(await waitFor(() => forwardsTo(peer).length > 0), "forwarded to the free remote").toBe(
+      true,
+    );
+    expect(forwardsTo(peer)[0]).toContain(free.motebit_id as string);
+    await sleep(200);
+    expect(cMcp.requests).toEqual([]);
+  });
+
+  it("(d) an active peer offering only a worker free for CAP and priced for CAP2: 201, never forwarded to it", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    const peer = await stubPeer(
       relay,
       discoverAnswer([
         remoteAgent(
@@ -516,35 +510,50 @@ describe("#923 PR 3a: stub peers on the wire (discovery outcomes)", () => {
     const s = await submit(relay, p.motebitId, p.motebitId, {
       required_capabilities: [CAP, CAP2],
     });
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    expect(allocationRows(relay, s.body.task_id as string)).toBe(0);
+    await sleep(400);
+    expect(forwardsTo(peer), "priced for CAP2: never forwarded").toEqual([]);
+  });
+
+  it("(e) a SUSPENDED-only peer counts as no active peers: 402 before admission", async () => {
+    const relay = await newRelay();
+    const p = await newAgent(relay);
+    await pricedLocal(relay);
+    await stubPeer(relay, discoverAnswer([]), "suspended");
+    const s = await submit(relay, p.motebitId, p.motebitId);
     expect(s.status, JSON.stringify(s.body)).toBe(402);
     expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
     expect(queuedByPrompt(relay, s.prompt)).toBe(0);
   });
 
-  it("all-caps membership at the origin: a free remote holding only CAP does not make a [CAP, CAP2] request meetable — 402", async () => {
+  it("mixed peers: one refuses, another answers with a free remote — 201, forwarded to the free remote, priced local C untouched", async () => {
     const relay = await newRelay();
     const p = await newAgent(relay);
-    await pricedLocal(relay, [CAP, CAP2]);
-    await stubPeer(relay, discoverAnswer([remoteAgent([CAP], [])]));
-    const s = await submit(relay, p.motebitId, p.motebitId, {
-      required_capabilities: [CAP, CAP2],
+    const cMcp = await pricedLocal(relay);
+    await stubPeer(relay, (_path, _body, res) => {
+      reply(res, 500, { error: "down" });
     });
-    expect(s.status, JSON.stringify(s.body)).toBe(402);
-    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+    const free = remoteAgent([CAP], [{ capability: CAP, unit_cost: 0 }]);
+    const good = await stubPeer(relay, discoverAnswer([free]));
+    const s = await submit(relay, p.motebitId, p.motebitId);
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    expect(await waitFor(() => forwardsTo(good).length > 0)).toBe(true);
+    expect(forwardsTo(good)[0]).toContain(free.motebit_id as string);
+    await sleep(200);
+    expect(cMcp.requests, "the priced local worker is never handed the task").toEqual([]);
   });
 
-  it("limit20multi: a peer answer that fills the page (20 CAP-only agents) is not complete — 503, not 402", async () => {
+  it("all-caps membership at the origin: a free remote holding only CAP is never forwarded a [CAP, CAP2] request (201)", async () => {
     const relay = await newRelay();
     const p = await newAgent(relay);
     await pricedLocal(relay, [CAP, CAP2]);
-    // The peer limits its CAP query to 20 BEFORE the origin's [CAP, CAP2]
-    // filter: a free [CAP, CAP2] agent may sit past the page.
-    await stubPeer(relay, discoverAnswer(Array.from({ length: 20 }, () => remoteAgent([CAP], []))));
+    const peer = await stubPeer(relay, discoverAnswer([remoteAgent([CAP], [])]));
     const s = await submit(relay, p.motebitId, p.motebitId, {
       required_capabilities: [CAP, CAP2],
     });
-    expect(s.status, JSON.stringify(s.body)).toBe(503);
-    expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
-    expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    await sleep(400);
+    expect(forwardsTo(peer), "the CAP-only remote is never forwarded it").toEqual([]);
   });
 });

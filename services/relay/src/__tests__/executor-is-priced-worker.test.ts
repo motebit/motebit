@@ -717,16 +717,36 @@ describe("#923 PR 3a: refusals before admission", () => {
     });
   });
 
-  it("[cell 23][3a] discovery error with no free local worker: 503 TASK_ROUTING_UNAVAILABLE before admission", async () => {
+  // Founder decision 2026-12-19 supersedes Q14: the design's expectation here
+  // was "503 before admission". A relay with an active federation peer does
+  // not know there is no free worker anywhere, so it admits the routing
+  // request at price 0 (as main does) and routing offers it only to a free
+  // worker, or to nobody; it never reaches a priced one and holds nothing.
+  it("[cell 23][3a] discovery error, an active peer, no free local worker: 201 at price 0, no hold, nothing forwarded to a priced worker (founder decision 2026-12-19 supersedes Q14)", async () => {
     const relay = await newRelay();
     const p = await newAgent(relay);
-    await worker(relay, { unitCost: 0.5 });
+    const c = await worker(relay, { unitCost: 0.5 });
+    // One ACTIVE peer (never contacted: the fault rejects discovery itself).
+    relay.moteDb.db
+      .prepare(
+        `INSERT INTO relay_peers (peer_relay_id, public_key, endpoint_url, display_name, state, missed_heartbeats, agent_count, trust_score, peered_at, last_heartbeat_at)
+         VALUES (?, ?, 'http://127.0.0.1:1', 'cell23', 'active', 0, 0, 0.5, ?, ?)`,
+      )
+      .run(
+        `cell23-${crypto.randomUUID()}`,
+        bytesToHex((await generateKeypair()).publicKey),
+        Date.now(),
+        Date.now(),
+      );
     discoveryFault.on = true;
     const s = await submit(relay, p.motebitId, p.motebitId);
+    await sleep(300);
     await verdict(() => {
-      expect(s.status).toBe(503);
-      expect(s.body.code).toBe("TASK_ROUTING_UNAVAILABLE");
-      expect(queuedByPrompt(relay, s.prompt)).toBe(0);
+      expect(s.status, JSON.stringify(s.body)).toBe(201);
+      const taskId = s.body.task_id as string;
+      expect(entryOf(relay, taskId)?.price_snapshot, "priced 0").toBeUndefined();
+      expect(allocationsFor(relay, taskId), "no hold").toBe(0);
+      expect(c.mcp.requests, "the priced worker is never handed it").toEqual([]);
     });
   });
 
@@ -745,7 +765,11 @@ describe("#923 PR 3a: refusals before admission", () => {
     });
   });
 
-  it("[cell 42][3a] federated unknown pricing (null, and no pricing key) is not free: never forwarded; counted for the 402", async () => {
+  // The admission half of this cell changed with the founder decision of
+  // 2026-12-19 (supersedes Q14): its expectation was "counted for the 402".
+  // With an active peer the relay admits the routing request at 0; the
+  // unknown-priced remotes are still never forwarded it, and it holds nothing.
+  it("[cell 42][3a] federated unknown pricing (null, and no pricing key) is not free: never forwarded; with an active peer the request is admitted at 0, holding nothing (founder decision 2026-12-19 supersedes Q14)", async () => {
     let yId = "";
     const { relayA, relayB } = await peeredPair((url, json) => {
       if (!url.includes("/federation/v1/discover")) return json;
@@ -769,8 +793,10 @@ describe("#923 PR 3a: refusals before admission", () => {
     await verdict(() => {
       expect(taskRequestsIn(xSock.frames), "pricing: null is not free").toEqual([]);
       expect(taskRequestsIn(ySock.frames), "absent pricing is not free").toEqual([]);
-      expect(s.status, "no free worker, unknown-priced others: 402 before admission").toBe(402);
-      expect(queuedByPrompt(relayA, s.prompt)).toBe(0);
+      expect(s.status, "an active peer: admitted at 0").toBe(201);
+      const taskId = s.body.task_id as string;
+      expect(entryOf(relayA, taskId)?.price_snapshot, "priced 0").toBeUndefined();
+      expect(allocationsFor(relayA, taskId), "no hold").toBe(0);
     });
   });
 

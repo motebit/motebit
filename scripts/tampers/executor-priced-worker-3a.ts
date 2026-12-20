@@ -22,8 +22,11 @@
  *     6, 26, 31 and the Phase 3 pin.
  *   - `routingRequestAdmissible` (routing-request.ts) and its refusal: M8
  *     admit when unmeetable, M9 refuse after COMMIT, M10 409, M42 no P2P
- *     line, M25 discovery error admits, M47 the no-caps check runs, M48 (the
- *     3a direction) the exemption removed. Red: cells 9, 23, 33, 34.
+ *     line, M47 the no-caps check runs, M48 (the 3a direction) the
+ *     exemption removed; and the active-peer rule (founder decision
+ *     2026-12-19, superseding Q14): (i) the check inverted, (ii) the
+ *     no-active-peers branch admits, a suspended peer counted as active.
+ *     Red: cells 9, 33, 34 and the active-peer pins.
  *   - the two readers of a peer's `pricing` (tasks.ts): M64 (a) / (b) the
  *     optional chaining dropped. Red: cell 42 (a), (b).
  *   - `getListingUnitCost` (tasks.ts): M62 throws on a malformed listing.
@@ -76,26 +79,21 @@ const CELL = {
   c4: `${TERMS} [cell 4][3a] C (x402): a label's x402-paid submission is pinned to the pricing agent`,
   c25: `${TERMS} [cell 25][3a] x402 gate: a routing request on a priced self-lister is never charged`,
   c9: `${REFUSE} [cell 9][3a] unmeetable, not exempt: 402 TASK_P2P_PROOF_REQUIRED before admission through both runtime adapters, P2P remedy first`,
-  c23: `${REFUSE} [cell 23][3a] discovery error with no free local worker: 503 TASK_ROUTING_UNAVAILABLE before admission`,
   c34: `${REFUSE} [cell 34][3a, 3b] exemption (3a): a self-lister with only priced others is admitted at 0 and runs on itself`,
-  c42: `${REFUSE} [cell 42][3a] federated unknown pricing (null, and no pricing key) is not free: never forwarded; counted for the 402`,
+  c42: `${REFUSE} [cell 42][3a] federated unknown pricing (null, and no pricing key) is not free: never forwarded; with an active peer the request is admitted at 0, holding nothing (founder decision 2026-12-19 supersedes Q14)`,
   c42a: `${REFUSE} [cell 42 (a)][3a] a federated P2P submission to a remote with null pricing: 400 before admission, never a 500`,
   c42b: `${REFUSE} [cell 42 (b)][3a] a PINNED non-P2P remote with null pricing forwards as main does, with no forward error swallowed`,
   c28: `${LABEL} [cell 28][3a, 3b] an unknown-id submitter counts as a label (3a): a routing request, never pinned; with only priced C, 402 and C never runs it`,
   c43: `${FALLBACK} [cell 43][lock from PR 1; guards PR 6] settleSubAnswer on a malformed listing: settles the parent, throws nothing, locks nothing, moves no money`,
 };
-const DISC = "#923 PR 3a: a peer whose discovery does not answer (503 before admission)";
+const ACTIVE = "#923 PR 3a: the active-peer rule (admission)";
 const MULTI = "#923 PR 3a: multi-capability, free for the first cap but priced for the second";
-const STUB = "#923 PR 3a: stub peers on the wire (discovery outcomes)";
+const STUB = "#923 PR 3a: stub peers on the wire (the active-peer rule)";
 const PIN = {
-  stubMixed: `${STUB} mixed peers: one refuses, another answers with a free remote — 201, routed to the free remote, priced local C untouched`,
-  stubMalformed: `${STUB} a peer that answers 200 with malformed JSON: 503`,
-  stubAllCaps: `${STUB} all-caps membership at the origin: a free remote holding only CAP does not make a [CAP, CAP2] request meetable — 402`,
-  stubMultiCap: `${STUB} multi-cap federated admission: the peer's only candidate is free for CAP and priced for CAP2 — 402`,
-  stubLimit20Multi: `${STUB} limit20multi: a peer answer that fills the page (20 CAP-only agents) is not complete — 503, not 402`,
-  peerDown503: `${DISC} only a priced local worker and a peer whose discovery answers 500: 503 TASK_ROUTING_UNAVAILABLE, nothing admitted, the key freed`,
-  exemptionOverrides503: `${DISC} the self-lister exemption overrides it: a peer down, the requester lists the cap itself: 201`,
-  noPeersNever503: `${DISC} a relay with no active peers never answers 503: only a priced local worker is a 402`,
+  noPeers402: `${ACTIVE} (a) no active peers, only a priced local worker: 402 TASK_P2P_PROOF_REQUIRED before admission`,
+  stubNoWorker: `${STUB} (b) one active peer offering no worker, only a priced local worker: 201 at price 0, no hold, priced C untouched, nothing forwarded`,
+  stubSuspended: `${STUB} (e) a SUSPENDED-only peer counts as no active peers: 402 before admission`,
+  stubAllCaps: `${STUB} all-caps membership at the origin: a free remote holding only CAP is never forwarded a [CAP, CAP2] request (201)`,
   multiPhase3: `${MULTI} Phase 3: a registered worker priced for CAP2 is never handed a [CAP, CAP2] routing request by the MCP fallback`,
   multiFederated: `${MULTI} Phase 1 federated: a remote priced for CAP2 is never forwarded a [CAP, CAP2] routing request`,
   multiAdmission: `${MULTI} admission: with only a worker priced for CAP2, a [CAP, CAP2] routing request is refused 402 before admission`,
@@ -263,10 +261,59 @@ const TAMPERS: TamperEntry[] = [
   cell("M8: admit when unmeetable", CELL.c9, [
     {
       file: ADMISSIBLE,
-      from: '    return { ok: false, refusal: "unmeetable" };\n',
-      to: "    return { ok: true };\n",
+      from: '  if (localOthers.length > 0) return { ok: false, refusal: "unmeetable" };\n',
+      to: "  if (localOthers.length > 0) return { ok: true };\n",
     },
   ]),
+  // ── Founder decision 2026-12-19: the active-peer rule ───────────────────
+  cell(
+    "(i) the active-peer check inverted (402 with peers present, admitted without)",
+    PIN.noPeers402,
+    [
+      {
+        file: ADMISSIBLE,
+        from: "  if (hasActivePeer(db)) return { ok: true };\n",
+        to: "  if (!hasActivePeer(db)) return { ok: true };\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "(ii) the no-active-peers branch admits instead of refusing 402",
+    PIN.noPeers402,
+    [
+      {
+        file: ADMISSIBLE,
+        from: '  if (localOthers.length > 0) return { ok: false, refusal: "unmeetable" };\n',
+        to: "  if (localOthers.length > 0) return { ok: true };\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "(i') the active-peer check inverted: with an active peer offering no worker, the request is refused 402",
+    PIN.stubNoWorker,
+    [
+      {
+        file: ADMISSIBLE,
+        from: "  if (hasActivePeer(db)) return { ok: true };\n",
+        to: "  if (!hasActivePeer(db)) return { ok: true };\n",
+      },
+    ],
+    PINS,
+  ),
+  cell(
+    "(e) a suspended peer counted as active (the state clause dropped)",
+    PIN.stubSuspended,
+    [
+      {
+        file: ADMISSIBLE,
+        from: `  return db.prepare("SELECT 1 FROM relay_peers WHERE state = 'active' LIMIT 1").get() != null;\n`,
+        to: `  return db.prepare("SELECT 1 FROM relay_peers LIMIT 1").get() != null;\n`,
+      },
+    ],
+    PINS,
+  ),
   cell("M9: the unmeetable refusal made after COMMIT", CELL.c9, [
     {
       file: TASKS,
@@ -296,13 +343,6 @@ const TAMPERS: TamperEntry[] = [
       file: TASKS,
       from: "To hire a priced worker, pay it P2P: submit with",
       to: "To hire a priced worker, pay it onchain: submit with",
-    },
-  ]),
-  cell("M25: a discovery error admits", CELL.c23, [
-    {
-      file: ADMISSIBLE,
-      from: '    return { ok: false, refusal: "discovery_unavailable", cause };\n',
-      to: "    return { ok: true };\n",
     },
   ]),
   cell("M47: the no-caps check runs", CELL.c33, [
@@ -369,7 +409,7 @@ const TAMPERS: TamperEntry[] = [
     PINS,
   ),
   cell(
-    "T6: the Phase 1 federated filter prices only the first cap",
+    "T6 / (iii): the Phase 1 federated filter prices only the first cap",
     PIN.multiFederated,
     [
       {
@@ -400,100 +440,9 @@ const TAMPERS: TamperEntry[] = [
     },
   ]),
 
-  // ── Cold review round 1: the 503 through the real router ────────────────
+  // ── Phase 1 federated on the wire (stub peers) ──────────────────────────
   cell(
-    "503: a peer that did not answer is ignored by admission (402 instead)",
-    PIN.peerDown503,
-    [
-      {
-        file: ADMISSIBLE,
-        from: "  if (unknownPeers.length > 0) {\n",
-        to: "  if ((false as boolean) && unknownPeers.length > 0) {\n",
-      },
-    ],
-    PINS,
-  ),
-  cell(
-    "503: a non-2xx discovery answer is not recorded as a failed peer",
-    PIN.peerDown503,
-    [
-      {
-        file: ROUTING,
-        from: "        if (!resp.ok) {\n          failedPeers.push(peer.peer_relay_id);\n",
-        to: "        if (!resp.ok) {\n",
-      },
-    ],
-    PINS,
-  ),
-  cell(
-    "503: the failed-peer check runs before the exemption (the exemption no longer overrides it)",
-    PIN.exemptionOverrides503,
-    [
-      {
-        file: ADMISSIBLE,
-        from: "  if (excludedExecutor != null && local.has(excludedExecutor)) return { ok: true };\n",
-        to: "  if (excludedExecutor != null && local.has(excludedExecutor) && (await input.fetchFederated([...caps])).failedPeers.length === 0) return { ok: true };\n",
-      },
-    ],
-    PINS,
-  ),
-  cell(
-    "503: a relay with no active peers is read as discovery unavailable",
-    PIN.noPeersNever503,
-    [
-      {
-        file: ADMISSIBLE,
-        from: "  if (unknownPeers.length > 0) {\n",
-        to: "  if (unknownPeers.length > 0 || federated.length === 0) {\n",
-      },
-    ],
-    PINS,
-  ),
-  {
-    name: "drain: two census lines read as one (the last one taken)",
-    edits: [
-      {
-        file: DRAIN,
-        from: '  if [ "${json_lines}" -ne 1 ]; then\n',
-        to: '  if [ "${json_lines}" -lt 1 ]; then\n',
-      },
-      {
-        file: DRAIN,
-        from: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^[[:space:]]*\\{')\"\n",
-        to: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^[[:space:]]*\\{' | tail -n 1)\"\n",
-      },
-    ],
-    test: DRAIN_TEST,
-    red: `${D} fails closed when two census JSON lines`,
-  },
-
-  // ── Cold review round 2: the 503 law on the wire (stub peers) ───────────
-  cell(
-    "MA: unknown peers are checked before the free federated candidate (a free remote refused)",
-    PIN.stubMixed,
-    [
-      {
-        file: ADMISSIBLE,
-        from: "  if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, caps))) return { ok: true };\n",
-        to: '  if (unknownPeers.length > 0) {\n    return { ok: false, refusal: "discovery_unavailable", cause: null };\n  }\n  if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, caps))) return { ok: true };\n',
-      },
-    ],
-    PINS,
-  ),
-  cell(
-    "MC: a thrown discovery (timeout, unreadable body) is not recorded as a failed peer",
-    PIN.stubMalformed,
-    [
-      {
-        file: ROUTING,
-        from: "        failedPeers.push(peer.peer_relay_id);\n        return []; // Best-effort: peer failure doesn't block local routing\n",
-        to: "        return []; // Best-effort: peer failure doesn't block local routing\n",
-      },
-    ],
-    PINS,
-  ),
-  cell(
-    "MD: the origin's all-caps membership filter on peer agents dropped",
+    "MD: the origin's all-caps membership filter on peer agents dropped (Phase 1 forwards a CAP-only remote)",
     PIN.stubAllCaps,
     [
       {
@@ -504,50 +453,26 @@ const TAMPERS: TamperEntry[] = [
     ],
     PINS,
   ),
-  cell(
-    "ME: the admission federated filter prices only the first cap",
-    PIN.stubMultiCap,
-    [
-      {
-        file: ADMISSIBLE,
-        from: "  if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, caps))) return { ok: true };\n",
-        to: "  if (fedOthers.some((c) => peerFreeFor(c.profile.listing?.pricing, [caps[0]!]))) return { ok: true };\n",
-      },
-    ],
-    PINS,
-  ),
-  cell(
-    "F3: a peer answer that fills the page is read as complete",
-    PIN.stubLimit20Multi,
-    [
-      {
-        file: ROUTING,
-        from: "        if (data.agents.length >= DISCOVER_PAGE_LIMIT) incompletePeers.push(peer.peer_relay_id);\n",
-        to: "",
-      },
-    ],
-    PINS,
-  ),
   {
-    // The whole F5 change reverted (count AND extraction back to `^\{`):
-    // measured, reverting the count alone stays green, because the extraction
-    // still picks up the indented line and the two-document census then reads
-    // as not clear — so that half alone is not the fix this pins.
-    name: "F5: an indented census line is neither counted nor read",
+    // The census line is identified by content; this reverts to the shape
+    // rule (lines starting with optional whitespace and `{`), under which an
+    // ANSI-prefixed second census is not counted and the first one, clear,
+    // is read as the census.
+    name: "drain: the census line found by shape, not by content",
     edits: [
       {
         file: DRAIN,
-        from: "  json_lines=\"$(printf '%s\\n' \"${out}\" | grep -cE '^[[:space:]]*\\{')\"\n",
-        to: "  json_lines=\"$(printf '%s\\n' \"${out}\" | grep -cE '^\\{')\"\n",
+        from: '  census_lines="$(printf \'%s\\n\' "${out}" | grep -c \'"blocking_count"\')"\n',
+        to: "  census_lines=\"$(printf '%s\\n' \"${out}\" | grep -cE '^[[:space:]]*\\{')\"\n",
       },
       {
         file: DRAIN,
-        from: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^[[:space:]]*\\{')\"\n",
-        to: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^\\{')\"\n",
+        from: "  line=\"$(printf '%s\\n' \"${out}\" | grep '\"blocking_count\"' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')\"\n",
+        to: "  line=\"$(printf '%s\\n' \"${out}\" | grep -E '^[[:space:]]*\\{' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')\"\n",
       },
     ],
     test: DRAIN_TEST,
-    red: `${D} fails closed when an indented second census JSON line`,
+    red: `${D} fails closed when an ANSI-prefixed second census line`,
   },
 
   // ── The drain gate ──────────────────────────────────────────────────────

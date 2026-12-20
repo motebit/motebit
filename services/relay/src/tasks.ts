@@ -760,10 +760,9 @@ function rankerView(p: FederatedCandidateProfile): CandidateProfile {
  * (#923 PR 3a, §4.1). Unmeetable: 402 `TASK_P2P_PROOF_REQUIRED`, the P2P
  * remedy FIRST, then — on a self-path request, which never names a target —
  * how to run the task on the submitter itself: `target_agent = <its own id>`.
- * Discovery unavailable: 503 `TASK_ROUTING_UNAVAILABLE`.
  */
 function routingRefusal(
-  admission: Extract<RoutingAdmission, { ok: false }>,
+  _admission: Extract<RoutingAdmission, { ok: false }>,
   ctx: {
     caps: readonly string[];
     selfPath: boolean;
@@ -772,14 +771,6 @@ function routingRefusal(
   },
 ): TaskError {
   const caps = ctx.caps.join(", ");
-  if (admission.refusal === "discovery_unavailable") {
-    return new TaskError(
-      "TASK_ROUTING_UNAVAILABLE",
-      `No free local worker offers [${caps}] and federated discovery is unavailable, so this routing request cannot be placed now. Nothing was admitted and nothing was charged; retry the same request (its Idempotency-Key is free).`,
-      503,
-      { cause: admission.cause },
-    );
-  }
   const others = ctx.selfPath ? "other than you" : `other than ${ctx.pathAgentId}`;
   const p2p = `No worker ${others} offers [${caps}] for free, and the relay routes an unpinned request only to free workers. To hire a priced worker, pay it P2P: submit with target_agent set to that worker's id and a payment_proof (the delegator settles the worker and the platform fee onchain in one atomic transaction).`;
   const self = ctx.selfPath
@@ -3784,19 +3775,19 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
       );
     }
 
-    // === #923 PR 3a: a routing request must be meetable, decided BEFORE
+    // === #923 PR 3a: a routing request with no free worker, decided BEFORE
     // admission (routing-request.ts; spec/delegation-v1.md 1.6). A routing
     // request holds no price, so it may run only on a worker free for every
-    // required capability. None (other than the party that asked for
-    // routing), with priced or unknown-priced workers present: 402, P2P
-    // first. Discovery failed with no free local worker: 503. Both refuse
-    // before any task exists, so the key is freed; nothing below COMMIT
-    // refuses a routing request for want of a free worker.
+    // required capability. With no active federation peers the relay's
+    // knowledge is complete: no free worker (other than the party that asked
+    // for routing) but priced or unknown-priced ones is a 402, P2P first,
+    // before any task exists (the key is freed). With active peers it is
+    // admitted at 0 and routing finds a free federated worker or none.
+    // Nothing below COMMIT refuses a routing request for want of a free worker.
     if (terms.routingRequest) {
       const routingCaps = task.required_capabilities ?? [];
-      const admission = await routingRequestAdmissible({
+      const admission = routingRequestAdmissible({
         db: moteDb.db,
-        fetchFederated: (caps) => taskRouter.fetchFederatedCandidates(caps, callerMotebitId),
         caps: routingCaps,
         excludedExecutor: terms.excludedExecutor,
         now: Date.now(),
