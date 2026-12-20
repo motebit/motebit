@@ -36,7 +36,7 @@ vi.mock("../colors.js", async (orig) => ({
 import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "@motebit/runtime";
 import type { StreamingProvider } from "@motebit/ai-core";
 import type { AIResponse, ContextPack, PlanStep } from "@motebit/sdk";
-import { SensitivityLevel } from "@motebit/sdk";
+import { APPROVAL_PRESET_CONFIGS, SensitivityLevel } from "@motebit/sdk";
 import { InMemoryPlanStore, PlanEngine } from "@motebit/planner";
 import type { PlanChunk } from "@motebit/planner";
 import { createMotebitDatabase, type MotebitDatabase } from "@motebit/persistence";
@@ -135,6 +135,7 @@ async function runPlanGoal(
     db.goalRunStore,
     db.toolAuditSink,
     ME,
+    APPROVAL_PRESET_CONFIGS["cautious"]!.denyAbove,
   );
   s.setPlanEngine(engine, planStore);
   await s.tickOnce();
