@@ -28,6 +28,16 @@ import {
   smokeTokenRequiredMessage,
 } from "../relay-operator-token.js";
 import { fetchRelayJson, getRelayUrl } from "./_helpers.js";
+import { sanitizeRelayText } from "@motebit/sync-engine";
+import {
+  TREASURY_STALE_THRESHOLD_MS,
+  judgeTreasuryChain,
+  overallTreasuryVerdict,
+  readTreasuryOverview,
+  treasuryVerdictFails,
+  type ChainJudgement,
+  type TreasuryVerdict,
+} from "../treasury-reconciliation-overview.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -41,7 +51,7 @@ import { fetchRelayJson, getRelayUrl } from "./_helpers.js";
  * something is wrong." Changing this number means updating both places +
  * the doctrine in `docs/doctrine/treasury-custody.md` § Phase 1 step 7.
  */
-export const SMOKE_STALE_THRESHOLD_MS = 30 * 60_000;
+export const SMOKE_STALE_THRESHOLD_MS = TREASURY_STALE_THRESHOLD_MS;
 
 // ---------------------------------------------------------------------------
 // Public entry point — branched dispatch
@@ -68,121 +78,33 @@ export async function handleSmokeReconciliation(config: CliConfig): Promise<void
     bearerHeaders(operator),
   );
   if (!result.ok) {
-    console.error(`Error: relay probe failed: ${result.error}`);
+    console.error(`Error: relay probe failed: ${sanitizeRelayText(result.error)}`);
     process.exit(1);
   }
 
-  // Type-narrow via runtime check rather than `as` cast — the admin
-  // endpoint is part of motebit's own contract, but this subcommand
-  // also runs against third-party operators' relays which may lag
-  // versions. A shape mismatch is a real failure mode worth surfacing
-  // honestly rather than swallowing into a TS cast.
-  const body = result.data;
-  if (typeof body !== "object" || body == null) {
-    console.error("Error: relay returned non-object body");
-    process.exit(1);
-  }
-  const obj = body as Record<string, unknown>;
-  const stats = obj["stats"];
-  const loopEnabled = obj["loop_enabled"];
-  const chain = typeof obj["chain"] === "string" ? obj["chain"] : "";
-  const treasuryAddress =
-    typeof obj["treasury_address"] === "string" ? obj["treasury_address"] : "";
-  if (typeof stats !== "object" || stats == null || typeof loopEnabled !== "boolean") {
+  // Read through the shared reader (#973): the relay answers `chains[]`,
+  // one entry per reconciled chain. This subcommand also runs against
+  // third-party operators' relays which may lag versions, so a shape
+  // mismatch is surfaced honestly rather than swallowed into a cast.
+  const overview = readTreasuryOverview(result.data);
+  if (!overview.ok) {
     console.error(
-      "Error: response shape unrecognized — relay may be older than the reconciliation primitive (need v23 migration + admin route).",
+      `Error: response shape unrecognized (${overview.problem}) — relay may be older than the multi-chain reconciliation surface (chains[]).`,
     );
     process.exit(1);
   }
-  const s = stats as Record<string, unknown>;
-  const lastRunAt = typeof s["last_run_at"] === "number" ? s["last_run_at"] : null;
-  const totalRuns = typeof s["total_runs"] === "number" ? s["total_runs"] : 0;
-  const currentConsistent =
-    typeof s["current_consistent"] === "boolean" ? s["current_consistent"] : null;
-  const currentDriftMicro =
-    typeof s["current_drift_micro"] === "string" ? s["current_drift_micro"] : null;
-  const inconsistentRuns24h =
-    typeof s["inconsistent_runs_24h"] === "number" ? s["inconsistent_runs_24h"] : 0;
 
   // ── Branched assertions ────────────────────────────────────────────
   //
-  // Tests in __tests__/subcommands/smoke.test.ts pin every branch.
-  // Adding a new branch means adding a test case; the order here
-  // matches the test file's case order to keep them in lockstep.
-
-  // 1. Loop disabled. Honest outcome on a testnet relay or on a
-  //    mainnet relay that was deployed without X402_PAY_TO_ADDRESS.
-  //    Operators running this in CI against a testnet relay should
-  //    treat this as success — the loop is correctly skipped.
-  if (!loopEnabled) {
-    printReceipt({
-      verdict: "loop_disabled",
-      relay: relayUrl,
-      chain,
-      treasury: treasuryAddress,
-      detail:
-        "loop disabled — testnet mode (X402_TESTNET=true) or X402_PAY_TO_ADDRESS unset on the target relay",
-    });
-    return;
-  }
-
-  // 2. Loop enabled, no cycles yet. Recent boot — operator should
-  //    rerun after the configured interval (default 15min) elapses.
-  //    Not a failure, but the smoke can't yet make a positive
-  //    statement about the loop's behavior.
-  if (lastRunAt == null) {
-    printReceipt({
-      verdict: "no_cycles_yet",
-      relay: relayUrl,
-      chain,
-      treasury: treasuryAddress,
-      detail:
-        "loop enabled but no reconciliation cycles have run yet — relay was recently deployed; rerun after the configured interval (default 15 min)",
-    });
-    return;
-  }
-
-  const ageMs = Date.now() - lastRunAt;
-  const ageMin = Math.round(ageMs / 60_000);
-
-  // 3. Stale cycle. Loop is enabled and HAS run before, but the most
-  //    recent run is older than the threshold. Loop has likely stopped
-  //    firing — silent failure mode that the loop itself can't surface
-  //    (a dead loop emits no logs).
-  if (ageMs > SMOKE_STALE_THRESHOLD_MS) {
-    printReceipt({
-      verdict: "stale",
-      relay: relayUrl,
-      chain,
-      treasury: treasuryAddress,
-      detail: `loop stale — last run ${ageMin}m ago (expected within 30m); check relay logs for treasury-reconciliation.cycle_uncaught`,
-    });
-    process.exit(1);
-  }
-
-  // 4. Negative drift detected. Worker payouts owe more onchain than
-  //    the treasury holds — silent fee leakage OR a manual sweep
-  //    (known false positive, documented in
-  //    docs/doctrine/treasury-custody.md § Phase 1 step 6).
-  if (currentConsistent === false) {
-    printReceipt({
-      verdict: "drift",
-      relay: relayUrl,
-      chain,
-      treasury: treasuryAddress,
-      detail: `negative drift on last cycle — current_drift_micro=${currentDriftMicro ?? "?"}, ${inconsistentRuns24h} inconsistent run(s) in last 24h. Manual sweeps cause known false positives; investigate via GET /api/v1/admin/treasury-reconciliation`,
-    });
-    process.exit(1);
-  }
-
-  // 5. Healthy. Last cycle observed consistent state.
-  printReceipt({
-    verdict: "healthy",
-    relay: relayUrl,
-    chain,
-    treasury: treasuryAddress,
-    detail: `loop healthy — last run ${ageMin}m ago, ${totalRuns} run(s) total, current_drift_micro=${currentDriftMicro ?? "0"}`,
-  });
+  // Each chain is judged on its own (judgeTreasuryChain: loop_disabled /
+  // no_cycles_yet / stale / drift / healthy, in that order); the relay's
+  // verdict is the worst verdict of a chain whose loop is enabled, else
+  // loop_disabled. Tests in __tests__/smoke.test.ts pin every branch.
+  const now = Date.now();
+  const judgements = overview.chains.map((c) => judgeTreasuryChain(c, now));
+  const verdict = overallTreasuryVerdict(judgements);
+  printReceipt({ verdict, relay: relayUrl, chains: judgements });
+  if (treasuryVerdictFails(verdict)) process.exit(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -190,23 +112,30 @@ export async function handleSmokeReconciliation(config: CliConfig): Promise<void
 // ---------------------------------------------------------------------------
 
 interface SmokeReceipt {
-  /** Verdict tag — one of the five branched outcomes. */
-  verdict: "healthy" | "stale" | "drift" | "no_cycles_yet" | "loop_disabled";
+  /** The relay's verdict across chains — one of the five branched outcomes. */
+  verdict: TreasuryVerdict;
   relay: string;
-  chain: string;
-  treasury: string;
-  detail: string;
+  chains: readonly ChainJudgement[];
 }
 
 /**
  * Canonical operator-facing output. Stable lines so CI / cron jobs
- * can grep for `verdict=` if they want a single line of state.
+ * can grep for `verdict=` (the first one is the relay's) if they want a
+ * single line of state. Chain ids and addresses are relay text: sanitized.
  */
 function printReceipt(r: SmokeReceipt): void {
   console.log(`motebit smoke reconciliation`);
   console.log(`  verdict=${r.verdict}`);
   console.log(`  relay=${r.relay}`);
-  console.log(`  chain=${r.chain || "(none)"}`);
-  console.log(`  treasury=${r.treasury || "(none)"}`);
-  console.log(`  ${r.detail}`);
+  if (r.chains.length === 0) {
+    console.log(`  chain=(none)`);
+    console.log(`  the relay reports no reconciled chain`);
+    return;
+  }
+  for (const c of r.chains) {
+    const chain = sanitizeRelayText(c.chain) || "(none)";
+    const treasury = c.treasury != null ? sanitizeRelayText(c.treasury) || "(none)" : "(none)";
+    console.log(`  chain=${chain} verdict=${c.verdict} treasury=${treasury}`);
+    console.log(`    ${c.detail}`);
+  }
 }

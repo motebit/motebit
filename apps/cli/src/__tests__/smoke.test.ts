@@ -33,6 +33,19 @@ vi.mock("../config.js", () => ({
 
 const { handleSmokeReconciliation } = await import("../subcommands/smoke.js");
 
+/**
+ * The relay's answer, in the shape the route serves (#973): `chains[]`, one
+ * entry per reconciled chain, plus the cross-chain `records[]` feed. The
+ * shape is pinned to the relay source by
+ * treasury-reconciliation-overview-973.test.ts.
+ */
+function relayAnswer(...chains: Array<Record<string, unknown>>): Record<string, unknown> {
+  return {
+    chains: chains.map((c) => ({ usdc_contract: null, ...c })),
+    records: [],
+  };
+}
+
 const baseConfig = {
   syncToken: "test-master-token",
   syncUrl: "https://relay.test",
@@ -107,20 +120,22 @@ describe("handleSmokeReconciliation", () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: () =>
-        Promise.resolve({
-          stats: {
-            total_runs: 0,
-            inconsistent_runs_24h: 0,
-            inconsistent_runs_7d: 0,
-            max_negative_drift_micro_7d: "0",
-            last_run_at: null,
-            current_drift_micro: null,
-            current_consistent: null,
-          },
-          loop_enabled: false,
-          chain: "eip155:84532",
-          treasury_address: "",
-        }),
+        Promise.resolve(
+          relayAnswer({
+            chain: "eip155:84532",
+            treasury_address: "",
+            loop_enabled: false,
+            stats: {
+              total_runs: 0,
+              inconsistent_runs_24h: 0,
+              inconsistent_runs_7d: 0,
+              max_negative_drift_micro_7d: "0",
+              last_run_at: null,
+              current_drift_micro: null,
+              current_consistent: null,
+            },
+          }),
+        ),
     });
     await handleSmokeReconciliation(baseConfig);
     const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
@@ -132,20 +147,22 @@ describe("handleSmokeReconciliation", () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: () =>
-        Promise.resolve({
-          stats: {
-            total_runs: 0,
-            inconsistent_runs_24h: 0,
-            inconsistent_runs_7d: 0,
-            max_negative_drift_micro_7d: "0",
-            last_run_at: null,
-            current_drift_micro: null,
-            current_consistent: null,
-          },
-          loop_enabled: true,
-          chain: "eip155:8453",
-          treasury_address: "0xee51c5a65c6Fa81c9CC85505884290e90C09D285",
-        }),
+        Promise.resolve(
+          relayAnswer({
+            chain: "eip155:8453",
+            treasury_address: "0xee51c5a65c6Fa81c9CC85505884290e90C09D285",
+            loop_enabled: true,
+            stats: {
+              total_runs: 0,
+              inconsistent_runs_24h: 0,
+              inconsistent_runs_7d: 0,
+              max_negative_drift_micro_7d: "0",
+              last_run_at: null,
+              current_drift_micro: null,
+              current_consistent: null,
+            },
+          }),
+        ),
     });
     await handleSmokeReconciliation(baseConfig);
     const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
@@ -158,20 +175,22 @@ describe("handleSmokeReconciliation", () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: () =>
-        Promise.resolve({
-          stats: {
-            total_runs: 5,
-            inconsistent_runs_24h: 0,
-            inconsistent_runs_7d: 0,
-            max_negative_drift_micro_7d: "0",
-            last_run_at: oneHourAgo,
-            current_drift_micro: "1000000",
-            current_consistent: true,
-          },
-          loop_enabled: true,
-          chain: "eip155:8453",
-          treasury_address: "0xee51c5a65c6Fa81c9CC85505884290e90C09D285",
-        }),
+        Promise.resolve(
+          relayAnswer({
+            chain: "eip155:8453",
+            treasury_address: "0xee51c5a65c6Fa81c9CC85505884290e90C09D285",
+            loop_enabled: true,
+            stats: {
+              total_runs: 5,
+              inconsistent_runs_24h: 0,
+              inconsistent_runs_7d: 0,
+              max_negative_drift_micro_7d: "0",
+              last_run_at: oneHourAgo,
+              current_drift_micro: "1000000",
+              current_consistent: true,
+            },
+          }),
+        ),
     });
     await expect(handleSmokeReconciliation(baseConfig)).rejects.toThrow("process.exit(1)");
     const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
@@ -183,20 +202,22 @@ describe("handleSmokeReconciliation", () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: () =>
-        Promise.resolve({
-          stats: {
-            total_runs: 12,
-            inconsistent_runs_24h: 1,
-            inconsistent_runs_7d: 1,
-            max_negative_drift_micro_7d: "-500",
-            last_run_at: fiveMinAgo,
-            current_drift_micro: "-500",
-            current_consistent: false,
-          },
-          loop_enabled: true,
-          chain: "eip155:8453",
-          treasury_address: "0xee51c5a65c6Fa81c9CC85505884290e90C09D285",
-        }),
+        Promise.resolve(
+          relayAnswer({
+            chain: "eip155:8453",
+            treasury_address: "0xee51c5a65c6Fa81c9CC85505884290e90C09D285",
+            loop_enabled: true,
+            stats: {
+              total_runs: 12,
+              inconsistent_runs_24h: 1,
+              inconsistent_runs_7d: 1,
+              max_negative_drift_micro_7d: "-500",
+              last_run_at: fiveMinAgo,
+              current_drift_micro: "-500",
+              current_consistent: false,
+            },
+          }),
+        ),
     });
     await expect(handleSmokeReconciliation(baseConfig)).rejects.toThrow("process.exit(1)");
     const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
@@ -209,20 +230,22 @@ describe("handleSmokeReconciliation", () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: () =>
-        Promise.resolve({
-          stats: {
-            total_runs: 100,
-            inconsistent_runs_24h: 0,
-            inconsistent_runs_7d: 0,
-            max_negative_drift_micro_7d: "0",
-            last_run_at: fiveMinAgo,
-            current_drift_micro: "4026726",
-            current_consistent: true,
-          },
-          loop_enabled: true,
-          chain: "eip155:8453",
-          treasury_address: "0xee51c5a65c6Fa81c9CC85505884290e90C09D285",
-        }),
+        Promise.resolve(
+          relayAnswer({
+            chain: "eip155:8453",
+            treasury_address: "0xee51c5a65c6Fa81c9CC85505884290e90C09D285",
+            loop_enabled: true,
+            stats: {
+              total_runs: 100,
+              inconsistent_runs_24h: 0,
+              inconsistent_runs_7d: 0,
+              max_negative_drift_micro_7d: "0",
+              last_run_at: fiveMinAgo,
+              current_drift_micro: "4026726",
+              current_consistent: true,
+            },
+          }),
+        ),
     });
     await handleSmokeReconciliation(baseConfig);
     const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
@@ -271,25 +294,95 @@ describe("handleSmokeReconciliation", () => {
     expect(errOutput).toContain("relay may be older");
   });
 
+  it("the pre-chains[] top-level shape is refused as an older relay (#973)", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          stats: { total_runs: 1, last_run_at: Date.now(), current_consistent: true },
+          loop_enabled: true,
+          chain: "eip155:8453",
+        }),
+    });
+    await expect(handleSmokeReconciliation(baseConfig)).rejects.toThrow("process.exit(1)");
+    const errOutput = errSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
+    expect(errOutput).toContain("chains missing or not an array");
+  });
+
+  const solana = (lastRunAt: number, consistent: boolean): Record<string, unknown> => ({
+    chain: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+    treasury_address: "So1anaTreasury11111111111111111111111111111",
+    loop_enabled: true,
+    stats: {
+      total_runs: 7,
+      inconsistent_runs_24h: consistent ? 0 : 1,
+      inconsistent_runs_7d: consistent ? 0 : 1,
+      max_negative_drift_micro_7d: consistent ? "0" : "-9",
+      last_run_at: lastRunAt,
+      current_drift_micro: consistent ? "12" : "-9",
+      current_consistent: consistent,
+    },
+  });
+  const evmDisabled = {
+    chain: "eip155:84532",
+    treasury_address: null,
+    loop_enabled: false,
+    stats: {
+      total_runs: 0,
+      inconsistent_runs_24h: 0,
+      inconsistent_runs_7d: 0,
+      max_negative_drift_micro_7d: "0",
+      last_run_at: null,
+      current_drift_micro: null,
+      current_consistent: null,
+    },
+  };
+
+  it("multi-chain: a disabled EVM loop beside a healthy Solana loop is healthy (#973)", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () => Promise.resolve(relayAnswer(evmDisabled, solana(Date.now() - 60_000, true))),
+    });
+    await handleSmokeReconciliation(baseConfig);
+    const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
+    expect(output).toContain("  verdict=healthy");
+    expect(output).toContain("chain=eip155:84532 verdict=loop_disabled");
+    expect(output).toContain("chain=solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp verdict=healthy");
+    expect(exitSpy).not.toHaveBeenCalled();
+  });
+
+  it("multi-chain: a stale Solana loop fails the probe even when EVM is disabled (#973)", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        Promise.resolve(relayAnswer(evmDisabled, solana(Date.now() - 2 * 3600_000, true))),
+    });
+    await expect(handleSmokeReconciliation(baseConfig)).rejects.toThrow("process.exit(1)");
+    const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
+    expect(output).toContain("  verdict=stale");
+  });
+
   it("accepts MOTEBIT_API_TOKEN env var as master-token fallback", async () => {
     process.env["MOTEBIT_API_TOKEN"] = "env-master-token";
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: () =>
-        Promise.resolve({
-          stats: {
-            total_runs: 0,
-            inconsistent_runs_24h: 0,
-            inconsistent_runs_7d: 0,
-            max_negative_drift_micro_7d: "0",
-            last_run_at: null,
-            current_drift_micro: null,
-            current_consistent: null,
-          },
-          loop_enabled: false,
-          chain: "",
-          treasury_address: "",
-        }),
+        Promise.resolve(
+          relayAnswer({
+            chain: "",
+            treasury_address: "",
+            loop_enabled: false,
+            stats: {
+              total_runs: 0,
+              inconsistent_runs_24h: 0,
+              inconsistent_runs_7d: 0,
+              max_negative_drift_micro_7d: "0",
+              last_run_at: null,
+              current_drift_micro: null,
+              current_consistent: null,
+            },
+          }),
+        ),
     });
     const config = { ...baseConfig, syncToken: undefined } as CliConfig;
     bindOperatorTokenForTest(TEST_CONFIG_DIR, "https://relay.test", "env-master-token");

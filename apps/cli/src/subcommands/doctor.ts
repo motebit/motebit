@@ -17,6 +17,13 @@ import { seedBackupPostureOf, seedBackupWording } from "./seed.js";
 import { getDbPath } from "../runtime-factory.js";
 import { checkDatabase } from "../database-open.js";
 import { sanitizeRelayText } from "@motebit/sync-engine";
+import {
+  judgeTreasuryChain,
+  overallTreasuryVerdict,
+  treasuryVerdictFails,
+  readTreasuryOverview,
+  type TreasuryChainOverview,
+} from "../treasury-reconciliation-overview.js";
 import { normalizeRelayUrl } from "../sync-opt-in.js";
 import {
   bearerHeaders,
@@ -61,6 +68,36 @@ export function syncCheck(syncUrl: string | undefined): DoctorCheck {
     return { name: "Sync", ok: true, info: true, detail: "off (opt in with --sync-url)" };
   }
   return { name: "Sync", ok: true, detail: sanitizeRelayText(syncUrl) };
+}
+
+/**
+ * The doctor's treasury-reconciliation check from the relay's `chains[]`
+ * (#973): fails when any chain with an enabled loop is stale or drifting,
+ * and names every chain's verdict in the detail. Exported for tests.
+ */
+export function treasuryDoctorCheck(
+  chains: readonly TreasuryChainOverview[],
+  now: number,
+): DoctorCheck {
+  const judgements = chains.map((c) => judgeTreasuryChain(c, now));
+  const verdict = overallTreasuryVerdict(judgements);
+  const perChain =
+    judgements.length === 0
+      ? "no reconciled chain"
+      : judgements.map((j) => `${sanitizeRelayText(j.chain)}: ${j.verdict}`).join("; ");
+  if (!treasuryVerdictFails(verdict)) {
+    return { name: "Treasury reconciliation", ok: true, detail: `${verdict} (${perChain})` };
+  }
+  const failing = judgements.find((j) => j.verdict === verdict)!;
+  return {
+    name: "Treasury reconciliation",
+    ok: false,
+    detail: `${verdict} on ${sanitizeRelayText(failing.chain)} — ${failing.detail}`,
+    remedy:
+      verdict === "stale"
+        ? "check relay logs for `treasury-reconciliation.cycle_uncaught`"
+        : "inspect via GET /api/v1/admin/treasury-reconciliation; manual sweeps cause known false positives",
+  };
 }
 
 export async function handleDoctor(): Promise<void> {
@@ -440,54 +477,19 @@ export async function handleDoctor(): Promise<void> {
             detail: "endpoint not exposed (older relay)",
           });
         } else if (res.ok) {
-          const body = (await res.json()) as {
-            stats: {
-              total_runs: number;
-              last_run_at: number | null;
-              current_consistent: boolean | null;
-            };
-            loop_enabled: boolean;
-            chain: string;
-          };
-          if (!body.loop_enabled) {
+          // The relay answers `chains[]` (#973): the shared reader judges
+          // each chain and the relay's verdict is the worst enabled one.
+          const overview = readTreasuryOverview(await res.json());
+          if (!overview.ok) {
             checks.push({
               name: "Treasury reconciliation",
-              ok: true,
-              detail: "loop disabled (testnet mode or X402_PAY_TO_ADDRESS unset)",
-            });
-          } else if (body.stats.last_run_at == null) {
-            checks.push({
-              name: "Treasury reconciliation",
-              ok: true,
-              detail: `loop enabled (${body.chain}), no cycles yet (recent boot)`,
+              ok: false,
+              detail: `response shape unrecognized (${overview.problem})`,
+              remedy:
+                "the relay may predate the multi-chain reconciliation surface (chains[]); upgrade it",
             });
           } else {
-            const ageMs = Date.now() - body.stats.last_run_at;
-            // 2× default 15-min cadence — generous enough to absorb a
-            // single missed tick without flagging a healthy loop.
-            const STALE_THRESHOLD_MS = 30 * 60_000;
-            if (ageMs > STALE_THRESHOLD_MS) {
-              checks.push({
-                name: "Treasury reconciliation",
-                ok: false,
-                detail: `loop stale — last run ${Math.round(ageMs / 60_000)}m ago (expected within 30m)`,
-                remedy: "check relay logs for `treasury-reconciliation.cycle_uncaught`",
-              });
-            } else if (body.stats.current_consistent === false) {
-              checks.push({
-                name: "Treasury reconciliation",
-                ok: false,
-                detail: `negative drift on last cycle (${body.stats.total_runs} runs total)`,
-                remedy:
-                  "inspect via GET /api/v1/admin/treasury-reconciliation; manual sweeps cause known false positives",
-              });
-            } else {
-              checks.push({
-                name: "Treasury reconciliation",
-                ok: true,
-                detail: `healthy — last run ${Math.round(ageMs / 60_000)}m ago, ${body.stats.total_runs} runs total`,
-              });
-            }
+            checks.push(treasuryDoctorCheck(overview.chains, Date.now()));
           }
         } else {
           checks.push({
@@ -501,7 +503,7 @@ export async function handleDoctor(): Promise<void> {
         checks.push({
           name: "Treasury reconciliation",
           ok: true,
-          detail: `probe failed: ${msg}`,
+          detail: `probe failed: ${sanitizeRelayText(msg)}`,
         });
       }
     }
