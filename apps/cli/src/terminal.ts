@@ -46,6 +46,28 @@ export interface TerminalIO {
   isTTY: boolean;
 }
 
+/**
+ * Why a `readInput` promise rejected: input ended (stdin closed, #1296).
+ * The REPL treats it as the user leaving, the same as `/quit`.
+ */
+export class InputClosedError extends Error {
+  constructor() {
+    super("input closed");
+    this.name = "InputClosedError";
+  }
+}
+
+export interface TerminalRendererOptions {
+  /**
+   * Keep keystrokes that arrive while no input is being read and replay them
+   * into the next `readInput` (#1296). True for piped stdin: a script writes
+   * every line at once, and without this every line after the first lands
+   * while the REPL is busy and is dropped. A function so the singleton can
+   * ask stdin lazily. Default: off (a terminal drops them, as before).
+   */
+  typeahead?: boolean | (() => boolean);
+}
+
 // ---------------------------------------------------------------------------
 // ANSI helpers
 // ---------------------------------------------------------------------------
@@ -123,8 +145,15 @@ export interface TerminalRenderer {
   handleEvent(event: TerminalEvent): void;
   /** Repaint in place — the resize path. Idempotent. */
   repaint(): void;
-  /** Abandon any active input (stdin closed / shutdown). */
+  /** Abandon any active input (shutdown). */
   detach(): void;
+  /**
+   * Input has ended (stdin `end`, #1296). Lines already received are still
+   * delivered — a final line without a trailing newline is submitted, as
+   * readline does — and every read after that rejects with
+   * {@link InputClosedError}.
+   */
+  endOfInput(): void;
   /** Retire the owned region: flush any partial line and the in-flight
    * input row into scrollback, clear the status/mode rows, park the cursor
    * at a fresh line start. After this, plain console writes (exit-path
@@ -133,11 +162,20 @@ export interface TerminalRenderer {
   finalize(): void;
 }
 
-export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
+export function createTerminalRenderer(
+  io: TerminalIO,
+  opts: TerminalRendererOptions = {},
+): TerminalRenderer {
   let inputActive = false;
   let inputState: InputState = { line: "", cursor: 0, prompt: "", promptWidth: 0 };
   let inputResolver: ((line: string) => void) | null = null;
-  let inputRejecter: (() => void) | null = null;
+  let inputRejecter: ((err: Error) => void) | null = null;
+  /** Keystrokes received while no input was active (typeahead mode only). */
+  const pending: TerminalEvent[] = [];
+  /** Input has ended: no further keystrokes will ever arrive. */
+  let inputClosed = false;
+  const typeaheadOn = (): boolean =>
+    typeof opts.typeahead === "function" ? opts.typeahead() : opts.typeahead === true;
 
   /** Partial output line not yet completed by a \n — painted as the region's
    * top row so streamed text and the status/input rows never collide. */
@@ -325,7 +363,10 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
       commit("");
       return;
     }
-    if (!inputActive) return;
+    if (!inputActive) {
+      if (typeaheadOn()) pending.push(event);
+      return;
+    }
     const result = applyEvent(inputState, event);
     if (result === "submit") {
       submit();
@@ -340,8 +381,32 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
     }
   }
 
+  /** Input ended while a read is active: submit a final unterminated
+   * line, else reject the read. */
+  function closeActiveInput(): void {
+    if (!inputActive) return;
+    if (inputState.line !== "") {
+      submit();
+      return;
+    }
+    const reject = inputRejecter;
+    inputResolver = null;
+    inputRejecter = null;
+    inputActive = false;
+    reject?.(new InputClosedError());
+  }
+
+  function endOfInput(): void {
+    inputClosed = true;
+    closeActiveInput();
+  }
+
   function readInput(promptText: string): Promise<string> {
     return new Promise((resolve, reject) => {
+      if (inputClosed && pending.length === 0) {
+        reject(new InputClosedError());
+        return;
+      }
       // The input row needs its own line — complete any pending partial.
       if (tail !== "") writeOutput("\n");
       inputState = {
@@ -355,9 +420,12 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
       inputRejecter = reject;
       if (!io.isTTY) {
         io.write(promptText);
-        return;
+      } else {
+        commit("");
       }
-      commit("");
+      // Replay typeahead until it submits a line (or runs out).
+      while (inputActive && pending.length > 0) handleEvent(pending.shift()!);
+      if (inputClosed) closeActiveInput();
     });
   }
 
@@ -367,7 +435,7 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
       inputResolver = null;
       inputRejecter = null;
       inputActive = false;
-      reject();
+      reject(new InputClosedError());
     }
   }
 
@@ -400,6 +468,7 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
     handleEvent,
     repaint: () => commit(""),
     detach,
+    endOfInput,
     finalize,
   };
 }
@@ -490,8 +559,15 @@ let lastEscTime = 0;
 let pendingEscTimer: ReturnType<typeof setTimeout> | null = null;
 let pasteBuffer: string | null = null; // non-null = inside paste brackets
 let pasteSplitCarry = ""; // partial PASTE_CLOSE held across chunks
+let lastWasCR = false; // a \r ended the previous key, so a following \n is the same Enter
 
-function parseChunk(buf: Buffer, onBareEscape: () => void): TerminalEvent[] {
+/**
+ * Parse one stdin chunk into key events. Exported for tests (#1296).
+ *
+ * Enter is `\r` (a raw-mode terminal) OR `\n` (piped input, Ctrl+J), and
+ * `\r\n` is ONE Enter even when a chunk boundary splits it.
+ */
+export function parseChunk(buf: Buffer, onBareEscape: () => void): TerminalEvent[] {
   const events: TerminalEvent[] = [];
   // Prepend any partial PASTE_CLOSE carried from the previous chunk
   let data = buf.toString("utf-8");
@@ -503,6 +579,8 @@ function parseChunk(buf: Buffer, onBareEscape: () => void): TerminalEvent[] {
 
   while (i < data.length) {
     const ch = data[i]!;
+    const afterCR = lastWasCR;
+    lastWasCR = false;
 
     // --- Paste mode ---
     if (pasteBuffer !== null) {
@@ -613,6 +691,10 @@ function parseChunk(buf: Buffer, onBareEscape: () => void): TerminalEvent[] {
     } else if (code === 0x0d) {
       // Enter (\r in raw mode)
       events.push({ type: "key", key: "return", ctrl: false });
+      lastWasCR = true;
+    } else if (code === 0x0a) {
+      // Enter (\n from a pipe); the \n of a \r\n pair is the same Enter
+      if (!afterCR) events.push({ type: "key", key: "return", ctrl: false });
     } else if (code === 0x15) {
       // Ctrl+U — clear line
       events.push({ type: "key", key: "u", ctrl: true });
@@ -637,7 +719,10 @@ const stdoutIO: TerminalIO = {
   isTTY: process.stdout.isTTY === true,
 };
 
-const renderer = createTerminalRenderer(stdoutIO);
+// Piped stdin keeps typeahead: a script's lines arrive all at once (#1296).
+const renderer = createTerminalRenderer(stdoutIO, {
+  typeahead: () => process.stdin.isTTY !== true,
+});
 
 let initialized = false;
 
@@ -656,6 +741,12 @@ function onStdinData(buf: Buffer): void {
   for (const event of parseChunk(buf, handleBareEscape)) {
     renderer.handleEvent(event);
   }
+}
+
+/** End of input (a pipe's writer closed, Ctrl+D on a cooked stdin): the
+ * pending read rejects with InputClosedError and the REPL exits (#1296). */
+function onStdinEnd(): void {
+  renderer.endOfInput();
 }
 
 let resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -680,6 +771,7 @@ export function initTerminal(): void {
   }
   process.stdin.resume();
   process.stdin.on("data", onStdinData);
+  process.stdin.on("end", onStdinEnd);
   process.stdout.on("resize", onResize);
 
   // Enable bracketed paste
@@ -700,6 +792,7 @@ export function destroyTerminal(): void {
   renderer.finalize();
 
   process.stdin.removeListener("data", onStdinData);
+  process.stdin.removeListener("end", onStdinEnd);
   process.stdout.removeListener("resize", onResize);
 
   if (process.stdin.isTTY) {
