@@ -4,16 +4,23 @@
  * its 17 min timeout with no output at all).
  *
  * Sites, all in services/relay/scripts/straddle-drain.sh:
- *   - the per-attempt watchdog: the timeout marker, the process-GROUP kill,
- *     the KILL escalation after the grace, the clamp of the attempt bound to
- *     the wall. Red: the hang, ignore-SIGTERM and wall tests.
+ *   - the per-attempt watchdog: the timeout marker, the KILL escalation after
+ *     the grace, the clamp of the attempt bound to the wall. Red: the hang,
+ *     ignore-SIGTERM and wall tests.
+ *   - the group KILL after every attempt (`kill -KILL -- "-${pid}"` once
+ *     flyctl has exited): red on a child that ignores TERM after a timeout
+ *     and on a child left behind by a clear census. With it in place the
+ *     watchdog's own TERM/KILL reaching the GROUP rather than flyctl alone
+ *     shows in no test (the post-wait KILL gets the same children a moment
+ *     later), so that entry reverts both together.
  *   - flyctl's stderr: captured (not /dev/null), last 20 lines only, shown
  *     on every census failure and never on success. Red: the stderr tests.
  *   - `remote_text`, the one filter every piece of remote content (stderr,
  *     a census line, a stuck task id) passes through before the log: ANSI
- *     stripped, control characters stripped, each line prefixed so it can
- *     never start with `::` (a workflow command). Red: the remote-content
- *     tests.
+ *     stripped, control characters stripped, every `##[` rewritten to
+ *     `# #[` (a legacy runner command, read anywhere in a line), each line
+ *     prefixed so it can never start with `::` (a workflow command). Red:
+ *     the remote-content tests.
  *   - the reason in the FAILED summary line, in our words only (never the
  *     remote census line). Red: the hang test and the census-line tests.
  *   - temp-directory cleanup. Red: the hang test's no-leftover check.
@@ -37,6 +44,7 @@ const D = "straddle-drain.sh (behaviour, fake flyctl)";
 const HANG = `${D} a census that hangs is killed at the attempt bound and fails closed, with the reason, no temp file and no orphan`;
 const STDERR = `${D} a flyctl failure prints flyctl's stderr (control characters stripped, never a workflow command)`;
 const NOT_OBJECT = `${D} a census line that is not one JSON object reaches the log only stripped and prefixed, never in the summary`;
+const POST_WAIT_KILL = '  kill -KILL -- "-${pid}" 2>/dev/null || true\n';
 const NOT_CENSUS = `${D} a census line that is not a well-formed census reaches the log only stripped and prefixed, never in the summary`;
 
 const t = (name: string, from: string, to: string, red: string): TamperEntry => ({
@@ -49,11 +57,30 @@ const t = (name: string, from: string, to: string, red: string): TamperEntry => 
 const TAMPERS: TamperEntry[] = [
   // ── The watchdog ────────────────────────────────────────────────────────
   t("watchdog: a timeout is not reported as a timeout", '    : > "${WORK}/timedout"\n', "", HANG),
+  {
+    name: "group: no kill reaches the process group (watchdog flyctl-only, no post-wait KILL)",
+    edits: [
+      {
+        file: DRAIN,
+        from: 'kill -TERM -- "-${pid}" 2>/dev/null\n    sleep "${KILL_GRACE}"\n    kill -KILL -- "-${pid}"',
+        to: 'kill -TERM "${pid}" 2>/dev/null\n    sleep "${KILL_GRACE}"\n    kill -KILL "${pid}"',
+      },
+      { file: DRAIN, from: POST_WAIT_KILL, to: "" },
+    ],
+    test: DRAIN_TEST,
+    red: HANG,
+  },
   t(
-    "watchdog: the kill reaches flyctl only, not its process group",
-    'kill -TERM -- "-${pid}" 2>/dev/null\n    sleep "${KILL_GRACE}"\n    kill -KILL -- "-${pid}"',
-    'kill -TERM "${pid}" 2>/dev/null\n    sleep "${KILL_GRACE}"\n    kill -KILL "${pid}"',
-    HANG,
+    "group: no KILL after the attempt (a child that ignored TERM survives a timeout)",
+    POST_WAIT_KILL,
+    "",
+    `${D} a census whose child ignores SIGTERM (flyctl itself does not) leaves no orphan after a timeout`,
+  ),
+  t(
+    "group: no KILL after the attempt (a child left by a clear census survives)",
+    POST_WAIT_KILL,
+    "",
+    `${D} a clear census that leaves a background child proceeds, and the child does not survive it`,
   ),
   t(
     "watchdog: no KILL after the grace",
@@ -100,6 +127,18 @@ const TAMPERS: TamperEntry[] = [
     '  LC_ALL=C sed -e "s/${esc}\\[[0-9;?]*[ -\\/]*[@-~]//g" -e "s/${esc}[@-_]//g" \\\n    | ',
     "  cat \\\n    | ",
     STDERR,
+  ),
+  t(
+    "remote_text: ##[ left intact (a legacy runner command)",
+    "    | LC_ALL=C sed -e 's/##\\[/# #[/g' \\\n",
+    "",
+    `${D} flyctl's stderr never reaches the log with ##[ intact (the runner's legacy commands)`,
+  ),
+  t(
+    "remote_text: ##[ left intact in a stuck task id",
+    "    | LC_ALL=C sed -e 's/##\\[/# #[/g' \\\n",
+    "",
+    `${D} a stuck task id never reaches the log with ##[ intact (the runner's legacy commands)`,
   ),
   t(
     "remote_text: control characters not stripped",

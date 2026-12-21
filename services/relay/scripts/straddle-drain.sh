@@ -21,14 +21,21 @@
 #   - FAIL CLOSED: any census failure (flyctl/SSH error, non-zero exit, no
 #     JSON line, a JSON line that is not a census) fails the step. A count is
 #     never assumed.
-#   - BOUNDED ATTEMPTS: one census is one `flyctl ssh console` call, killed
-#     (its whole process group: TERM, then KILL after KILL_GRACE 2 s) when it
-#     outlives its attempt bound. A memory-starved machine once hung that call
-#     until the step's own timeout killed the job with no output at all (run
-#     50609618937); now the attempt fails with "census timed out after Ns".
-#     flyctl's stderr is kept in a temp file and, on a census failure only,
-#     its last 20 lines are printed (control characters stripped, each line
-#     prefixed so it can never be read as a `::` workflow command).
+#   - BOUNDED ATTEMPTS: one census is one `flyctl ssh console` call, run in
+#     its own process group. When it outlives its attempt bound the group gets
+#     TERM, then KILL after KILL_GRACE (2 s), and the attempt fails with
+#     "census timed out after Ns". After EVERY attempt (timed out or not) the
+#     group is sent KILL once more, so a child that ignored TERM or was left in
+#     the background does not outlive the attempt. A process that moves itself
+#     out of the group (setsid, setpgid) is not reached. A memory-starved
+#     machine once hung that call until the step's own timeout killed the job
+#     with no output at all (run 50609618937).
+#   - REMOTE TEXT: flyctl's stderr is kept in a temp file and, on a census
+#     failure only, its last 20 lines are printed. That stderr, a rejected
+#     census line and stuck task ids reach the log only through remote_text
+#     (see there): no remote line can start with `::` or contain `##[`, the
+#     two forms the runner reads as workflow commands. The FAILED summary
+#     line carries the reason in this script's words only.
 #   - Time arithmetic (the step has timeout-minutes 17 = 1020 s). The attempt
 #     bound is min(STRADDLE_ATTEMPT_SECONDS (120), time left before
 #     STRADDLE_WALL_SECONDS (990) since the script started). A census starts
@@ -83,15 +90,20 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Every piece of REMOTE content (flyctl's stderr, a census line, a task id
-# from the census) reaches the log only through this filter: ANSI escapes and
-# other control characters removed, each line prefixed with "  | ", so no
-# remote line can start with "::" and be run as a workflow command.
+# Every piece of REMOTE content that reaches the log (flyctl's stderr, a
+# rejected census line, a stuck task id) goes through this filter, in order:
+#   1. ANSI escape sequences removed, then every other control character
+#      (all of 0x00-0x1f but newline, and 0x7f);
+#   2. every "##[" rewritten to "# #[" (the runner reads a legacy command
+#      `##[name]` ANYWHERE in a line); done after step 1, so a stripped
+#      control character cannot join a "#" and a "#[" into "##[";
+#   3. each line prefixed with "  | ", so no line starts with "::".
 remote_text() {
   local esc
   esc="$(printf '\033')"
   LC_ALL=C sed -e "s/${esc}\[[0-9;?]*[ -\/]*[@-~]//g" -e "s/${esc}[@-_]//g" \
     | LC_ALL=C tr -d '\000-\011\013-\037\177' \
+    | LC_ALL=C sed -e 's/##\[/# #[/g' \
     | sed -e 's/^/  | /'
 }
 
@@ -131,7 +143,7 @@ census() {
     return 1
   fi
   # Job control on: flyctl and the watchdog each run in their OWN process
-  # group, so a kill reaches every child and leaves no orphan.
+  # group, so a kill reaches every child that stays in that group.
   set -m
   "${FLYCTL}" ssh console -a "${APP}" -C "${CENSUS_CMD}" > "${WORK}/stdout" 2> "${WORK}/stderr" < /dev/null &
   pid=$!
@@ -148,6 +160,10 @@ census() {
   printf '%s\n' "${wpid}" > "${WORK}/watchdog.pid"
   wait "${pid}" 2>/dev/null
   rc=$?
+  # flyctl has exited; anything still in its group (a child that ignored the
+  # watchdog's TERM, or one left in the background after a census) is killed
+  # now, on every path, before the watchdog that would have sent KILL is.
+  kill -KILL -- "-${pid}" 2>/dev/null || true
   kill -KILL -- "-${wpid}" 2>/dev/null
   wait "${wpid}" 2>/dev/null
   rm -f "${WORK}/flyctl.pid" "${WORK}/watchdog.pid"
