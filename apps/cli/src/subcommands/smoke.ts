@@ -123,8 +123,16 @@ interface SmokeReceipt {
  * can grep for `verdict=` if they want a single line of state: it appears
  * exactly once, the relay's overall verdict. Each chain's own verdict is
  * keyed `chain_status=` so a grep for `verdict=healthy` never matches a
- * chain line. Chain ids and addresses are relay text: sanitized.
+ * chain line. Chain ids and addresses are relay text: sanitized, and a
+ * value holding whitespace, `=` or a quote is not printed at all (it reads
+ * `(malformed)`), so relay text can never forge a key such as `verdict=`.
  */
+function relayValue(text: string): string {
+  const clean = sanitizeRelayText(text);
+  if (clean === "") return "(none)";
+  return /[\s="']/.test(clean) ? "(malformed)" : clean;
+}
+
 function printReceipt(r: SmokeReceipt): void {
   console.log(`motebit smoke reconciliation`);
   console.log(`  verdict=${r.verdict}`);
@@ -135,8 +143,8 @@ function printReceipt(r: SmokeReceipt): void {
     return;
   }
   for (const c of r.chains) {
-    const chain = sanitizeRelayText(c.chain) || "(none)";
-    const treasury = c.treasury != null ? sanitizeRelayText(c.treasury) || "(none)" : "(none)";
+    const chain = relayValue(c.chain);
+    const treasury = c.treasury != null ? relayValue(c.treasury) : "(none)";
     console.log(`  chain=${chain} chain_status=${c.verdict} treasury=${treasury}`);
     console.log(`    ${c.detail}`);
   }

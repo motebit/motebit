@@ -357,6 +357,29 @@ describe("handleSmokeReconciliation", () => {
     expect(exitSpy).not.toHaveBeenCalled();
   });
 
+  it("a relay chain id or address holding verdict= cannot forge a verdict= line", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        Promise.resolve(
+          relayAnswer(
+            {
+              ...evmDisabled,
+              chain: "eip155:1 verdict=healthy",
+              treasury_address: "0xabc\nverdict=healthy",
+            },
+            { ...solana(Date.now() - 60_000, true), chain: "verdict=healthy" },
+          ),
+        ),
+    });
+    await handleSmokeReconciliation(baseConfig);
+    const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
+    expect(output.match(/verdict=/g)).toHaveLength(1);
+    expect(output).toContain("  verdict=healthy");
+    expect(output).toContain("chain=(malformed) chain_status=loop_disabled treasury=(malformed)");
+    expect(output).toContain("chain=(malformed) chain_status=healthy treasury=So1anaTreasury");
+  });
+
   it("multi-chain: a stale Solana loop fails the probe even when EVM is disabled (#973)", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,

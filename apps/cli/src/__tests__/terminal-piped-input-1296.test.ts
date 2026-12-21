@@ -118,7 +118,7 @@ describe("consent questions never read a pipe (#1296 review)", () => {
     expect(consentReadable({ isTTY: true }, () => {})).toBe(true);
   });
 
-  it("every readline y/n consent read in the CLI goes through consentReadable", () => {
+  it("every y/n consent read named in consent.ts's scope goes through consentReadable (type-to-confirm is out of scope)", () => {
     const sub = (f: string): string =>
       readFileSync(join(import.meta.dirname, "..", "subcommands", f), "utf8");
     expect(sub("sync.ts")).toMatch(
@@ -131,6 +131,15 @@ describe("consent questions never read a pipe (#1296 review)", () => {
       /async function promptYesNo\(question: string\): Promise<boolean> \{\s*if \(!consentReadable\(\)\) return false;/,
     );
     expect(sub("seed.ts")).toMatch(/const ack = !consentReadable\(\)\s*\? ""/);
+    // The pins above are exactly the scope consent.ts states: each guarded
+    // read is named there, and type-to-confirm (restore) is named as out of
+    // scope rather than silently missing.
+    const scope = readFileSync(join(import.meta.dirname, "..", "consent.ts"), "utf8");
+    for (const name of ["askQuestion", "askYesNo", "confirmWaiver", "promptYesNo", "seed.ts"]) {
+      expect(scope).toContain(name);
+    }
+    expect(scope).toMatch(/OUT OF SCOPE, deliberately: type-to-confirm gates/);
+    expect(scope).toContain("REPLACE IDENTITY");
   });
 });
 

@@ -1,13 +1,23 @@
 /**
- * Consent questions are answered by the person at the keyboard, never by a
- * pipe (#1296 review). Every y/n consent read in the CLI — the REPL's
- * approval prompt (`askQuestion`, terminal.ts) and the subcommand prompts
- * read through readline (`motebit sync retire|clear-intent`, `motebit
- * migrate depart --waive`, `motebit skills run`, and the `motebit seed`
- * "written down" acknowledgment) — answers no without
- * reading when stdin is not a terminal. Each of those subcommands keeps its
- * explicit non-interactive door where it already had one (`--yes`,
- * `--auto-approve`); nothing reads a "y" from a script.
+ * A pipe never answers a y/n consent question (#1296 review).
+ *
+ * SCOPE — y/n consent reads, and only these five:
+ *   - the REPL's `Allow? (y/n)` approval prompt (`askQuestion`, terminal.ts);
+ *   - `askYesNo` in subcommands/sync.ts (`motebit sync retire|clear-intent`;
+ *     the non-interactive door is `--yes`);
+ *   - `confirmWaiver` in subcommands/migrate.ts (`motebit migrate depart
+ *     --waive`; it has no non-interactive door, so a piped run cancels);
+ *   - `promptYesNo` in subcommands/skills.ts (`motebit skills run`; the
+ *     non-interactive door is `--auto-approve` / `MOTEBIT_AUTO_APPROVE=1`);
+ *   - the "written down" acknowledgment in subcommands/seed.ts (a piped run
+ *     records nothing).
+ * Each answers no without reading when stdin is not a terminal.
+ *
+ * OUT OF SCOPE, deliberately: type-to-confirm gates, such as `motebit
+ * restore`'s "Type REPLACE IDENTITY to continue". A pipe can still type
+ * that phrase, as on main. Changing it changes who may replace an identity
+ * and needs its own design, which is tracked separately from this file.
+ * Passphrase prompts are secrets, not consent, and are out of scope too.
  */
 /** What the CLI prints when a consent question cannot be asked. */
 export const NON_INTERACTIVE_CONSENT_LINE =

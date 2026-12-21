@@ -35,6 +35,8 @@ const MIGRATE_SRC = "apps/cli/src/subcommands/migrate.ts";
 const SKILLS_SRC = "apps/cli/src/subcommands/skills.ts";
 const SEED_SRC = "apps/cli/src/subcommands/seed.ts";
 const T_SMOKE = "src/__tests__/smoke.test.ts";
+const T_TTY_WIRING = "src/__tests__/terminal-tty-wiring.test.ts";
+const TTY_WIRING = "terminal wiring on a TTY stdin (#1296 review)";
 
 const T_BEARER = "src/__tests__/task-result-bearer.test.ts";
 const T_PIPED = "src/__tests__/terminal-piped-input-1296.test.ts";
@@ -47,7 +49,7 @@ const PROP = "/proposal <id> survives a malformed relay answer (#1298)";
 const CLI973 = "the CLI reads the relay's shape (#973)";
 const TTY = "a terminal's keys are exactly main's (#1296 review)";
 const CONSENT = "consent questions never read a pipe (#1296 review)";
-const READLINE_PIN = `${CONSENT} every readline y/n consent read in the CLI goes through consentReadable`;
+const READLINE_PIN = `${CONSENT} every y/n consent read named in consent.ts's scope goes through consentReadable (type-to-confirm is out of scope)`;
 
 const TAMPERS = [
   // ── #1300 ────────────────────────────────────────────────────────────
@@ -403,6 +405,43 @@ const TAMPERS = [
         file: SHAPES_SRC,
         from: `      skipped++;\n      continue;`,
         to: `      skipped++;\n      return bad("a malformed agent row");`,
+      },
+    ],
+  },
+  // ── second cold review ───────────────────────────────────────────────
+  {
+    name: "review-2 item 2: onStdinData parses a terminal as a pipe",
+    test: T_TTY_WIRING,
+    red: `${TTY_WIRING} a TTY's "ab\\ncd\\r" through onStdinData is ONE line "abcd"`,
+    edits: [
+      {
+        file: TERMINAL_SRC,
+        from: `parseChunk(buf, handleBareEscape, process.stdin.isTTY !== true)`,
+        to: `parseChunk(buf, handleBareEscape, true)`,
+      },
+    ],
+  },
+  {
+    name: "review-2 item 2: the shared renderer keeps typeahead on a terminal",
+    test: T_TTY_WIRING,
+    red: `${TTY_WIRING} keys typed on a TTY while no prompt is up are not replayed into the next read`,
+    edits: [
+      {
+        file: TERMINAL_SRC,
+        from: `  typeahead: () => process.stdin.isTTY !== true,\n`,
+        to: `  typeahead: () => true,\n`,
+      },
+    ],
+  },
+  {
+    name: "review-2 item 4: a relay chain id is printed as given",
+    test: T_SMOKE,
+    red: "handleSmokeReconciliation a relay chain id or address holding verdict= cannot forge a verdict= line",
+    edits: [
+      {
+        file: SMOKE_SRC,
+        from: `return /[\\s="']/.test(clean) ? "(malformed)" : clean;`,
+        to: `return clean;`,
       },
     ],
   },
