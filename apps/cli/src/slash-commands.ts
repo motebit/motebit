@@ -362,7 +362,10 @@ async function relayFetch<T>(
   const resp = await fetch(url, init);
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
-    return { ok: false, status: resp.status, text: text.slice(0, 200) };
+    // The one choke point for every REPL caller that prints `text` (discovery,
+    // agent-prefix resolution, proposals, deposits): relay text is sanitized
+    // here, never at each print site.
+    return { ok: false, status: resp.status, text: sanitizeRelayText(text) };
   }
   const data = (await resp.json()) as T;
   return { ok: true, data, status: resp.status };
@@ -1017,7 +1020,7 @@ export async function handleSlashCommand(
         });
         if (!resp.ok && resp.status !== 409) {
           const body = await resp.text();
-          console.log(`  Registration failed: ${resp.status} ${body}`);
+          console.log(`  Registration failed: ${resp.status} ${sanitizeRelayText(body)}`);
           break;
         }
         console.log(success("  Registered with relay."));

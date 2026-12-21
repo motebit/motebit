@@ -45,6 +45,7 @@ import type { PlanStoreAdapter } from "@motebit/planner";
 import { embedText } from "@motebit/memory-graph";
 import { parseInterval } from "./intervals.js";
 import { writeLine, writeOutput } from "./terminal.js";
+import { sanitizeRelayText } from "@motebit/sync-engine";
 import { dim, warn as warnColor, error as errorColor } from "./colors.js";
 
 // Background goal/plan ticks print while the user may be mid-keystroke at
@@ -54,6 +55,15 @@ import { dim, warn as warnColor, error as errorColor } from "./colors.js";
 const logLine = (msg: string): void => writeLine(dim(msg));
 const warnLine = (msg: string): void => writeLine(warnColor(msg));
 const errorLine = (msg: string): void => writeLine(errorColor(msg));
+
+/**
+ * A plan step's failure, a plan's failure or held reason: relay- or
+ * worker-controlled text (it wraps the relay's own refusal), printed only
+ * through `sanitizeRelayText`. The cap is larger than the default 200 because
+ * the planner's prefix and the step description come first.
+ */
+const PLAN_FAILURE_TEXT_MAX = 500;
+const planText = (text: string): string => sanitizeRelayText(text, PLAN_FAILURE_TEXT_MAX);
 
 /**
  * The abort reason a halt uses, so the goal-run catch can tell a stop
@@ -1147,7 +1157,7 @@ export class GoalScheduler {
     this.goalStore.updateLastRun(goal.goal_id, Date.now());
     void this.runtime.goals.executed({ goal_id: goal.goal_id, summary: note.slice(0, 200) });
     warnLine(
-      `[goal] ${goal.goal_id.slice(0, 8)} ${note} (not a failure; the next fire resumes the same task, never a new one)`,
+      `[goal] ${goal.goal_id.slice(0, 8)} ${planText(note)} (not a failure; the next fire resumes the same task, never a new one)`,
     );
   }
 
@@ -1410,7 +1420,7 @@ export class GoalScheduler {
           break;
 
         case "step_failed":
-          errorLine(`\n  [step ${chunk.step.ordinal + 1} failed: ${chunk.error}]`);
+          errorLine(`\n  [step ${chunk.step.ordinal + 1} failed: ${planText(chunk.error)}]`);
           break;
 
         case "approval_request": {
@@ -1478,7 +1488,7 @@ export class GoalScheduler {
           break;
 
         case "plan_failed":
-          errorLine(`[plan] failed: ${chunk.reason}`);
+          errorLine(`[plan] failed: ${planText(chunk.reason)}`);
           break;
 
         case "plan_busy":
@@ -1492,7 +1502,7 @@ export class GoalScheduler {
           };
 
         case "plan_undetermined":
-          warnLine(`[plan] awaiting result: ${chunk.reason}`);
+          warnLine(`[plan] awaiting result: ${planText(chunk.reason)}`);
           return {
             suspended: false,
             toolCallsMade,

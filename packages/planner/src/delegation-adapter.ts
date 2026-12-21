@@ -190,8 +190,11 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
           onRotate?.(rotation);
         }
 
-        // Don't retry non-retryable errors (submission failures, not timeouts)
-        if (lastError.message.includes("Relay task submission failed")) {
+        // Don't retry a relay refusal of the submission (a non-5xx, non-402
+        // rejection before admission). Read from the typed marker set at the
+        // throw site, never from the message: a worker's failed receipt text
+        // can say anything, and wording changes must not change behaviour.
+        if (lastError.refusedSubmission === true) {
           break;
         }
         // A 402 is a refusal before admission too: a retry under a new key
@@ -291,7 +294,9 @@ export class RelayDelegationAdapter implements StepDelegationAdapter {
         throw refused;
       }
       // A refusal before admission: nothing was admitted under this key.
-      throw conclusive(`Relay task submission failed (${resp.status}): ${text}`);
+      const rejected = conclusive(`Relay task submission failed (${resp.status}): ${text}`);
+      rejected.refusedSubmission = true;
+      throw rejected;
     }
 
     let taskResp: { task_id: string; routing_choice?: DelegatedStepResult["routing_choice"] };
@@ -544,6 +549,12 @@ interface DelegationError extends Error {
    * worker's failed `receipt.result` may contain any text (#923 PR 0).
    */
   refusedPayment?: boolean;
+  /**
+   * The relay rejected the SUBMISSION (a non-5xx, non-402 answer), before
+   * admission: asking again asks the same question. Set only at that throw
+   * site, never inferred from message text (#923 PR 0 follow-up).
+   */
+  refusedSubmission?: boolean;
 }
 
 /** While the relay reports a timed-out task as still running, how often to ask again. */

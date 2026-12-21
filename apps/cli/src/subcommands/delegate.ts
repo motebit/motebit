@@ -35,7 +35,8 @@ import {
   type RelayKeyDeps,
 } from "../relay-pins.js";
 import { getRelayUrl, getRelayAuthHeaders, requireMotebitId } from "./_helpers.js";
-import { sanitizeRelayText } from "@motebit/sync-engine";
+import { RELAY_TEXT_MAX, sanitizeRelayText } from "@motebit/sync-engine";
+import type { PlanChunk } from "@motebit/planner";
 
 // ---------------------------------------------------------------------------
 // motebit delegate --plan — multi-agent orchestration via PlanEngine
@@ -207,7 +208,7 @@ async function handleDelegatePlan(
     const sovereignAdapter = runtime.createSovereignDelegationAdapter({
       routingStrategy: config.routingStrategy,
       onDelegationFailure: (_step, attempt, error) => {
-        console.log(`  ✗ Sovereign attempt ${attempt + 1} failed: ${error}`);
+        console.log(sovereignAttemptFailedLine(attempt, error));
       },
     });
     if (!sovereignAdapter) {
@@ -244,64 +245,8 @@ async function handleDelegatePlan(
   const goalId = crypto.randomUUID();
   console.log(`\nDecomposing: "${prompt.slice(0, 80)}${prompt.length > 80 ? "..." : ""}"\n`);
 
-  let stepCount = 0;
-  let completedCount = 0;
-
   try {
-    for await (const chunk of runtime.executePlan(goalId, prompt)) {
-      switch (chunk.type) {
-        case "plan_created":
-          stepCount = chunk.steps.length;
-          console.log(`Plan: ${chunk.plan.title}`);
-          console.log(`  ${stepCount} steps\n`);
-          break;
-
-        case "step_started": {
-          const caps = chunk.step.required_capabilities ?? [];
-          const capsSuffix = caps.length > 0 ? ` (${caps.join(", ")})` : "";
-          console.log(
-            `Step ${chunk.step.ordinal + 1}/${stepCount}: ${chunk.step.description}${capsSuffix}`,
-          );
-          break;
-        }
-
-        case "step_delegated":
-          console.log(
-            `  → Delegated${chunk.routing_choice?.selected_agent ? ` to ${chunk.routing_choice.selected_agent.slice(0, 12)}...` : ""} (task: ${chunk.task_id.slice(0, 12)}...)`,
-          );
-          break;
-
-        case "step_completed": {
-          completedCount++;
-          const summary = chunk.step.result_summary ?? "";
-          const preview = summary.length > 200 ? summary.slice(0, 200) + "..." : summary;
-          console.log(`  ✓ ${preview || "completed"}\n`);
-          break;
-        }
-
-        case "step_failed":
-          console.log(`  ✗ ${chunk.error}\n`);
-          break;
-
-        case "plan_completed":
-          console.log(`\nPlan complete. ${completedCount}/${stepCount} steps executed.`);
-          break;
-
-        case "plan_failed":
-          console.error(`\nPlan failed: ${chunk.reason}`);
-          break;
-
-        // #890: not a failure — the task may still complete. Running the
-        // same goal again resumes this plan; it never delegates it twice.
-        case "plan_undetermined":
-          console.error(`\nAwaiting result: ${chunk.reason}`);
-          break;
-
-        case "plan_busy":
-          console.error("\nThis plan is being run elsewhere right now — try again shortly.");
-          break;
-      }
-    }
+    await printPlanChunks(runtime.executePlan(goalId, prompt));
   } finally {
     await eventSync.close();
     if (pushKeyOwned && pushKey) {
@@ -314,6 +259,142 @@ async function handleDelegatePlan(
     // Release the bind so the next coordinator-role process can elect.
     await hostServer.close().catch(() => {});
   }
+}
+
+/**
+ * The longest relay- or worker-controlled failure text printed for a plan
+ * step, in grapheme clusters. Larger than `RELAY_TEXT_MAX` (200): a step
+ * failure wraps the relay's own reason in the planner's prefix and the step
+ * description ("Delegation failed after N attempt(s) for step "…": Relay
+ * task submission failed (400): …"), so 200 would cut the relay's reason.
+ */
+const PLAN_FAILURE_TEXT_MAX = 500;
+
+/** `delegate --plan`'s counters across the plan's chunks. */
+export interface PlanProgress {
+  stepCount: number;
+  completedCount: number;
+}
+
+/**
+ * A relay-controlled id (a task id, a routed agent's id), shown as its first
+ * 12 code points AFTER sanitizing: control bytes and escape sequences are
+ * gone before the cut, so 12 characters can never carry one (an OSC 52
+ * clipboard write fits in 12). Cut by code point, never by UTF-16 unit, so a
+ * surrogate pair is never split; no "more characters" suffix, because an id
+ * prefix is the display the line has always had.
+ */
+function shortRelayId(id: string): string {
+  return Array.from(sanitizeRelayText(id)).slice(0, 12).join("");
+}
+
+/**
+ * The lines `delegate --plan` prints for one plan chunk. The relay- and
+ * worker-controlled strings it prints (a step's failure, a plan's failure or
+ * held reason, a worker's result summary, the task and routed-agent ids) go
+ * through `sanitizeRelayText`, never raw. The plan title and step
+ * descriptions are the local model's text and are printed as they are.
+ */
+export function planChunkLines(
+  chunk: PlanChunk,
+  progress: PlanProgress,
+): Array<{ stream: "log" | "error"; text: string }> {
+  switch (chunk.type) {
+    case "plan_created":
+      progress.stepCount = chunk.steps.length;
+      return [
+        { stream: "log", text: `Plan: ${chunk.plan.title}` },
+        { stream: "log", text: `  ${progress.stepCount} steps\n` },
+      ];
+
+    case "step_started": {
+      const caps = chunk.step.required_capabilities ?? [];
+      const capsSuffix = caps.length > 0 ? ` (${caps.join(", ")})` : "";
+      return [
+        {
+          stream: "log",
+          text: `Step ${chunk.step.ordinal + 1}/${progress.stepCount}: ${chunk.step.description}${capsSuffix}`,
+        },
+      ];
+    }
+
+    case "step_delegated":
+      return [
+        {
+          stream: "log",
+          text: `  → Delegated${chunk.routing_choice?.selected_agent ? ` to ${shortRelayId(chunk.routing_choice.selected_agent)}...` : ""} (task: ${shortRelayId(chunk.task_id)}...)`,
+        },
+      ];
+
+    case "step_completed": {
+      progress.completedCount++;
+      // The worker's result, at the default cap (200), as the preview was.
+      const preview = sanitizeRelayText(chunk.step.result_summary ?? "");
+      return [{ stream: "log", text: `  ✓ ${preview || "completed"}\n` }];
+    }
+
+    case "step_failed":
+      return [
+        { stream: "log", text: `  ✗ ${sanitizeRelayText(chunk.error, PLAN_FAILURE_TEXT_MAX)}\n` },
+      ];
+
+    case "plan_completed":
+      return [
+        {
+          stream: "log",
+          text: `\nPlan complete. ${progress.completedCount}/${progress.stepCount} steps executed.`,
+        },
+      ];
+
+    case "plan_failed":
+      return [
+        {
+          stream: "error",
+          text: `\nPlan failed: ${sanitizeRelayText(chunk.reason, PLAN_FAILURE_TEXT_MAX)}`,
+        },
+      ];
+
+    // #890: not a failure — the task may still complete. Running the
+    // same goal again resumes this plan; it never delegates it twice.
+    case "plan_undetermined":
+      return [
+        {
+          stream: "error",
+          text: `\nAwaiting result: ${sanitizeRelayText(chunk.reason, PLAN_FAILURE_TEXT_MAX)}`,
+        },
+      ];
+
+    case "plan_busy":
+      return [
+        {
+          stream: "error",
+          text: "\nThis plan is being run elsewhere right now — try again shortly.",
+        },
+      ];
+
+    default:
+      return [];
+  }
+}
+
+/**
+ * Print a plan's chunks as `delegate --plan` does, each line to its stream:
+ * stdout for progress and a step's failure, stderr for a plan's failure, a
+ * held plan and a busy plan. The loop is the one `handleDelegatePlan` runs.
+ */
+export async function printPlanChunks(chunks: AsyncIterable<PlanChunk>): Promise<void> {
+  const progress: PlanProgress = { stepCount: 0, completedCount: 0 };
+  for await (const chunk of chunks) {
+    for (const out of planChunkLines(chunk, progress)) {
+      if (out.stream === "error") console.error(out.text);
+      else console.log(out.text);
+    }
+  }
+}
+
+/** The line for a failed sovereign plan-step attempt; the error text is sanitized. */
+export function sovereignAttemptFailedLine(attempt: number, error: string): string {
+  return `  ✗ Sovereign attempt ${attempt + 1} failed: ${sanitizeRelayText(error, PLAN_FAILURE_TEXT_MAX)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -418,7 +499,9 @@ export function describeDelegateSubmit402(
   }
   if (typeof code === "string" && code !== "INSUFFICIENT_FUNDS") {
     const words = typeof error === "string" ? error : bodyText;
-    return [`The relay refused payment (${code}): ${sanitizeRelayText(words).slice(0, 300)}`];
+    return [
+      `The relay refused payment (${sanitizeRelayText(code, 64)}): ${sanitizeRelayText(words, RELAY_TEXT_MAX)}`,
+    ];
   }
   if (codeless && worker === "unknown") {
     const p2p =
@@ -699,7 +782,7 @@ export async function handleDelegate(config: CliConfig, deps: DelegateDeps = {})
       );
       if (!discoverRes.ok) {
         const text = await discoverRes.text();
-        console.error(`Discovery failed (${discoverRes.status}): ${text.slice(0, 200)}`);
+        console.error(`Discovery failed (${discoverRes.status}): ${sanitizeRelayText(text)}`);
         process.exit(1);
       }
       const discoverData = (await discoverRes.json()) as {

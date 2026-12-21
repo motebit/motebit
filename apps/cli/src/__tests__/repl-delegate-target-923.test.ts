@@ -37,24 +37,35 @@ interface Post {
   body: Record<string, unknown>;
 }
 
+const INSUFFICIENT_402 = (): Response =>
+  new Response(
+    JSON.stringify({ error: "Insufficient funds", code: "INSUFFICIENT_FUNDS", status: 402 }),
+    { status: 402 },
+  );
+
 /** Run `/delegate <target> <prompt>` as `self`; the relay refuses the POST so nothing polls. */
-async function replDelegate(target: string, self: string): Promise<Post[]> {
+async function replDelegate(
+  target: string,
+  self: string,
+  answer: () => Response = INSUFFICIENT_402,
+  printed: string[] = [],
+): Promise<Post[]> {
   const posts: Post[] = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === "POST") {
         posts.push({ url: String(url), body: JSON.parse(init.body as string) as Post["body"] });
-        return new Response(
-          JSON.stringify({ error: "Insufficient funds", code: "INSUFFICIENT_FUNDS", status: 402 }),
-          { status: 402 },
-        );
+        return answer();
       }
       return new Response("not found", { status: 404 });
     }),
   );
-  vi.spyOn(console, "log").mockImplementation(() => {});
-  vi.spyOn(console, "error").mockImplementation(() => {});
+  const record = (...a: unknown[]): void => {
+    printed.push(a.map(String).join(" "));
+  };
+  vi.spyOn(console, "log").mockImplementation(record);
+  vi.spyOn(console, "error").mockImplementation(record);
   const repl: ReplContext = {
     moteDb: {} as MotebitDatabase,
     motebitId: self,
@@ -103,5 +114,79 @@ describe("#923 PR 0: REPL /delegate names its worker (cell 24)", () => {
     expect(posts[0]!.url).toBe(`http://relay.test/agent/${SELF}/task`);
     expect(posts[0]!.body).toMatchObject({ submitted_by: SELF, target_agent: SELF });
     expect(posts[0]!.body).not.toHaveProperty("payment_proof");
+  });
+});
+
+describe("#923 PR 0 follow-up: REPL /delegate sanitizes a non-402 refusal (site B)", () => {
+  // A non-JSON relay body: OSC (title) ended by BEL, CSI (clear), a bare BEL, then a flood.
+  const hostile = "\u001b]0;pwned\u0007\u001b[2Jrefused\u0007now " + "x".repeat(300);
+
+  it("a 400 with raw control bytes in a non-JSON body prints clean and capped", async () => {
+    const printed: string[] = [];
+    const posts = await replDelegate(
+      OTHER,
+      SELF,
+      () => new Response(hostile, { status: 400 }),
+      printed,
+    );
+    expect(posts).toHaveLength(1);
+    // `sanitizeRelayText(hostile)`: sequences gone, BEL a space, capped at 200 graphemes.
+    expect(printed).toContain(
+      `Task submission failed (400): refused now ${"x".repeat(188)}… (112 more characters)`,
+    );
+    for (const line of printed) {
+      // eslint-disable-next-line no-control-regex
+      expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    }
+  });
+});
+
+describe("#923 PR 0 follow-up: REPL sanitizes relay text (402 code, relayFetch)", () => {
+  // eslint-disable-next-line no-control-regex
+  const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+  it("/delegate: a 402 code with raw control bytes is printed clean and capped at 64", async () => {
+    const printed: string[] = [];
+    const hostile402 = JSON.stringify({
+      error: "refused\u0007here",
+      code: "\u001b[31m" + "C".repeat(100) + "\u0007",
+      status: 402,
+    });
+    await replDelegate(OTHER, SELF, () => new Response(hostile402, { status: 402 }), printed);
+    expect(printed).toContain(
+      `The relay refused payment (${"C".repeat(64)}… (36 more characters)): refused here`,
+    );
+    for (const line of printed) expect(line).not.toMatch(CONTROL);
+  });
+
+  it("/discover: a relay failure with raw control bytes in a non-JSON body prints clean and capped", async () => {
+    const hostile = "\u001b]0;pwned\u0007\u001b[2Jrefused\u0007now " + "x".repeat(300);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(hostile, { status: 400 })),
+    );
+    const printed: string[] = [];
+    const record = (...a: unknown[]): void => {
+      printed.push(a.map(String).join(" "));
+    };
+    vi.spyOn(console, "log").mockImplementation(record);
+    vi.spyOn(console, "error").mockImplementation(record);
+    bindOperatorTokenForTest(
+      process.env["MOTEBIT_CONFIG_DIR"]!,
+      "http://relay.test",
+      "operator-token",
+    );
+    await handleSlashCommand(
+      "discover",
+      "",
+      {} as MotebitRuntime,
+      { syncUrl: "http://relay.test", syncToken: "operator-token" } as unknown as CliConfig,
+      undefined,
+      { moteDb: {} as MotebitDatabase, motebitId: SELF, mcpAdapters: [] } as ReplContext,
+    );
+    expect(printed).toContain(
+      `Discovery failed (400): refused now ${"x".repeat(188)}… (112 more characters)`,
+    );
+    for (const line of printed) expect(line).not.toMatch(CONTROL);
   });
 });

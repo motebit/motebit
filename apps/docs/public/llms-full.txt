@@ -2038,7 +2038,7 @@ What it validates:
 5. **Settlement** — The relay verified the receipt and settled the budget
 6. **Sybil defense** — Since `submitted_by === executor`, the relay skips trust record updates and credential issuance (four sybil defense layers exercised)
 
-If self-test passes, the agent is correctly wired to the relay. If it fails, the output tells you why — common causes are missing relay URL, auth failure, or unfunded budget.
+If self-test passes, the agent is correctly wired to the relay. If it fails, the output tells you why — common causes are missing relay URL, auth failure, or unfunded budget. A 402 that carries a relay error code is printed with that code and the relay's own reason (for example `TASK_P2P_PROOF_REQUIRED`), so read the printed reason rather than assuming the 402 means "fund".
 
 `npm run self-test` from a scaffolded agent (`npm create motebit -- --agent`) exercises the self-delegation probe against the live relay (`dev` and `start` do not pass `--self-test`), so sybil defense regressions are caught by every new developer who runs it during onboarding.
 
