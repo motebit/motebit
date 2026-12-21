@@ -83,28 +83,38 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# The last 20 lines of flyctl's stderr, ANSI escapes and other control
-# characters removed, each line prefixed with "  | " (a stripped line could
-# otherwise start with "::" and be run as a workflow command).
-stderr_tail() {
+# Every piece of REMOTE content (flyctl's stderr, a census line, a task id
+# from the census) reaches the log only through this filter: ANSI escapes and
+# other control characters removed, each line prefixed with "  | ", so no
+# remote line can start with "::" and be run as a workflow command.
+remote_text() {
   local esc
   esc="$(printf '\033')"
+  LC_ALL=C sed -e "s/${esc}\[[0-9;?]*[ -\/]*[@-~]//g" -e "s/${esc}[@-_]//g" \
+    | LC_ALL=C tr -d '\000-\011\013-\037\177' \
+    | sed -e 's/^/  | /'
+}
+
+# The last 20 lines of flyctl's stderr, through remote_text.
+stderr_tail() {
   if [ -s "${WORK}/stderr" ]; then
     echo "flyctl stderr (last 20 lines):"
-    tail -n 20 "${WORK}/stderr" \
-      | LC_ALL=C sed -e "s/${esc}\[[0-9;?]*[ -\/]*[@-~]//g" -e "s/${esc}[@-_]//g" \
-      | LC_ALL=C tr -d '\000-\011\013-\037\177' \
-      | sed -e 's/^/  | /'
+    tail -n 20 "${WORK}/stderr" | remote_text
   else
     echo "flyctl stderr: (empty)"
   fi
 }
 
-# A census failure: the reason (kept for the step summary) and flyctl's
-# stderr tail, both on stderr.
+# A census failure: the reason (our words only, kept for the step summary),
+# the offending census line if any (remote: through remote_text, never in the
+# summary) and flyctl's stderr tail, all on stderr.
 census_fail() {
   printf '%s\n' "$1" > "${WORK}/reason"
   echo "$1" >&2
+  if [ "$#" -ge 2 ]; then
+    echo "census line:" >&2
+    printf '%s\n' "$2" | remote_text >&2
+  fi
   stderr_tail >&2
   return 1
 }
@@ -164,7 +174,7 @@ census() {
   fi
   line="$(printf '%s\n' "${out}" | grep '"blocking_count"' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
   if ! printf '%s' "${line}" | jq -se 'length == 1 and (.[0] | type == "object")' > /dev/null 2>&1; then
-    census_fail "census line is not one JSON object: ${line}"
+    census_fail "census line is not one JSON object" "${line}"
     return 1
   fi
   if ! printf '%s' "${line}" | jq -e '
@@ -174,7 +184,7 @@ census() {
       (.blocking | length) == .blocking_count and
       all(.blocking[]; (.task_id | type == "string") and (.state | type == "string"))
     ' > /dev/null 2>&1; then
-    census_fail "census output is not a well-formed census: ${line}"
+    census_fail "census output is not a well-formed census" "${line}"
     return 1
   fi
   printf '%s\n' "${line}"
@@ -234,7 +244,7 @@ done
 stuck="$(printf '%s' "${result}" | jq -r '.blocking[] | "\(.task_id) \(.state)"')"
 echo "::error title=Straddle drain: stuck entries::${count} unpinned priced entr(y/ies) still queued after the drain bound; the deploy is refused. Re-run later, resolve them (settle, claim_unrecoverable, undetermined-allocation review), or re-dispatch with skip_straddle_drain and a reason."
 echo "Stuck entries (task_id state):"
-printf '%s\n' "${stuck}"
+printf '%s\n' "${stuck}" | remote_text
 summary "### #923 straddle drain: STUCK (deploy refused)"
 summary ""
 summary "Entries still counted after the drain bound (task_id state):"

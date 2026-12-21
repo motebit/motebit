@@ -453,6 +453,44 @@ describe("straddle-drain.sh (behaviour, fake flyctl)", () => {
     expect(r.out).toContain("  | remote: node exited 1");
   });
 
+  it.each([
+    // Not one JSON object: a census line behind remote text on the same line.
+    [
+      "is not one JSON object",
+      "census line is not one JSON object",
+      `::error::injected \u001b[31m${census([])}\r\n`,
+    ],
+    // One JSON object, not a census (total_rows is a string).
+    [
+      "is not a well-formed census",
+      "census output is not a well-formed census",
+      `${JSON.stringify({ total_rows: "::error::injected", blocking_count: 0, blocking: [], x: "\u001b[31m\r" })}\n`,
+    ],
+  ])(
+    "a census line that %s reaches the log only stripped and prefixed, never in the summary",
+    (_label, reason, stdout) => {
+      const r = runDrain([{ stdout }]);
+      expect(r.code).toBe(1);
+      expect(r.out).toContain(`${reason}\n`);
+      expect(r.out).toMatch(/^census line:\n {2}\| /m);
+      expect(r.out).not.toMatch(/^::error::injected/m);
+      expect(r.out).not.toContain("\u001b");
+      expect(r.out).not.toContain("\r");
+      expect(r.summary).toContain(reason);
+      expect(r.summary).not.toContain("injected");
+    },
+  );
+
+  it("a stuck task id from the census reaches the log only stripped and prefixed", () => {
+    const r = runDrain([
+      { stdout: census([{ task_id: "::error::injected\u001b[0m", state: "pending" }]) },
+    ]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("  | ::error::injected pending");
+    expect(r.out).not.toMatch(/^::error::injected/m);
+    expect(r.out).not.toContain("\u001b");
+  });
+
   it("stderr noise on a clear census is not printed, and the deploy proceeds", () => {
     const r = runDrain([{ stdout: `${census([])}\n`, stderr: "SECRET-NOISE warning\n" }]);
     expect(r.code).toBe(0);
