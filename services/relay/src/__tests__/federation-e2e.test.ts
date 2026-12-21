@@ -3235,7 +3235,7 @@ describe("Federation E2E", () => {
       expect(tasksOnA(paid["prompt"] as string)).toEqual([]);
     });
 
-    it("the ranking loop refuses a proofless paid federated candidate (402): one task, replayed", async () => {
+    it("a proofless paid pinned remote is refused 402 before admission: no task, and the key is freed", async () => {
       const bob = await registerAgent(
         relayB,
         "bob-888-noproof",
@@ -3247,25 +3247,32 @@ describe("Federation E2E", () => {
       ]);
       await establishPeering(relayA, relayB);
       const alice = await registerAgent(relayA, "alice-888-noproof", ["web-search"]);
-      // The throw point is the forward-time price check, reached after
-      // admission. Since delegation-v1 1.6 (#923 PR 3a) an UNPINNED request
-      // never gets there with a priced remote (it is refused 402 before
-      // admission, or never offered one), so the cell addresses bob directly:
-      // a PINNED remote (alice submits to bob's path), which still forwards as
-      // on main until PR 2 prices it before admission.
-      const refusal = await expectOneTaskPerKey(
-        `/agent/${bob.motebitId}/task`,
-        {
-          prompt: `888 noproof ${crypto.randomUUID()}`,
-          required_capabilities: ["cap-888-noproof"],
-          submitted_by: alice.motebitId,
-        },
-        402,
-      );
+      // alice submits to bob's path: a PINNED remote. Since delegation-v1 1.7
+      // (#923 PR 2) the relay prices it against federated discovery BEFORE
+      // admission, so the refusal admits nothing and frees the key (it was a
+      // post-COMMIT 402 with one task per key until then).
+      const key = crypto.randomUUID();
+      const body = {
+        prompt: `888 noproof ${crypto.randomUUID()}`,
+        required_capabilities: ["cap-888-noproof"],
+        submitted_by: alice.motebitId,
+      };
+      const first = await submitA(`/agent/${bob.motebitId}/task`, key, body);
+      expect(first.status, await first.clone().text()).toBe(402);
+      const refusal = (await first.json()) as Record<string, unknown>;
       // A typed refusal, not a bare HTTPException: the stable code is how a
       // client tells "pay P2P" from "deposit" — without it the CLI fell back
       // to `motebit fund`, which can never clear this refusal.
       expect(refusal["code"], JSON.stringify(refusal)).toBe("TASK_P2P_PROOF_REQUIRED");
+      expect(tasksOnA(body.prompt), "no task was admitted").toEqual([]);
+      const claim = relayA.moteDb.db
+        .prepare("SELECT 1 FROM relay_idempotency_keys WHERE idempotency_key = ?")
+        .get(key);
+      expect(claim, "the key was released").toBeUndefined();
+      // The same key is evaluated afresh, not replayed: still refused, still no task.
+      const retry = await submitA(`/agent/${bob.motebitId}/task`, key, body);
+      expect(retry.status, await retry.clone().text()).toBe(402);
+      expect(tasksOnA(body.prompt)).toEqual([]);
     });
   });
 });
