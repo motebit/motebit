@@ -26,6 +26,17 @@ import { createSolanaWalletRail } from "@motebit/wallet-solana";
 import { renderIdentityCard } from "./subcommands/id.js";
 import { DEFAULT_SOLANA_RPC_URL, WALLET_GUIDANCE_LINES } from "./subcommands/wallet.js";
 import { renderLedgerSummary } from "./subcommands/ledger.js";
+import {
+  isoOrDash,
+  readDeposits,
+  readDiscoveredAgents,
+  readProposalDetail,
+  readProposalList,
+  readProposalRespondAck,
+  readProposeAck,
+  unexpectedRelayResponse,
+  type ProposalDetail,
+} from "./relay-response-shapes.js";
 import { describeDelegateSubmit402 } from "./subcommands/delegate.js";
 import { RelayClient, RelayClientError } from "@motebit/relay-client";
 import { executeCommand, isServedTool } from "@motebit/runtime";
@@ -334,12 +345,14 @@ async function lookupListing(
   motebitId: string,
 ): Promise<DiscoveredListing | undefined> {
   try {
-    const result = await relayFetch<{ agents?: DiscoveredListing[] }>(
+    const result = await relayFetch<unknown>(
       syncUrl,
       `/api/v1/agents/discover?motebit_id=${encodeURIComponent(motebitId)}`,
       { headers: await makeRelayHeaders(config, repl, syncUrl) },
     );
-    return result.ok ? result.data.agents?.find((a) => a.motebit_id === motebitId) : undefined;
+    if (!result.ok) return undefined;
+    const agents = readDiscoveredAgents(result.data);
+    return agents.ok ? agents.value.find((a) => a.motebit_id === motebitId) : undefined;
   } catch {
     return undefined;
   }
@@ -1777,19 +1790,21 @@ export async function handleSlashCommand(
         const capParam = discoverArg || undefined;
         const queryStr = capParam ? `?capability=${encodeURIComponent(capParam)}` : "";
         const headers = await makeRelayHeaders(config, repl, syncUrl);
-        const discoverResult = await relayFetch<{
-          agents: Array<{
-            motebit_id: string;
-            endpoint_url: string;
-            capabilities: string[];
-            public_key: string;
-          }>;
-        }>(syncUrl, `/api/v1/agents/discover${queryStr}`, { headers });
+        const discoverResult = await relayFetch<unknown>(
+          syncUrl,
+          `/api/v1/agents/discover${queryStr}`,
+          { headers },
+        );
         if (!discoverResult.ok) {
           console.log(`Discovery failed (${discoverResult.status}): ${discoverResult.text}`);
           break;
         }
-        const data = discoverResult.data;
+        const discovered = readDiscoveredAgents(discoverResult.data);
+        if (!discovered.ok) {
+          console.log(unexpectedRelayResponse("discover", discovered.problem));
+          break;
+        }
+        const data = { agents: discovered.value };
         if (data.agents.length === 0) {
           console.log(
             capParam ? `No agents found with capability "${capParam}".` : "No agents registered.",
@@ -1798,9 +1813,12 @@ export async function handleSlashCommand(
           console.log(`\nDiscovered agents (${data.agents.length}):\n`);
           for (const agent of data.agents) {
             const caps =
-              agent.capabilities.length > 0 ? agent.capabilities.slice(0, 5).join(", ") : "none";
+              agent.capabilities.length > 0
+                ? sanitizeRelayText(agent.capabilities.slice(0, 5).join(", "))
+                : "none";
+            const endpoint = sanitizeRelayText(agent.endpoint_url ?? "—");
             console.log(
-              `  ${cyan(agent.motebit_id.slice(0, 12).padEnd(14))} ${agent.endpoint_url.padEnd(30)} ${dim("[" + caps + "]")}`,
+              `  ${cyan(sanitizeRelayText(agent.motebit_id).slice(0, 12).padEnd(14))} ${endpoint.padEnd(30)} ${dim("[" + caps + "]")}`,
             );
           }
         }
@@ -1966,21 +1984,21 @@ export async function handleSlashCommand(
       if (rawTargetId.length < UUID_LENGTH) {
         try {
           const discoverHeaders = await makeRelayHeaders(config, repl, syncUrl);
-          const discoverResult = await relayFetch<{ agents: DiscoveredListing[] }>(
-            syncUrl,
-            `/api/v1/agents/discover`,
-            { headers: discoverHeaders },
-          );
+          const discoverResult = await relayFetch<unknown>(syncUrl, `/api/v1/agents/discover`, {
+            headers: discoverHeaders,
+          });
           if (!discoverResult.ok) {
             console.log(
               `Failed to resolve agent prefix (${discoverResult.status}): ${discoverResult.text}`,
             );
             break;
           }
-          const discoverData = discoverResult.data;
-          const matchedAgent = discoverData.agents.find((a) =>
-            a.motebit_id.startsWith(rawTargetId),
-          );
+          const discovered = readDiscoveredAgents(discoverResult.data);
+          if (!discovered.ok) {
+            console.log(unexpectedRelayResponse("discover", discovered.problem));
+            break;
+          }
+          const matchedAgent = discovered.value.find((a) => a.motebit_id.startsWith(rawTargetId));
           if (!matchedAgent) {
             console.log(
               `No agent found matching prefix "${rawTargetId}". Use /discover to list agents.`,
@@ -1989,7 +2007,9 @@ export async function handleSlashCommand(
           }
           targetMotebitId = matchedAgent.motebit_id;
           targetListing = matchedAgent;
-          console.log(`Resolved: ${rawTargetId} → ${targetMotebitId.slice(0, 12)}...`);
+          console.log(
+            `Resolved: ${rawTargetId} → ${sanitizeRelayText(targetMotebitId).slice(0, 12)}...`,
+          );
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : String(err);
           console.log(`Agent resolution failed: ${sanitizeRelayText(message)}`);
@@ -2206,38 +2226,39 @@ export async function handleSlashCommand(
       const expiresAt = Date.now() + 60 * 60 * 1000; // 1 hour
 
       try {
-        const proposeResult = await relayFetch<{ proposal_id: string; status: string }>(
-          proposeSyncUrl,
-          `/api/v1/proposals`,
-          {
-            method: "POST",
-            headers: proposeHeaders,
-            body: {
-              proposal_id: proposalId,
-              plan_id: planId,
-              initiator_motebit_id: repl.motebitId,
-              participants: participantsPayload,
-              plan_snapshot: { goal: proposalGoal, steps },
-              expires_at: expiresAt,
-            },
+        const proposeResult = await relayFetch<unknown>(proposeSyncUrl, `/api/v1/proposals`, {
+          method: "POST",
+          headers: proposeHeaders,
+          body: {
+            proposal_id: proposalId,
+            plan_id: planId,
+            initiator_motebit_id: repl.motebitId,
+            participants: participantsPayload,
+            plan_snapshot: { goal: proposalGoal, steps },
+            expires_at: expiresAt,
           },
-        );
+        });
         if (!proposeResult.ok) {
           console.log(
             `Proposal submission failed (${proposeResult.status}): ${proposeResult.text}`,
           );
           break;
         }
-        const data = proposeResult.data;
+        const ack = readProposeAck(proposeResult.data);
+        if (!ack.ok) {
+          console.log(unexpectedRelayResponse("propose", ack.problem));
+          break;
+        }
+        const ackId = sanitizeRelayText(ack.value.proposal_id);
         console.log(
-          `Proposal ${data.proposal_id.slice(0, 12)}... sent to ${participantIds.length} agent(s). Waiting for responses...`,
+          `Proposal ${ackId.slice(0, 12)}... sent to ${participantIds.length} agent(s). Waiting for responses...`,
         );
         console.log(`  Goal: ${proposalGoal}`);
         console.log(
           `  Steps: ${steps.length} (distributed across ${participantIds.length} participants)`,
         );
         console.log(`  Expires: ${new Date(expiresAt).toISOString()}`);
-        console.log(`  Use /proposal ${data.proposal_id.slice(0, 8)} to check status.`);
+        console.log(`  Use /proposal ${ackId.slice(0, 8)} to check status.`);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
         console.log(`Proposal error: ${sanitizeRelayText(message)}`);
@@ -2262,37 +2283,37 @@ export async function handleSlashCommand(
       });
 
       try {
-        const listResult = await relayFetch<{
-          proposals: Array<{
-            proposal_id: string;
-            plan_id: string;
-            initiator_motebit_id: string;
-            status: string;
-            created_at: number;
-            expires_at: number;
-          }>;
-        }>(proposalsSyncUrl, `/api/v1/proposals`, { headers: proposalsHeaders });
+        const listResult = await relayFetch<unknown>(proposalsSyncUrl, `/api/v1/proposals`, {
+          headers: proposalsHeaders,
+        });
         if (!listResult.ok) {
           console.log(`Failed to fetch proposals (${listResult.status}): ${listResult.text}`);
           break;
         }
-        const data = listResult.data;
+        const list = readProposalList(listResult.data);
+        if (!list.ok) {
+          console.log(unexpectedRelayResponse("proposals", list.problem));
+          break;
+        }
+        const proposals = list.value;
 
-        if (data.proposals.length === 0) {
+        if (proposals.length === 0) {
           console.log("No active proposals.");
           break;
         }
 
-        console.log(`\nProposals (${data.proposals.length}):\n`);
+        console.log(`\nProposals (${proposals.length}):\n`);
         console.log(
           `${"ID".padEnd(12)}  ${"STATUS".padEnd(10)}  ${"ROLE".padEnd(10)}  ${"CREATED".padEnd(24)}`,
         );
         console.log("-".repeat(62));
-        for (const p of data.proposals) {
-          const idPrefix = p.proposal_id.slice(0, 10);
+        for (const p of proposals) {
+          const idPrefix = sanitizeRelayText(p.proposal_id).slice(0, 10);
           const role = p.initiator_motebit_id === repl.motebitId ? "initiator" : "participant";
-          const created = new Date(p.created_at).toISOString().slice(0, 19).replace("T", " ");
-          console.log(`${idPrefix}..  ${p.status.padEnd(10)}  ${role.padEnd(10)}  ${created}`);
+          const created = isoOrDash(p.created_at).slice(0, 19).replace("T", " ");
+          console.log(
+            `${idPrefix}..  ${sanitizeRelayText(p.status).padEnd(10)}  ${role.padEnd(10)}  ${created}`,
+          );
         }
         console.log("\nUse /proposal <id> to view details or respond.");
       } catch (err: unknown) {
@@ -2328,54 +2349,47 @@ export async function handleSlashCommand(
         json: true,
       });
 
-      // First, fetch the proposal details
-      type ProposalDetail = {
-        proposal_id: string;
-        plan_id: string;
-        initiator_motebit_id: string;
-        status: string;
-        plan_snapshot: unknown;
-        created_at: number;
-        expires_at: number;
-        updated_at: number;
-        participants: Array<{
-          motebit_id: string;
-          assigned_steps: number[];
-          response: string | null;
-          responded_at: number | null;
-        }>;
-      };
+      // First, fetch the proposal details. Every relay answer is checked
+      // before it is read (#1298): a missing field is a printed refusal,
+      // never a TypeError that ends the REPL.
       let proposalData: ProposalDetail | null = null;
+      let proposalShapeProblem: string | null = null;
 
       try {
-        const detailResult = await relayFetch<ProposalDetail>(
+        const detailResult = await relayFetch<unknown>(
           proposalSyncUrl,
-          `/api/v1/proposals/${proposalId}`,
+          `/api/v1/proposals/${encodeURIComponent(proposalId)}`,
           { headers: proposalHeaders },
         );
         if (detailResult.ok) {
-          proposalData = detailResult.data;
+          const detail = readProposalDetail(detailResult.data);
+          if (detail.ok) proposalData = detail.value;
+          else proposalShapeProblem = detail.problem;
         } else if (detailResult.status === 404) {
           // Try prefix match by listing proposals
-          const listResult = await relayFetch<{ proposals: Array<{ proposal_id: string }> }>(
-            proposalSyncUrl,
-            `/api/v1/proposals`,
-            { headers: proposalHeaders },
-          );
+          const listResult = await relayFetch<unknown>(proposalSyncUrl, `/api/v1/proposals`, {
+            headers: proposalHeaders,
+          });
           if (listResult.ok) {
-            const match = listResult.data.proposals.find((p) =>
-              p.proposal_id.startsWith(proposalId),
-            );
+            const list = readProposalList(listResult.data);
+            if (!list.ok) proposalShapeProblem = list.problem;
+            const match = list.ok
+              ? list.value.find((p) => p.proposal_id.startsWith(proposalId))
+              : undefined;
             if (match) {
-              const fullResult = await relayFetch<ProposalDetail>(
+              const fullResult = await relayFetch<unknown>(
                 proposalSyncUrl,
-                `/api/v1/proposals/${match.proposal_id}`,
+                `/api/v1/proposals/${encodeURIComponent(match.proposal_id)}`,
                 { headers: proposalHeaders },
               );
-              if (fullResult.ok) proposalData = fullResult.data;
+              if (fullResult.ok) {
+                const detail = readProposalDetail(fullResult.data);
+                if (detail.ok) proposalData = detail.value;
+                else proposalShapeProblem = detail.problem;
+              }
             }
           }
-          if (!proposalData) {
+          if (!proposalData && proposalShapeProblem == null) {
             console.log(`Proposal not found: ${proposalId}`);
             break;
           }
@@ -2389,40 +2403,49 @@ export async function handleSlashCommand(
         break;
       }
 
+      if (proposalShapeProblem != null) {
+        console.log(unexpectedRelayResponse("proposal", proposalShapeProblem));
+        break;
+      }
       if (proposalData == null) break;
+      const proposal: ProposalDetail = proposalData;
 
       // No action — display details
       if (!proposalAction) {
-        const isInitiator = proposalData.initiator_motebit_id === repl.motebitId;
-        console.log(`\nProposal: ${proposalData.proposal_id.slice(0, 12)}...`);
-        console.log(`  Status:    ${proposalData.status}`);
+        const isInitiator = proposal.initiator_motebit_id === repl.motebitId;
+        console.log(`\nProposal: ${sanitizeRelayText(proposal.proposal_id).slice(0, 12)}...`);
+        console.log(`  Status:    ${sanitizeRelayText(proposal.status)}`);
         console.log(`  Role:      ${isInitiator ? "initiator" : "participant"}`);
-        console.log(`  Initiator: ${proposalData.initiator_motebit_id.slice(0, 12)}...`);
-        console.log(`  Created:   ${new Date(proposalData.created_at).toISOString()}`);
-        console.log(`  Expires:   ${new Date(proposalData.expires_at).toISOString()}`);
+        console.log(
+          `  Initiator: ${sanitizeRelayText(proposal.initiator_motebit_id).slice(0, 12)}...`,
+        );
+        console.log(`  Created:   ${isoOrDash(proposal.created_at)}`);
+        console.log(`  Expires:   ${isoOrDash(proposal.expires_at)}`);
 
-        const snapshot = proposalData.plan_snapshot as Record<string, unknown> | null;
-        // eslint-disable-next-line @typescript-eslint/strict-boolean-expressions -- Record<string, unknown> value check
-        if (snapshot?.goal) {
-          // eslint-disable-next-line @typescript-eslint/no-base-to-string -- snapshot.goal is a string at runtime
-          console.log(`  Goal:      ${String(snapshot.goal)}`);
+        const snapshot = proposal.plan_snapshot;
+        if (
+          typeof snapshot === "object" &&
+          snapshot !== null &&
+          "goal" in snapshot &&
+          typeof snapshot.goal === "string" &&
+          snapshot.goal !== ""
+        ) {
+          console.log(`  Goal:      ${sanitizeRelayText(snapshot.goal)}`);
         }
 
-        if (proposalData.participants.length > 0) {
-          console.log(`\n  Participants (${proposalData.participants.length}):`);
-          for (const p of proposalData.participants) {
+        if (proposal.participants.length > 0) {
+          console.log(`\n  Participants (${proposal.participants.length}):`);
+          for (const p of proposal.participants) {
             const steps = p.assigned_steps.join(", ") || "none";
-            const response = p.response ?? "pending";
+            const response = sanitizeRelayText(p.response ?? "pending");
             console.log(
-              `    ${p.motebit_id.slice(0, 12)}...  steps=[${steps}]  response=${response}`,
+              `    ${sanitizeRelayText(p.motebit_id).slice(0, 12)}...  steps=[${steps}]  response=${response}`,
             );
           }
         }
 
-        const myParticipant = proposalData.participants.find(
-          (p) => p.motebit_id === repl.motebitId,
-        );
-        if (myParticipant && !myParticipant.response && proposalData.status === "pending") {
+        const myParticipant = proposal.participants.find((p) => p.motebit_id === repl.motebitId);
+        if (myParticipant && !myParticipant.response && proposal.status === "pending") {
           console.log("\n  You have not responded. Use:");
           console.log(`    /proposal ${proposalId} accept`);
           console.log(`    /proposal ${proposalId} reject`);
@@ -2467,17 +2490,24 @@ export async function handleSlashCommand(
       }
 
       try {
-        const respondResult = await relayFetch<{ status: string; all_responded: boolean }>(
+        const respondResult = await relayFetch<unknown>(
           proposalSyncUrl,
-          `/api/v1/proposals/${proposalData.proposal_id}/respond`,
+          `/api/v1/proposals/${encodeURIComponent(proposal.proposal_id)}/respond`,
           { method: "POST", headers: proposalHeaders, body: responseBody },
         );
         if (!respondResult.ok) {
           console.log(`Response failed (${respondResult.status}): ${respondResult.text}`);
           break;
         }
-        const respondData = respondResult.data;
-        console.log(`Responded: ${proposalAction}. Proposal status: ${respondData.status}`);
+        const respond = readProposalRespondAck(respondResult.data);
+        if (!respond.ok) {
+          console.log(unexpectedRelayResponse("proposal respond", respond.problem));
+          break;
+        }
+        const respondData = respond.value;
+        console.log(
+          `Responded: ${proposalAction}. Proposal status: ${sanitizeRelayText(respondData.status)}`,
+        );
         if (respondData.all_responded) {
           console.log("All participants have responded.");
         }
@@ -2556,7 +2586,7 @@ export async function handleSlashCommand(
           console.log(`Ledger error: relay returned ${ledgerRes.status}`);
           break;
         }
-        const manifest = (await ledgerRes.json()) as Record<string, unknown>;
+        const manifest = (await ledgerRes.json()) as unknown;
         for (const line of renderLedgerSummary(manifest)) console.log(line);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2663,21 +2693,21 @@ export async function handleSlashCommand(
         const depHeaders = await makeRelayHeaders(config, repl, depSyncUrl, {
           aud: "account:balance",
         });
-        const depResult = await relayFetch<{
-          transactions: Array<{
-            type: string;
-            amount: number;
-            created_at: string;
-            reference?: string;
-            description?: string;
-          }>;
-        }>(depSyncUrl, `/api/v1/agents/${repl.motebitId}/balance`, { headers: depHeaders });
+        const depResult = await relayFetch<unknown>(
+          depSyncUrl,
+          `/api/v1/agents/${repl.motebitId}/balance`,
+          { headers: depHeaders },
+        );
         if (!depResult.ok) {
           console.log(`Deposits request failed (${depResult.status}): ${depResult.text}`);
           break;
         }
-        const depData = depResult.data;
-        const deposits = (depData.transactions ?? []).filter((tx) => tx.type === "deposit");
+        const depRead = readDeposits(depResult.data);
+        if (!depRead.ok) {
+          console.log(unexpectedRelayResponse("deposits", depRead.problem));
+          break;
+        }
+        const deposits = depRead.value;
         if (deposits.length === 0) {
           console.log("No deposit transactions found.");
           break;
@@ -2685,8 +2715,8 @@ export async function handleSlashCommand(
         console.log(`\nDeposits (${deposits.length}):\n`);
         for (const tx of deposits) {
           const ago = formatTimeAgo(Date.now() - new Date(tx.created_at).getTime());
-          const ref = tx.reference ? `  ref=${tx.reference}` : "";
-          const desc = tx.description ? `  ${tx.description}` : "";
+          const ref = tx.reference ? `  ref=${sanitizeRelayText(tx.reference)}` : "";
+          const desc = tx.description ? `  ${sanitizeRelayText(tx.description)}` : "";
           console.log(`  +$${Math.abs(tx.amount).toFixed(2)}  ${ago}${ref}${desc}`);
         }
       } catch (err: unknown) {
