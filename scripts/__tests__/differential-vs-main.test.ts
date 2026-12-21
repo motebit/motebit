@@ -32,8 +32,9 @@
  *     never built; the cases plant wrong `dist` output there instead.
  *     In `pnpm test:gates`: the new-package and dependency-change refusals, the
  *     fail-closed cases (#851, #974: a failed run or zero observations on either
- *     side exits 1), a genuine SAME, a dist-tier DIFF (the host built because the
- *     probe boots its dist/server.js) and the decoy test (which also asserts the
+ *     side exits 1, including a failed pretest, a missing or non-JSON
+ *     observation file), a genuine SAME, a genuine DIFF read through the
+ *     host's own built entry (the host is always built) and the decoy test (which also asserts the
  *     bundle + root-hoisted DIFF). Every case with
  *     MOTEBIT_DIFFERENTIAL_FIXTURE=1 (`pnpm test:differential`).
  *   - Real-repo smoke (opt-in, `MOTEBIT_DIFFERENTIAL_SMOKE=1`; minutes): a
@@ -70,7 +71,6 @@ import {
   installLevelDifferences,
   mirrorNodeModules,
   packageDirOf,
-  probeReadsHostDist,
   readGit,
   shimLeaks,
   topoOrder,
@@ -309,15 +309,7 @@ describe("differential-tree units", () => {
     );
   });
 
-  it("a probe reading its host's dist, by path or by the host's package name, is dist-tier; others are not (#974)", () => {
-    expect(probeReadsHostDist('await import(resolve("dist/server.js"));', "@m/relay")).toBe(true);
-    expect(probeReadsHostDist('join(here, "dist", "server.js")', "@m/relay")).toBe(true);
-    expect(probeReadsHostDist('import("@m/relay")', "@m/relay")).toBe(true);
-    expect(probeReadsHostDist('obs.distance = 1; import("@m/other");', "@m/relay")).toBe(false);
-    expect(probeReadsHostDist('obs.distance = 1; import("@m/other");', null)).toBe(false);
-  });
-
-  it("builds the host only when another reached package imports it, or the probe reads its dist (#974)", () => {
+  it("always builds the probe's host when it has a build script, imported or not (#974)", () => {
     const byDir = new Map<string, WorkspacePackage>([
       [
         "services/host",
@@ -327,12 +319,10 @@ describe("differential-tree units", () => {
         "packages/core",
         { dir: "packages/core", name: "@m/core", deps: [], scripts: { build: "tsc" } },
       ],
+      ["apps/nobuild", { dir: "apps/nobuild", name: "@m/nobuild", deps: ["@m/core"], scripts: {} }],
     ]);
-    expect(buildOrder("services/host", byDir, [])).toEqual(["packages/core"]);
-    expect(buildOrder("services/host", byDir, [], true)).toEqual([
-      "packages/core",
-      "services/host",
-    ]);
+    expect(buildOrder("services/host", byDir, [])).toEqual(["packages/core", "services/host"]);
+    expect(buildOrder("apps/nobuild", byDir, [])).toEqual(["packages/core"]);
   });
 
   it("rewrites tsc build mode to a single-project build", () => {
@@ -522,11 +512,15 @@ writeFileSync("src/bundle.generated.txt", BUNDLED);
       name: "@fx/relay",
       type: "module",
       main: "dist/server.js",
-      scripts: { build: "node build.mjs" },
+      scripts: { build: "node build.mjs", pretest: "node pretest.mjs" },
       dependencies: { "@fx/proto": "workspace:*" },
     }),
   );
   write(join(relay, "build.mjs"), RELAY_BUILD);
+  write(
+    join(relay, "pretest.mjs"),
+    'if (process.env.FX_PRETEST_FAIL === "1") { console.error("fx-pretest-boom"); process.exit(3); }\n',
+  );
   write(join(relay, "src", "__tests__", ".gitkeep"), "");
 
   // pnpm's node_modules shape, with the real repo's vitest and typescript.
@@ -622,8 +616,9 @@ afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
 /**
  * A probe for the fail-closed cases (#851): FX_FAIL names the side(s) whose
  * test throws AFTER recording an observation; FX_EMPTY names the side(s) that
- * record nothing (\`{}\`), FX_ARRAY the side(s) that write a JSON array. It
- * never reads a build, so the host is not built and the case stays fast.
+ * record nothing (\`{}\`), FX_ARRAY the side(s) that write a JSON array,
+ * FX_BADJSON the side(s) that write invalid JSON, FX_NOWRITE the side(s) that
+ * write no observation file at all.
  */
 const GATE_PROBE = `import { afterAll, it } from "vitest";
 import { writeFileSync } from "node:fs";
@@ -635,18 +630,23 @@ it("observes", () => {
   if (on(process.env.FX_FAIL)) throw new Error("fx-probe-boom on " + side);
 });
 afterAll(() => {
-  writeFileSync(process.env.PROBE_OUT!, on(process.env.FX_ARRAY) ? "[1]" : JSON.stringify(obs));
+  if (on(process.env.FX_NOWRITE)) return;
+  const text = on(process.env.FX_ARRAY) ? "[1]" : on(process.env.FX_BADJSON) ? "{not json" : JSON.stringify(obs);
+  writeFileSync(process.env.PROBE_OUT!, text);
 });
 `;
 
-/** A dist-tier probe (#974): boots the host's BUILT entry, as a probe of dist/server.js does. */
+/**
+ * Boots the host's BUILT entry (#974), as a probe of dist/server.js does — by a
+ * COMPUTED path, so no text scan of the probe could tell it reads a build.
+ */
 const DIST_PROBE = `import { afterAll, it } from "vitest";
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 const obs: Record<string, unknown> = {};
 it("observes", async () => {
-  obs.served = ((await import(pathToFileURL(resolve("dist/server.js")).href)) as { SERVED: string }).SERVED;
+  obs.served = ((await import(pathToFileURL(resolve(["di", "st"].join(""), "server.js")).href)) as { SERVED: string }).SERVED;
 });
 afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
 `;
@@ -663,7 +663,6 @@ interface Report {
     rootPerSide: string[];
     fromMainUnbuilt: string[];
     headFromWorkingTree: boolean;
-    probeReadsHostDist: boolean;
   };
   head: Record<string, unknown>;
   baseObs: Record<string, unknown>;
@@ -777,6 +776,34 @@ describe("differential-vs-main behaviour (fixture)", () => {
     );
   }, 120_000);
 
+  it("a failed pretest on either side exits 1, names the side and the pretest's error", () => {
+    const out = join(fx.jail, "pretest.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_PRETEST_FAIL: "1" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(/FAILED on the head side: the pretest failed[^\n]*/);
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*the pretest failed/);
+    expect(r.stderr).toContain("fx-pretest-boom");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("no observation file on one side exits 1 and says the probe wrote none", () => {
+    const out = join(fx.jail, "nowrite.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_NOWRITE: "base" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*the probe wrote no observation file/);
+    expect(r.stderr).not.toContain("FAILED on the head side");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("an observation file that is not JSON exits 1 and says so", () => {
+    const out = join(fx.jail, "badjson.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_BADJSON: "head" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toContain("FAILED on the head side: the observation file is not JSON");
+    expect(r.stderr).not.toContain("could not build the trees");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
   it("a genuine SAME still passes: both sides observe, exit 0, ✓ with the count", () => {
     const out = join(fx.jail, "same.json");
     const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv());
@@ -784,19 +811,17 @@ describe("differential-vs-main behaviour (fixture)", () => {
     expect(r.stdout).toContain("== recorded [SAME]");
     expect(r.stdout).toContain("✓ differential-vs-main: 1 observation(s), 0 DIFF");
     const rep = JSON.parse(readFileSync(out, "utf-8")) as Report;
-    // Not dist-tier: the host is not built.
-    expect(rep.aperture.probeReadsHostDist).toBe(false);
-    expect(rep.aperture.builtBase).not.toContain("services/relay");
+    expect(rep.head).toEqual({ recorded: "value" });
+    expect(rep.baseObs).toEqual({ recorded: "value" });
   }, 120_000);
 
-  it("a dist-tier probe gets its host built in each tree, so a genuine DIFF in the built entry reads DIFF (#974)", () => {
+  it("a probe that boots its host's built entry by a computed path gets the host built in each tree, so a genuine DIFF reads DIFF (#974)", () => {
     const out = join(fx.jail, "dist-diff.json");
     const r = runScript(fx.root, relayArgs("dist.probe.ts", out, "packages/proto"), fxEnv());
     expect(r.status, show(r)).toBe(0);
     const rep = JSON.parse(readFileSync(out, "utf-8")) as Report;
     expect(rep.head).toEqual({ served: "head" });
     expect(rep.baseObs).toEqual({ served: "main" });
-    expect(rep.aperture.probeReadsHostDist).toBe(true);
     expect(rep.aperture.builtBase).toEqual([
       "packages/proto",
       "packages/hoisted",

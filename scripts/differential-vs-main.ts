@@ -62,10 +62,10 @@
  * "Unknown" is not a result: `✓` is never printed over zero observations. A
  * DIFF is information, not failure: the reviewer decides.
  *
- * A probe that reads the host package's OWN built output (a `dist` path, or an
- * import of the host by its package name) gets the host built in each tree
- * (#974): otherwise neither side had a dist and the run read nothing. The
- * aperture says so.
+ * The probe's own package is ALWAYS built in each tree when it has a build
+ * script (#974): a probe may read its dist (boot `dist/server.js`, import the
+ * package by name, or reach it by a computed path), and an unbuilt host gave
+ * neither side a dist — a false SAME. The aperture says when it has no build.
  *
  * Refusals (exit 1, naming the cause and the fix):
  *   - the probe's package is new on this branch: nothing on the base to compare;
@@ -96,10 +96,10 @@
  * (rev-parse, archive, ls-files) are allowed — a git hook's GIT_DIR can never
  * point this script at a repository it did not mean (#835).
  *
- * Tests: `pnpm test:gates` runs the units, the fail-closed and dist-tier cases,
+ * Tests: `pnpm test:gates` runs the units, the fail-closed and built-host cases,
  * the decoy-repository safety test (which also asserts the bundle +
  * root-hoisted DIFF); `node scripts/tampers/differential-fail-closed.ts`
- * reverts each #851/#974 fix and requires its case to go red; `pnpm test:differential`
+ * reverts each fail-closed and #974 fix and requires its case to go red; `pnpm test:differential`
  * runs every fixture case. The real-repo smoke is opt-in:
  *   MOTEBIT_DIFFERENTIAL_SMOKE=1 npx vitest run --dir scripts/__tests__ differential-vs-main
  */
@@ -121,7 +121,6 @@ import {
   DifferentialRefusal,
   packageDirOf,
   readGit,
-  probeReadsHostDist,
   readPackage,
   runPretest,
   cleanEnv,
@@ -191,23 +190,6 @@ for (const d of fromMain === "diff" ? [] : fromMain) {
   }
 }
 const out = arg("out", join(tmpdir(), `differential-${Date.now()}.json`))!;
-/** The probe reads the host's own dist: build the host in each tree (#974). */
-const hostDist = probeReadsHostDist(
-  readFileSync(probe, "utf-8"),
-  (() => {
-    try {
-      const name = (
-        JSON.parse(readFileSync(join(root, host, "package.json"), "utf-8")) as {
-          name?: unknown;
-        }
-      ).name;
-      return typeof name === "string" ? name : null;
-    } catch {
-      return null;
-    }
-  })(),
-);
-
 const work = realpathSync(mkdtempSync(join(tmpdir(), "motebit-differential-")));
 const PROBE_NAME = "src/__tests__/zz-differential.test.ts";
 
@@ -319,7 +301,6 @@ async function main(): Promise<void> {
     fromMain,
     rootFromHead,
     headFromWorkingTree,
-    probeReadsHostDist: hostDist,
     log: (l) => console.log(l),
   });
   console.log(`  trees built from source in ${((Date.now() - started) / 1000).toFixed(1)}s`);
@@ -335,9 +316,9 @@ async function main(): Promise<void> {
     aperture.fromMainUnbuilt.length > 0
       ? `    from ${base}, NOT built (outside the probe's declared reach — a require of it will fail on both sides): ${list(aperture.fromMainUnbuilt)}.`
       : "",
-    aperture.probeReadsHostDist
-      ? `    the probe reads ${host}'s own dist, so ${host} is built in each tree${aperture.builtBase.includes(host) ? "" : ` — but it has NO build script, so there is no dist to read`}.`
-      : "",
+    aperture.builtBase.includes(host)
+      ? ""
+      : `    ${host} (the probe's package) has no build script: neither tree has a dist of it.`,
     aperture.headFromWorkingTree
       ? "    head side: the WORKING TREE's own builds (--head-from-working-tree) — NOT freshness-checked."
       : `    built from source in the head tree: ${list(aperture.builtHead)}.`,
