@@ -21,6 +21,23 @@
 #   - FAIL CLOSED: any census failure (flyctl/SSH error, non-zero exit, no
 #     JSON line, a JSON line that is not a census) fails the step. A count is
 #     never assumed.
+#   - BOUNDED ATTEMPTS: one census is one `flyctl ssh console` call, killed
+#     (its whole process group: TERM, then KILL after KILL_GRACE 2 s) when it
+#     outlives its attempt bound. A memory-starved machine once hung that call
+#     until the step's own timeout killed the job with no output at all (run
+#     50609618937); now the attempt fails with "census timed out after Ns".
+#     flyctl's stderr is kept in a temp file and, on a census failure only,
+#     its last 20 lines are printed (control characters stripped, each line
+#     prefixed so it can never be read as a `::` workflow command).
+#   - Time arithmetic (the step has timeout-minutes 17 = 1020 s). The attempt
+#     bound is min(STRADDLE_ATTEMPT_SECONDS (120), time left before
+#     STRADDLE_WALL_SECONDS (990) since the script started). A census starts
+#     only after a census that came back before the drain deadline, then one
+#     poll: so the last one starts at most BOUND + POLL = 900 + 60 = 960 s in
+#     and still gets 30 s. Every attempt ends by WALL + KILL_GRACE = 992 s, so
+#     the script reports (stuck, failed or clear) inside the 1020 s step
+#     instead of being killed silently. Raise POLL, BOUND or the attempt bound
+#     only with WALL, and WALL only below the step timeout.
 #   - Override: only on `workflow_dispatch`, SKIP_STRADDLE_DRAIN=true with a
 #     non-blank SKIP_STRADDLE_DRAIN_REASON. The reason (and a best-effort
 #     census) is recorded in the step summary. Skipping is safe for holds:
@@ -28,28 +45,111 @@
 #
 # Inputs (env): FLY_APP (default motebit-sync), EVENT_NAME, SKIP_STRADDLE_DRAIN,
 # SKIP_STRADDLE_DRAIN_REASON, GITHUB_STEP_SUMMARY (optional),
-# STRADDLE_POLL_SECONDS, STRADDLE_DRAIN_SECONDS, FLYCTL (default flyctl).
+# STRADDLE_POLL_SECONDS, STRADDLE_DRAIN_SECONDS, STRADDLE_ATTEMPT_SECONDS,
+# STRADDLE_WALL_SECONDS, FLYCTL (default flyctl).
 set -uo pipefail
 
 APP="${FLY_APP:-motebit-sync}"
 FLYCTL="${FLYCTL:-flyctl}"
 POLL="${STRADDLE_POLL_SECONDS:-60}"
 BOUND="${STRADDLE_DRAIN_SECONDS:-900}"
+ATTEMPT="${STRADDLE_ATTEMPT_SECONDS:-120}"
+WALL="${STRADDLE_WALL_SECONDS:-990}"
+KILL_GRACE=2
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 CENSUS_CMD="node /app/dist/scripts/straddle-census.js"
+START="$(date +%s)"
+WALL_END=$(( START + WALL ))
 
 summary() { printf '%s\n' "$*" >> "${SUMMARY}"; }
+
+# Scratch space for one census at a time: flyctl's stdout and stderr, the
+# timeout marker, the failure reason and the pid of a running flyctl. Removed
+# on every exit; a running flyctl group is killed first.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/straddle-drain.XXXXXX")" || {
+  echo "::error title=Straddle census failed::could not create a temp directory; the deploy is refused (fail closed)."
+  summary "### #923 straddle drain: FAILED (no temp directory; deploy refused)"
+  exit 1
+}
+# shellcheck disable=SC2329 # invoked by the EXIT trap below
+cleanup() {
+  local p
+  for p in "${WORK}/flyctl.pid" "${WORK}/watchdog.pid"; do
+    if [ -s "${p}" ]; then kill -KILL -- "-$(cat "${p}")" 2>/dev/null; fi
+  done
+  rm -rf "${WORK}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The last 20 lines of flyctl's stderr, ANSI escapes and other control
+# characters removed, each line prefixed with "  | " (a stripped line could
+# otherwise start with "::" and be run as a workflow command).
+stderr_tail() {
+  local esc
+  esc="$(printf '\033')"
+  if [ -s "${WORK}/stderr" ]; then
+    echo "flyctl stderr (last 20 lines):"
+    tail -n 20 "${WORK}/stderr" \
+      | LC_ALL=C sed -e "s/${esc}\[[0-9;?]*[ -\/]*[@-~]//g" -e "s/${esc}[@-_]//g" \
+      | LC_ALL=C tr -d '\000-\011\013-\037\177' \
+      | sed -e 's/^/  | /'
+  else
+    echo "flyctl stderr: (empty)"
+  fi
+}
+
+# A census failure: the reason (kept for the step summary) and flyctl's
+# stderr tail, both on stderr.
+census_fail() {
+  printf '%s\n' "$1" > "${WORK}/reason"
+  echo "$1" >&2
+  stderr_tail >&2
+  return 1
+}
 
 # One census. Prints the census JSON on stdout and returns 0, or prints the
 # reason on stderr and returns 1. Never returns 0 without a well-formed census.
 census() {
-  local out rc line
-  out="$("${FLYCTL}" ssh console -a "${APP}" -C "${CENSUS_CMD}" 2>/dev/null)"
-  rc=$?
-  if [ "${rc}" -ne 0 ]; then
-    echo "census command failed (flyctl ssh console exit ${rc})" >&2
+  local out rc line budget pid wpid
+  rm -f "${WORK}/stdout" "${WORK}/stderr" "${WORK}/timedout" "${WORK}/reason"
+  budget=$(( WALL_END - $(date +%s) ))
+  if [ "${budget}" -gt "${ATTEMPT}" ]; then budget="${ATTEMPT}"; fi
+  if [ "${budget}" -lt 1 ]; then
+    census_fail "census not attempted: no time left before the ${WALL}s wall"
     return 1
   fi
+  # Job control on: flyctl and the watchdog each run in their OWN process
+  # group, so a kill reaches every child and leaves no orphan.
+  set -m
+  "${FLYCTL}" ssh console -a "${APP}" -C "${CENSUS_CMD}" > "${WORK}/stdout" 2> "${WORK}/stderr" < /dev/null &
+  pid=$!
+  (
+    sleep "${budget}"
+    : > "${WORK}/timedout"
+    kill -TERM -- "-${pid}" 2>/dev/null
+    sleep "${KILL_GRACE}"
+    kill -KILL -- "-${pid}" 2>/dev/null
+  ) > /dev/null 2>&1 < /dev/null &
+  wpid=$!
+  set +m
+  printf '%s\n' "${pid}" > "${WORK}/flyctl.pid"
+  printf '%s\n' "${wpid}" > "${WORK}/watchdog.pid"
+  wait "${pid}" 2>/dev/null
+  rc=$?
+  kill -KILL -- "-${wpid}" 2>/dev/null
+  wait "${wpid}" 2>/dev/null
+  rm -f "${WORK}/flyctl.pid" "${WORK}/watchdog.pid"
+  if [ -e "${WORK}/timedout" ]; then
+    census_fail "census timed out after ${budget}s (flyctl ssh console to ${APP})"
+    return 1
+  fi
+  if [ "${rc}" -ne 0 ]; then
+    census_fail "census command failed (flyctl ssh console exit ${rc})"
+    return 1
+  fi
+  out="$(cat "${WORK}/stdout")"
   # The census line is identified by CONTENT, not shape: every line naming
   # "blocking_count" is a census candidate, whatever precedes it (an ANSI
   # escape, a banner, indentation). Exactly one is required, and that line,
@@ -59,12 +159,12 @@ census() {
   local census_lines
   census_lines="$(printf '%s\n' "${out}" | grep -c '"blocking_count"')"
   if [ "${census_lines}" -ne 1 ]; then
-    echo "census printed ${census_lines} census lines (exactly 1 required)" >&2
+    census_fail "census printed ${census_lines} census lines (exactly 1 required)"
     return 1
   fi
   line="$(printf '%s\n' "${out}" | grep '"blocking_count"' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
   if ! printf '%s' "${line}" | jq -se 'length == 1 and (.[0] | type == "object")' > /dev/null 2>&1; then
-    echo "census line is not one JSON object: ${line}" >&2
+    census_fail "census line is not one JSON object: ${line}"
     return 1
   fi
   if ! printf '%s' "${line}" | jq -e '
@@ -74,7 +174,7 @@ census() {
       (.blocking | length) == .blocking_count and
       all(.blocking[]; (.task_id | type == "string") and (.state | type == "string"))
     ' > /dev/null 2>&1; then
-    echo "census output is not a well-formed census: ${line}" >&2
+    census_fail "census output is not a well-formed census: ${line}"
     return 1
   fi
   printf '%s\n' "${line}"
@@ -112,7 +212,8 @@ while :; do
   attempt=$((attempt + 1))
   if ! result="$(census)"; then
     echo "::error title=Straddle census failed::The census did not complete, so the deploy is refused (fail closed). Check the running release has PR 3a-0's census (node /app/dist/scripts/straddle-census.js) and that flyctl ssh reaches ${APP}."
-    summary "### #923 straddle drain: FAILED (census did not complete; deploy refused)"
+    reason="$(head -n 1 "${WORK}/reason" 2>/dev/null)"
+    summary "### #923 straddle drain: FAILED (census did not complete; deploy refused): ${reason:-unknown reason}"
     exit 1
   fi
   count="$(printf '%s' "${result}" | jq -r '.blocking_count')"
