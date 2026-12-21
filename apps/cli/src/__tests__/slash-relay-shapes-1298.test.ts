@@ -150,18 +150,8 @@ describe("the sibling relay readers survive a malformed answer (#1298)", () => {
       [...MALFORMED.map(([, b]) => b), { proposals: [{ status: "pending" }] }],
     ],
     ["propose", `${SELF} do it`, "propose", [...MALFORMED.map(([, b]) => b), { status: "ok" }]],
-    [
-      "discover",
-      "",
-      "discover",
-      [...MALFORMED.map(([, b]) => b), { agents: [{ endpoint_url: "x" }] }],
-    ],
-    [
-      "delegate",
-      "0000 summarize",
-      "discover",
-      [...MALFORMED.map(([, b]) => b), { agents: [{ capabilities: [] }] }],
-    ],
+    ["discover", "", "discover", [...MALFORMED.map(([, b]) => b), { agents: "x" }]],
+    ["delegate", "0000 summarize", "discover", [...MALFORMED.map(([, b]) => b), { agents: "x" }]],
     [
       "deposits",
       "",
@@ -183,6 +173,61 @@ describe("the sibling relay readers survive a malformed answer (#1298)", () => {
       });
     }
   }
+
+  const GOOD_AGENT = "11111111-0000-4000-8000-000000001298";
+  const MIXED_ROWS = {
+    agents: [
+      { endpoint_url: "x" },
+      null,
+      { motebit_id: 7 },
+      { motebit_id: GOOD_AGENT, endpoint_url: "https://a.example", capabilities: ["c"] },
+    ],
+  };
+
+  it("/discover skips malformed rows, counts them, and lists the valid ones", async () => {
+    const { printed, threw } = await run("discover", "", MIXED_ROWS);
+    expect(threw).toBeUndefined();
+    const out = printed.join("\n");
+    expect(out).toContain("Skipped 3 malformed agent row(s) in the relay's answer.");
+    expect(out).toContain("Discovered agents (1)");
+    expect(out).toContain(GOOD_AGENT.slice(0, 12));
+    expect(out).not.toContain("Unexpected response from relay");
+  });
+
+  it("/delegate <prefix> still resolves a valid match beside malformed rows", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) =>
+        init?.method === "POST"
+          ? new Response(
+              JSON.stringify({ error: "Insufficient funds", code: "INSUFFICIENT_FUNDS" }),
+              {
+                status: 402,
+              },
+            )
+          : new Response(JSON.stringify(MIXED_ROWS), { status: 200 }),
+      ),
+    );
+    const printed: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      printed.push(a.map(String).join(" "));
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const repl: ReplContext = { moteDb: {} as MotebitDatabase, motebitId: SELF, mcpAdapters: [] };
+    const config = { syncUrl: RELAY, syncToken: "operator-token" } as unknown as CliConfig;
+    bindOperatorTokenForTest(process.env["MOTEBIT_CONFIG_DIR"]!, RELAY, "operator-token");
+    await handleSlashCommand(
+      "delegate",
+      "11111111 summarize",
+      {} as MotebitRuntime,
+      config,
+      undefined,
+      repl,
+    );
+    const out = printed.join("\n");
+    expect(out).toContain("Skipped 3 malformed agent row(s) in the relay's answer.");
+    expect(out).toContain(`Resolved: 11111111 → ${GOOD_AGENT.slice(0, 12)}...`);
+  });
 
   it("/deposits prints relay text with escapes stripped", async () => {
     const { printed, threw } = await run("deposits", "", {
@@ -227,6 +272,16 @@ describe("relay-response-shapes readers (#1298)", () => {
       expect(readDiscoveredAgents(body).ok).toBe(false);
       expect(readDeposits(body).ok).toBe(false);
     }
+  });
+
+  it("readDiscoveredAgents skips and counts malformed rows instead of refusing the list", () => {
+    const r = readDiscoveredAgents({
+      agents: [{ endpoint_url: "x" }, { motebit_id: "m-1" }, "row", { motebit_id: null }],
+    });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value.agents.map((a) => a.motebit_id)).toEqual(["m-1"]);
+    expect(r.value.skipped).toBe(3);
   });
 
   it("renderLedgerSummary refuses a non-object and dashes a bad timestamp", () => {

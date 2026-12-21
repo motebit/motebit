@@ -30,6 +30,7 @@ import {
   isoOrDash,
   readDeposits,
   readDiscoveredAgents,
+  skippedRowsLine,
   readProposalDetail,
   readProposalList,
   readProposalRespondAck,
@@ -352,7 +353,7 @@ async function lookupListing(
     );
     if (!result.ok) return undefined;
     const agents = readDiscoveredAgents(result.data);
-    return agents.ok ? agents.value.find((a) => a.motebit_id === motebitId) : undefined;
+    return agents.ok ? agents.value.agents.find((a) => a.motebit_id === motebitId) : undefined;
   } catch {
     return undefined;
   }
@@ -1804,7 +1805,8 @@ export async function handleSlashCommand(
           console.log(unexpectedRelayResponse("discover", discovered.problem));
           break;
         }
-        const data = { agents: discovered.value };
+        if (discovered.value.skipped > 0) console.log(skippedRowsLine(discovered.value.skipped));
+        const data = { agents: discovered.value.agents };
         if (data.agents.length === 0) {
           console.log(
             capParam ? `No agents found with capability "${capParam}".` : "No agents registered.",
@@ -1998,7 +2000,12 @@ export async function handleSlashCommand(
             console.log(unexpectedRelayResponse("discover", discovered.problem));
             break;
           }
-          const matchedAgent = discovered.value.find((a) => a.motebit_id.startsWith(rawTargetId));
+          if (discovered.value.skipped > 0) {
+            console.log(skippedRowsLine(discovered.value.skipped));
+          }
+          const matchedAgent = discovered.value.agents.find((a) =>
+            a.motebit_id.startsWith(rawTargetId),
+          );
           if (!matchedAgent) {
             console.log(
               `No agent found matching prefix "${rawTargetId}". Use /discover to list agents.`,

@@ -141,13 +141,28 @@ export interface DiscoveredAgentRow {
   pricing: Array<{ capability?: string; unit_cost?: number }> | null;
 }
 
-export function readDiscoveredAgents(body: unknown): Shape<DiscoveredAgentRow[]> {
+export interface DiscoveredAgents {
+  agents: DiscoveredAgentRow[];
+  /** Rows dropped because they were not an object or had no string motebit_id. */
+  skipped: number;
+}
+
+/**
+ * The agent rows of a discovery answer. A malformed ROW is skipped and
+ * counted, never fatal: one bad listing must not hide every valid one (a
+ * `/delegate <prefix>` whose match is valid still resolves). Only a body
+ * that is not an object with an `agents` array is refused.
+ */
+export function readDiscoveredAgents(body: unknown): Shape<DiscoveredAgents> {
   if (!isObj(body)) return bad("not a JSON object");
   if (!Array.isArray(body.agents)) return bad("agents missing or not an array");
-  const out: DiscoveredAgentRow[] = [];
-  for (const [i, a] of body.agents.entries()) {
-    if (!isObj(a)) return bad(`agents[${i}] is not an object`);
-    if (!isStr(a.motebit_id)) return bad(`agents[${i}].motebit_id missing or not a string`);
+  const agents: DiscoveredAgentRow[] = [];
+  let skipped = 0;
+  for (const a of body.agents as unknown[]) {
+    if (!isObj(a) || !isStr(a.motebit_id)) {
+      skipped++;
+      continue;
+    }
     const caps = Array.isArray(a.capabilities) ? a.capabilities.filter(isStr) : [];
     const pricing = Array.isArray(a.pricing)
       ? a.pricing.filter(isObj).map((p) => ({
@@ -155,14 +170,19 @@ export function readDiscoveredAgents(body: unknown): Shape<DiscoveredAgentRow[]>
           ...(isNum(p.unit_cost) ? { unit_cost: p.unit_cost } : {}),
         }))
       : null;
-    out.push({
+    agents.push({
       motebit_id: a.motebit_id,
       endpoint_url: isStr(a.endpoint_url) ? a.endpoint_url : null,
       capabilities: caps,
       pricing,
     });
   }
-  return good(out);
+  return good({ agents, skipped });
+}
+
+/** The line a command prints when discovery rows were skipped (a count, never relay text). */
+export function skippedRowsLine(skipped: number): string {
+  return `Skipped ${skipped} malformed agent row(s) in the relay's answer.`;
 }
 
 // ── /deposits ───────────────────────────────────────────────────────────

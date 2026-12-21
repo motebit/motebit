@@ -346,8 +346,14 @@ describe("handleSmokeReconciliation", () => {
     await handleSmokeReconciliation(baseConfig);
     const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
     expect(output).toContain("  verdict=healthy");
-    expect(output).toContain("chain=eip155:84532 verdict=loop_disabled");
-    expect(output).toContain("chain=solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp verdict=healthy");
+    // `verdict=` is the relay's line alone: a grep for verdict=healthy
+    // matches exactly one line, never a chain's.
+    expect(output.match(/verdict=/g)).toHaveLength(1);
+    expect(output.split("\n").filter((l: string) => l.includes("verdict=healthy"))).toEqual([
+      "  verdict=healthy",
+    ]);
+    expect(output).toContain("chain=eip155:84532 chain_status=loop_disabled");
+    expect(output).toContain("chain=solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp chain_status=healthy");
     expect(exitSpy).not.toHaveBeenCalled();
   });
 

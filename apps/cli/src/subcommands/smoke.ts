@@ -120,8 +120,10 @@ interface SmokeReceipt {
 
 /**
  * Canonical operator-facing output. Stable lines so CI / cron jobs
- * can grep for `verdict=` (the first one is the relay's) if they want a
- * single line of state. Chain ids and addresses are relay text: sanitized.
+ * can grep for `verdict=` if they want a single line of state: it appears
+ * exactly once, the relay's overall verdict. Each chain's own verdict is
+ * keyed `chain_status=` so a grep for `verdict=healthy` never matches a
+ * chain line. Chain ids and addresses are relay text: sanitized.
  */
 function printReceipt(r: SmokeReceipt): void {
   console.log(`motebit smoke reconciliation`);
@@ -135,7 +137,7 @@ function printReceipt(r: SmokeReceipt): void {
   for (const c of r.chains) {
     const chain = sanitizeRelayText(c.chain) || "(none)";
     const treasury = c.treasury != null ? sanitizeRelayText(c.treasury) || "(none)" : "(none)";
-    console.log(`  chain=${chain} verdict=${c.verdict} treasury=${treasury}`);
+    console.log(`  chain=${chain} chain_status=${c.verdict} treasury=${treasury}`);
     console.log(`    ${c.detail}`);
   }
 }

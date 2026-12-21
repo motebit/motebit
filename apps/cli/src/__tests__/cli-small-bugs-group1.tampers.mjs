@@ -29,6 +29,12 @@ const SHAPES_SRC = "apps/cli/src/relay-response-shapes.ts";
 const LEDGER_SRC = "apps/cli/src/subcommands/ledger.ts";
 const TREASURY_SRC = "apps/cli/src/treasury-reconciliation-overview.ts";
 const RELAY_ROUTE_SRC = "services/relay/src/index.ts";
+const SMOKE_SRC = "apps/cli/src/subcommands/smoke.ts";
+const SYNC_SRC = "apps/cli/src/subcommands/sync.ts";
+const MIGRATE_SRC = "apps/cli/src/subcommands/migrate.ts";
+const SKILLS_SRC = "apps/cli/src/subcommands/skills.ts";
+const SEED_SRC = "apps/cli/src/subcommands/seed.ts";
+const T_SMOKE = "src/__tests__/smoke.test.ts";
 
 const T_BEARER = "src/__tests__/task-result-bearer.test.ts";
 const T_PIPED = "src/__tests__/terminal-piped-input-1296.test.ts";
@@ -39,6 +45,9 @@ const PIPE = "renderer: piped typeahead and end of input (#1296)";
 const SIB = "the sibling relay readers survive a malformed answer (#1298)";
 const PROP = "/proposal <id> survives a malformed relay answer (#1298)";
 const CLI973 = "the CLI reads the relay's shape (#973)";
+const TTY = "a terminal's keys are exactly main's (#1296 review)";
+const CONSENT = "consent questions never read a pipe (#1296 review)";
+const READLINE_PIN = `${CONSENT} every readline y/n consent read in the CLI goes through consentReadable`;
 
 const TAMPERS = [
   // ── #1300 ────────────────────────────────────────────────────────────
@@ -227,11 +236,6 @@ const TAMPERS = [
         from: `  if (!Array.isArray(body.agents)) return bad("agents missing or not an array");\n`,
         to: ``,
       },
-      {
-        file: SHAPES_SRC,
-        from: `of body.agents.entries()`,
-        to: `of (body.agents as unknown[]).entries()`,
-      },
     ],
   },
   {
@@ -243,11 +247,6 @@ const TAMPERS = [
         file: SHAPES_SRC,
         from: `  if (!Array.isArray(body.agents)) return bad("agents missing or not an array");\n`,
         to: ``,
-      },
-      {
-        file: SHAPES_SRC,
-        from: `of body.agents.entries()`,
-        to: `of (body.agents as unknown[]).entries()`,
       },
     ],
   },
@@ -315,6 +314,95 @@ const TAMPERS = [
         file: RELAY_ROUTE_SRC,
         from: `      chains: [evmChain, ...solanaChains],`,
         to: `      chain_entries: [evmChain, ...solanaChains],`,
+      },
+    ],
+  },
+  // ── cold-review fixes ────────────────────────────────────────────────
+  {
+    name: "review 2: a terminal's Ctrl+J submits",
+    test: T_PIPED,
+    red: `${TTY} TTY "ab\\ncd\\r" is ONE line "abcd": Ctrl+J is not Enter on a terminal`,
+    edits: [{ file: TERMINAL_SRC, from: `code === 0x0a && piped`, to: `code === 0x0a` }],
+  },
+  {
+    name: "review 2: a terminal Enter carries \\r state into the next chunk",
+    test: T_PIPED,
+    red: `${TTY} a TTY Enter never swallows a following piped \\n (no carried \\r state)`,
+    edits: [{ file: TERMINAL_SRC, from: `lastWasCR = piped;`, to: `lastWasCR = true;` }],
+  },
+  {
+    name: "review 3: a non-interactive consent question reads anyway",
+    test: T_PIPED,
+    red: `${CONSENT} on non-interactive stdin askConsent answers no without reading, and says why`,
+    edits: [{ file: TERMINAL_SRC, from: `if (!interactiveOn()) {`, to: `if (false) {` }],
+  },
+  {
+    name: "review 3: a consent question consumes queued typeahead",
+    test: T_PIPED,
+    red: `${CONSENT} an interactive consent question never consumes typeahead queued before it`,
+    edits: [
+      {
+        file: TERMINAL_SRC,
+        from: `return readInput(promptText, false);`,
+        to: `return readInput(promptText);`,
+      },
+    ],
+  },
+  {
+    name: "review 3: askQuestion reads like an ordinary line",
+    test: T_PIPED,
+    red: "piped REPL process (#1296) a piped approval prompt answers no and leaves the scripted y unread",
+    edits: [
+      {
+        file: TERMINAL_SRC,
+        from: `return renderer.askConsent(promptText);`,
+        to: `return renderer.readInput(promptText);`,
+      },
+    ],
+  },
+  {
+    name: "review 3: consentReadable allows a non-TTY stdin",
+    test: T_PIPED,
+    red: `${CONSENT} consentReadable refuses a non-TTY stdin with the line, and allows a TTY`,
+    edits: [
+      {
+        file: "apps/cli/src/consent.ts",
+        from: `if (stdin.isTTY === true) return true;`,
+        to: `return true;`,
+      },
+    ],
+  },
+  ...[
+    [SYNC_SRC, `  if (!consentReadable()) return Promise.resolve(false);\n`, "sync"],
+    [MIGRATE_SRC, `  if (!consentReadable()) return false;\n`, "migrate --waive"],
+    [SKILLS_SRC, `  if (!consentReadable()) return false;\n`, "skills run"],
+  ].map(([file, from, label]) => ({
+    name: `review 3: ${label} reads consent from a pipe`,
+    test: T_PIPED,
+    red: READLINE_PIN,
+    edits: [{ file, from, to: `` }],
+  })),
+  {
+    name: "review 3: seed acknowledgment read from a pipe",
+    test: T_PIPED,
+    red: READLINE_PIN,
+    edits: [{ file: SEED_SRC, from: `const ack = !consentReadable()`, to: `const ack = !true` }],
+  },
+  {
+    name: "review 4: smoke's chain lines use the verdict= key",
+    test: T_SMOKE,
+    red: "handleSmokeReconciliation multi-chain: a disabled EVM loop beside a healthy Solana loop is healthy (#973)",
+    edits: [{ file: SMOKE_SRC, from: ` chain_status=\${c.verdict}`, to: ` verdict=\${c.verdict}` }],
+  },
+  {
+    name: "review 5: one malformed discovery row refuses the list",
+    test: T_SHAPES,
+    red: `${SIB} /delegate <prefix> still resolves a valid match beside malformed rows`,
+    edits: [
+      {
+        file: SHAPES_SRC,
+        from: `      skipped++;\n      continue;`,
+        to: `      skipped++;\n      return bad("a malformed agent row");`,
       },
     ],
   },
