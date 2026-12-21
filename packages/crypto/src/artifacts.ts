@@ -131,7 +131,7 @@ export async function signExecutionReceipt<T extends Omit<SignableReceipt, "sign
   receipt: T,
   privateKey: Uint8Array,
   publicKey?: Uint8Array,
-): Promise<T & { suite: typeof EXECUTION_RECEIPT_SUITE; signature: string }> {
+): Promise<T & { public_key?: string; suite: typeof EXECUTION_RECEIPT_SUITE; signature: string }> {
   // Embed the public key for portable verification (no relay lookup needed)
   // and stamp the suite into the signed body.
   const withKey = publicKey ? { ...receipt, public_key: bytesToHex(publicKey) } : receipt;
@@ -140,6 +140,7 @@ export async function signExecutionReceipt<T extends Omit<SignableReceipt, "sign
   const message = new TextEncoder().encode(canonical);
   const sig = await signBySuite(EXECUTION_RECEIPT_SUITE, message, privateKey);
   const signed = { ...body, signature: toBase64Url(sig) } as T & {
+    public_key?: string;
     suite: typeof EXECUTION_RECEIPT_SUITE;
     signature: string;
   };
@@ -349,13 +350,16 @@ export async function signToolInvocationReceipt<
   receipt: T,
   privateKey: Uint8Array,
   publicKey?: Uint8Array,
-): Promise<T & { suite: typeof TOOL_INVOCATION_RECEIPT_SUITE; signature: string }> {
+): Promise<
+  T & { public_key?: string; suite: typeof TOOL_INVOCATION_RECEIPT_SUITE; signature: string }
+> {
   const withKey = publicKey ? { ...receipt, public_key: bytesToHex(publicKey) } : receipt;
   const body = { ...withKey, suite: TOOL_INVOCATION_RECEIPT_SUITE };
   const canonical = canonicalJsonForSigning(body);
   const message = new TextEncoder().encode(canonical);
   const sig = await signBySuite(TOOL_INVOCATION_RECEIPT_SUITE, message, privateKey);
   const signed = { ...body, signature: toBase64Url(sig) } as T & {
+    public_key?: string;
     suite: typeof TOOL_INVOCATION_RECEIPT_SUITE;
     signature: string;
   };
@@ -465,13 +469,16 @@ export async function signComputerSessionReceipt<
   receipt: T,
   privateKey: Uint8Array,
   publicKey?: Uint8Array,
-): Promise<T & { suite: typeof COMPUTER_SESSION_RECEIPT_SUITE; signature: string }> {
+): Promise<
+  T & { public_key?: string; suite: typeof COMPUTER_SESSION_RECEIPT_SUITE; signature: string }
+> {
   const withKey = publicKey ? { ...receipt, public_key: bytesToHex(publicKey) } : receipt;
   const body = { ...withKey, suite: COMPUTER_SESSION_RECEIPT_SUITE };
   const canonical = canonicalJsonForSigning(body);
   const message = new TextEncoder().encode(canonical);
   const sig = await signBySuite(COMPUTER_SESSION_RECEIPT_SUITE, message, privateKey);
   const signed = { ...body, signature: toBase64Url(sig) } as T & {
+    public_key?: string;
     suite: typeof COMPUTER_SESSION_RECEIPT_SUITE;
     signature: string;
   };
@@ -1615,13 +1622,14 @@ export async function signApprovalDecision<T extends Omit<ApprovalDecision, "sig
   decision: T,
   approverPrivateKey: Uint8Array,
   publicKey?: Uint8Array,
-): Promise<T & { suite: typeof APPROVAL_DECISION_SUITE; signature: string }> {
+): Promise<T & { public_key?: string; suite: typeof APPROVAL_DECISION_SUITE; signature: string }> {
   const withKey = publicKey ? { ...decision, public_key: bytesToHex(publicKey) } : decision;
   const body = { ...withKey, suite: APPROVAL_DECISION_SUITE };
   const canonical = canonicalJsonForSigning(body);
   const message = new TextEncoder().encode(canonical);
   const sig = await signBySuite(APPROVAL_DECISION_SUITE, message, approverPrivateKey);
   const signed = { ...body, signature: toBase64Url(sig) } as T & {
+    public_key?: string;
     suite: typeof APPROVAL_DECISION_SUITE;
     signature: string;
   };

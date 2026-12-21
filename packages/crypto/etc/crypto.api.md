@@ -43,6 +43,7 @@ import type { HostEnrollment } from '@motebit/protocol';
 import type { HostRetirement } from '@motebit/protocol';
 import type { IdentityBindingVerdict } from '@motebit/protocol';
 import type { IntegrityVerdict } from '@motebit/protocol';
+import type { IntentOrigin } from '@motebit/protocol';
 import type { InvoiceV1 } from '@motebit/protocol';
 import type { InvoiceVerdict } from '@motebit/protocol';
 import type { MerkleTreeVersion } from '@motebit/protocol';
@@ -366,8 +367,8 @@ export { CostAttestationV1 }
 
 export { CostAttestationVerdict }
 
-// @public (undocumented)
-export function createPresentation(credentials: VerifiableCredential[], privateKey: Uint8Array, publicKey: Uint8Array): Promise<VerifiablePresentation>;
+// @public
+export function createPresentation(credentials: readonly VerifiableCredential<object>[], privateKey: Uint8Array, publicKey: Uint8Array): Promise<VerifiablePresentation>;
 
 // @public
 export function createSignedToken(payload: Omit<SignedTokenPayload, "suite">, privateKey: Uint8Array): Promise<string>;
@@ -603,6 +604,7 @@ export interface ExecutionReceipt {
     delegation_receipts?: ExecutionReceipt[];
     // (undocumented)
     device_id: string;
+    invocation_origin?: IntentOrigin;
     // (undocumented)
     memories_formed: number;
     // (undocumented)
@@ -610,6 +612,7 @@ export interface ExecutionReceipt {
     // (undocumented)
     prompt_hash: string;
     public_key?: string;
+    relay_task_id?: string;
     // (undocumented)
     result: string;
     // (undocumented)
@@ -617,10 +620,14 @@ export interface ExecutionReceipt {
     service_result_hash?: string;
     // (undocumented)
     signature: string;
+    source_digest?: DigestRef;
+    source_projection?: string;
+    source_projection_class?: ProjectionClass;
     // (undocumented)
     status: string;
     // (undocumented)
     submitted_at: number;
+    suite?: "motebit-jcs-ed25519-b64-v1";
     // (undocumented)
     task_id: string;
     // (undocumented)
@@ -1715,6 +1722,7 @@ export function signAgentCommandEnvelope(opts: {
 
 // @public
 export function signApprovalDecision<T extends Omit<ApprovalDecision, "signature" | "suite">>(decision: T, approverPrivateKey: Uint8Array, publicKey?: Uint8Array): Promise<T & {
+    public_key?: string;
     suite: typeof APPROVAL_DECISION_SUITE;
     signature: string;
 }>;
@@ -1755,6 +1763,7 @@ export function signCollaborativeReceipt(receipt: Omit<SignableCollaborativeRece
 export function signComputerSessionReceipt<T extends Omit<SignableComputerSessionReceipt, "public_key"> & {
     public_key?: string;
 }>(receipt: T, privateKey: Uint8Array, publicKey?: Uint8Array): Promise<T & {
+    public_key?: string;
     suite: typeof COMPUTER_SESSION_RECEIPT_SUITE;
     signature: string;
 }>;
@@ -1851,6 +1860,7 @@ export function signEvalAttestation(body: Omit<EvalAttestation, "signature" | "s
 
 // @public
 export function signExecutionReceipt<T extends Omit<SignableReceipt, "signature" | "suite">>(receipt: T, privateKey: Uint8Array, publicKey?: Uint8Array): Promise<T & {
+    public_key?: string;
     suite: typeof EXECUTION_RECEIPT_SUITE;
     signature: string;
 }>;
@@ -1962,6 +1972,7 @@ export function signSyncHoldReceipt(body: Omit<SyncHoldReceipt, "signature" | "s
 
 // @public
 export function signToolInvocationReceipt<T extends Omit<SignableToolInvocationReceipt, "signature" | "suite">>(receipt: T, privateKey: Uint8Array, publicKey?: Uint8Array): Promise<T & {
+    public_key?: string;
     suite: typeof TOOL_INVOCATION_RECEIPT_SUITE;
     signature: string;
 }>;
