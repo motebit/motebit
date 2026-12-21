@@ -31,12 +31,14 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const HELPER = "scripts/lib/prepush-script-readers.ts";
 
 describe("prepush-script-readers — the real repo", () => {
-  it("scripts/lib/tamper-runner.ts is read by exactly its eight reader packages", () => {
+  it("scripts/lib/tamper-runner.ts is read by exactly its ten reader packages", () => {
     expect(scriptReaders(ROOT, ["scripts/lib/tamper-runner.ts"])).toEqual({
       all: false,
       dirs: [
+        "packages/crypto",
         "packages/mcp-server",
         "packages/planner",
+        "packages/policy",
         "packages/runtime",
         "packages/sdk",
         "packages/surface-kit",
