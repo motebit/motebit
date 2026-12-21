@@ -18,9 +18,30 @@
  * and fail; and every census failure — flyctl exit, no JSON, a JSON line that
  * is not a census — FAILS CLOSED. The override needs workflow_dispatch and a
  * non-blank reason, and records it in the step summary.
+ *
+ * Bounded attempts (run 50609618937: a memory-starved machine hung the SSH
+ * call until the step timeout killed the job with no output): a census that
+ * outlives STRADDLE_ATTEMPT_SECONDS fails closed with a "timed out" reason.
+ * After every attempt, timed out or not, nothing the fake started in its
+ * process group is still alive (a child that ignores TERM, a child left in
+ * the background after a clear census), and no temp file is left. A process
+ * that leaves the group (setsid) is not covered, and not tested.
+ *
+ * Remote text: flyctl's stderr is shown on a failure (never on success).
+ * It, a rejected census line and stuck task ids reach the log stripped of
+ * ANSI and control characters, with every `##[` rewritten to `# #[` and each
+ * line prefixed "  | ": no remote line starts with `::` or carries `##[`.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,6 +124,22 @@ describe("deploy-sync.yml: the #923 drain step (shape)", () => {
     expect(deploy["timeout-minutes"]).toBe(50);
   });
 
+  it("every census attempt is bounded, and the last one ends before the step timeout", () => {
+    const stepSeconds = drain!["timeout-minutes"]! * 60;
+    const attempt = scriptDefault("STRADDLE_ATTEMPT_SECONDS");
+    const wall = scriptDefault("STRADDLE_WALL_SECONDS");
+    const bound = scriptDefault("STRADDLE_DRAIN_SECONDS");
+    const poll = scriptDefault("STRADDLE_POLL_SECONDS");
+    const grace = Number(/^KILL_GRACE=(\d+)$/m.exec(scriptText)?.[1]);
+    expect(attempt).toBe(120);
+    expect(grace).toBeGreaterThan(0);
+    // The latest a census can start is BOUND + POLL; it still gets time.
+    expect(wall - (bound + poll)).toBeGreaterThanOrEqual(30);
+    // Every attempt (including its kill grace) ends before the step does.
+    expect(wall + grace).toBeLessThan(stepSeconds);
+    expect(attempt).toBeLessThanOrEqual(wall);
+  });
+
   it("the override is a workflow_dispatch input with a reason, passed by env (never interpolated into the script)", () => {
     const inputs = wf.on.workflow_dispatch?.inputs ?? {};
     expect(inputs.skip_straddle_drain?.type).toBe("boolean");
@@ -120,7 +157,16 @@ describe("deploy-sync.yml: the #923 drain step (shape)", () => {
 
 interface Reply {
   stdout?: string;
+  stderr?: string;
   exit?: number;
+  /** Seconds the fake sleeps (in a child process) before answering. */
+  sleep?: number;
+  /** The fake (and so its sleeping child) ignores SIGTERM: only KILL stops it. */
+  ignoreTerm?: boolean;
+  /** The fake does NOT ignore SIGTERM, but waits on a child that does. */
+  childIgnoresTerm?: boolean;
+  /** The fake answers at once and leaves a `sleep 30` running in the background. */
+  leaveChild?: boolean;
 }
 
 const dirs: string[] = [];
@@ -135,9 +181,17 @@ afterEach(() => {
 function runDrain(replies: Reply[], env: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "straddle-drain-"));
   dirs.push(dir);
+  // The script's TMPDIR, to prove it leaves nothing behind.
+  const scratch = join(dir, "tmp");
+  mkdirSync(scratch);
   replies.forEach((r, i) => {
     writeFileSync(join(dir, `out.${i + 1}`), r.stdout ?? "");
+    writeFileSync(join(dir, `err.${i + 1}`), r.stderr ?? "");
     writeFileSync(join(dir, `exit.${i + 1}`), String(r.exit ?? 0));
+    writeFileSync(join(dir, `sleep.${i + 1}`), String(r.sleep ?? 0));
+    if (r.ignoreTerm === true) writeFileSync(join(dir, `ignoreterm.${i + 1}`), "");
+    if (r.childIgnoresTerm === true) writeFileSync(join(dir, `childterm.${i + 1}`), "");
+    if (r.leaveChild === true) writeFileSync(join(dir, `leavechild.${i + 1}`), "");
   });
   const fake = join(dir, "flyctl");
   writeFileSync(
@@ -150,6 +204,13 @@ function runDrain(replies: Reply[], env: Record<string, string> = {}) {
       'printf "%s\\n" "$*" >> "$d/argv"',
       `last=${replies.length}`,
       'i=$n; [ "$i" -gt "$last" ] && i=$last',
+      'echo "$$" >> "$d/pids"',
+      'if [ -e "$d/ignoreterm.$i" ]; then trap "" TERM; fi',
+      's=$(cat "$d/sleep.$i")',
+      'if [ "$s" != 0 ]; then sleep "$s" & echo "$!" >> "$d/pids"; wait; fi',
+      `if [ -e "$d/childterm.$i" ]; then bash -c 'trap "" TERM; sleep 30' & echo "$!" >> "$d/pids"; wait; fi`,
+      'if [ -e "$d/leavechild.$i" ]; then sleep 30 & echo "$!" >> "$d/pids"; fi',
+      'cat "$d/err.$i" >&2',
       'cat "$d/out.$i"',
       'exit "$(cat "$d/exit.$i")"',
       "",
@@ -158,10 +219,13 @@ function runDrain(replies: Reply[], env: Record<string, string> = {}) {
   chmodSync(fake, 0o755);
   const summary = join(dir, "summary.md");
   writeFileSync(summary, "");
+  const started = Date.now();
   const res = spawnSync("bash", [SCRIPT], {
     encoding: "utf-8",
+    timeout: 60_000,
     env: {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
+      TMPDIR: scratch,
       FLYCTL: fake,
       STRADDLE_POLL_SECONDS: "0",
       STRADDLE_DRAIN_SECONDS: "0",
@@ -177,13 +241,43 @@ function runDrain(replies: Reply[], env: Record<string, string> = {}) {
       return "";
     }
   };
+  const pids = read("pids")
+    .split("\n")
+    .filter((l) => l.trim() !== "")
+    .map(Number);
   return {
     code: res.status,
+    seconds: (Date.now() - started) / 1000,
+    leftover: readdirSync(scratch),
+    alive: stillAlive(pids),
     out: `${res.stdout}${res.stderr}`,
     calls: Number(read("count") || "0"),
     argv: read("argv"),
     summary: read("summary.md"),
   };
+}
+
+/**
+ * The pids still alive after up to 2 s (a killed process is reaped by init a
+ * moment after the KILL; an orphan the fix missed sleeps for 30 s).
+ */
+function stillAlive(pids: number[]): number[] {
+  const until = Date.now() + 2_000;
+  let alive = pids.filter(isAlive);
+  while (alive.length > 0 && Date.now() < until) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    alive = alive.filter(isAlive);
+  }
+  return alive;
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const census = (blocking: Array<{ task_id: string; state: string }>, extra = {}) =>
@@ -316,6 +410,167 @@ describe("straddle-drain.sh (behaviour, fake flyctl)", () => {
     });
     expect(r.code).toBe(1);
     expect(r.calls).toBe(0);
+  });
+
+  it("a census that hangs is killed at the attempt bound and fails closed, with the reason, no temp file and no orphan", () => {
+    const r = runDrain([{ stdout: census([]), sleep: 30 }], { STRADDLE_ATTEMPT_SECONDS: "1" });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("census timed out after 1s (flyctl ssh console to motebit-sync)");
+    expect(r.summary).toContain("FAILED");
+    expect(r.summary).toContain("census timed out after 1s");
+    expect(r.summary).not.toContain("clear");
+    expect(r.calls).toBe(1);
+    expect(r.seconds).toBeLessThan(15);
+    expect(r.leftover).toEqual([]);
+    expect(r.alive).toEqual([]);
+  });
+
+  it("a census that ignores SIGTERM is killed after the grace, leaving no orphan", () => {
+    const r = runDrain([{ stdout: census([]), sleep: 30, ignoreTerm: true }], {
+      STRADDLE_ATTEMPT_SECONDS: "1",
+    });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("census timed out after 1s");
+    expect(r.seconds).toBeLessThan(15);
+    expect(r.leftover).toEqual([]);
+    expect(r.alive).toEqual([]);
+  });
+
+  it("a census whose child ignores SIGTERM (flyctl itself does not) leaves no orphan after a timeout", () => {
+    const r = runDrain([{ stdout: census([]), childIgnoresTerm: true }], {
+      STRADDLE_ATTEMPT_SECONDS: "1",
+    });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("census timed out after 1s");
+    expect(r.seconds).toBeLessThan(15);
+    expect(r.leftover).toEqual([]);
+    expect(r.alive).toEqual([]);
+  });
+
+  it("a clear census that leaves a background child proceeds, and the child does not survive it", () => {
+    const r = runDrain([{ stdout: census([]), leaveChild: true }]);
+    expect(r.code).toBe(0);
+    expect(r.summary).toContain("straddle drain: clear");
+    expect(r.leftover).toEqual([]);
+    expect(r.alive).toEqual([]);
+  });
+
+  it("the attempt bound never runs past the wall", () => {
+    const r = runDrain([{ stdout: census([]), sleep: 30 }], {
+      STRADDLE_ATTEMPT_SECONDS: "120",
+      STRADDLE_WALL_SECONDS: "2",
+    });
+    expect(r.code).toBe(1);
+    // 2 s from the script's start, less at most one clock tick: never 120.
+    expect(r.out).toMatch(/census timed out after [12]s /);
+    expect(r.seconds).toBeLessThan(15);
+    expect(r.alive).toEqual([]);
+  });
+
+  it("a flyctl failure prints flyctl's stderr (control characters stripped, never a workflow command)", () => {
+    const r = runDrain([
+      {
+        stderr:
+          "Connecting to fdaa::3...\n\u001b[31mError: ssh: unable to connect: machine out of memory\u001b[0m\r\n::error::injected\n",
+        exit: 1,
+      },
+    ]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("census command failed (flyctl ssh console exit 1)");
+    expect(r.out).toContain("  | Error: ssh: unable to connect: machine out of memory\n");
+    expect(r.out).not.toContain("\u001b");
+    expect(r.out).not.toContain("\r");
+    expect(r.out).not.toMatch(/^::error::injected/m);
+    expect(r.out).toContain("  | ::error::injected");
+    expect(r.summary).toContain("census command failed (flyctl ssh console exit 1)");
+    expect(r.leftover).toEqual([]);
+  });
+
+  it("only the last 20 lines of flyctl's stderr are printed", () => {
+    const lines = Array.from({ length: 30 }, (_, i) => `noise line ${i + 1}`).join("\n");
+    const r = runDrain([{ stderr: `${lines}\n`, exit: 2 }]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("  | noise line 30");
+    expect(r.out).toContain("  | noise line 11\n");
+    expect(r.out).not.toContain("noise line 10\n");
+  });
+
+  it("a malformed census also shows flyctl's stderr", () => {
+    const r = runDrain([{ stdout: "Error: no such file\n", stderr: "remote: node exited 1\n" }]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("  | remote: node exited 1");
+  });
+
+  it.each([
+    // Not one JSON object: a census line behind remote text on the same line.
+    [
+      "is not one JSON object",
+      "census line is not one JSON object",
+      `::error::injected \u001b[31m${census([])}\r\n`,
+    ],
+    // One JSON object, not a census (total_rows is a string).
+    [
+      "is not a well-formed census",
+      "census output is not a well-formed census",
+      `${JSON.stringify({ total_rows: "::error::injected", blocking_count: 0, blocking: [], x: "\u001b[31m\r" })}\n`,
+    ],
+  ])(
+    "a census line that %s reaches the log only stripped and prefixed, never in the summary",
+    (_label, reason, stdout) => {
+      const r = runDrain([{ stdout }]);
+      expect(r.code).toBe(1);
+      expect(r.out).toContain(`${reason}\n`);
+      expect(r.out).toMatch(/^census line:\n {2}\| /m);
+      expect(r.out).not.toMatch(/^::error::injected/m);
+      expect(r.out).not.toContain("\u001b");
+      expect(r.out).not.toContain("\r");
+      expect(r.summary).toContain(reason);
+      expect(r.summary).not.toContain("injected");
+    },
+  );
+
+  it("a stuck task id from the census reaches the log only stripped and prefixed", () => {
+    const r = runDrain([
+      { stdout: census([{ task_id: "::error::injected\u001b[0m", state: "pending" }]) },
+    ]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("  | ::error::injected pending");
+    expect(r.out).not.toMatch(/^::error::injected/m);
+    expect(r.out).not.toContain("\u001b");
+  });
+
+  it.each([
+    ["flyctl's stderr", { stderr: "remote ##[error]x ##[add-mask]y\n", exit: 1 }],
+    ["a census line", { stdout: `##[error]x ${census([])}\n` }],
+    ["a stuck task id", { stdout: census([{ task_id: "##[error]x", state: "pending" }]) }],
+  ])("%s never reaches the log with ##[ intact (the runner's legacy commands)", (_label, reply) => {
+    const r = runDrain([reply]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("# #[error]x");
+    expect(r.out).not.toContain("##[");
+  });
+
+  it("stderr noise on a clear census is not printed, and the deploy proceeds", () => {
+    const r = runDrain([{ stdout: `${census([])}\n`, stderr: "SECRET-NOISE warning\n" }]);
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain("SECRET-NOISE");
+    expect(r.out).not.toContain("flyctl stderr");
+    expect(r.summary).toContain("straddle drain: clear");
+    expect(r.leftover).toEqual([]);
+  });
+
+  it("the staging replay (connect banner and a node DEP0040 warning on stderr) proceeds", () => {
+    const r = runDrain([
+      {
+        stdout: `{"db_path":"/data/motebit.db","total_rows":3,"blocking_count":0,"blocking":[]}\n`,
+        stderr:
+          "Connecting to fdaa:0:1234:a7b:1::2... complete\n(node:312) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.\n(Use `node --trace-deprecation ...` to show where the warning was created)\n",
+      },
+    ]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("attempt 1: blocking_count=0");
+    expect(r.out).not.toContain("DEP0040");
+    expect(r.summary).toContain("straddle drain: clear");
   });
 
   it("with no override inputs (a push), the drain runs", () => {
