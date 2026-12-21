@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
+import { NON_INTERACTIVE_CONSENT_LINE, consentReadable } from "../consent.js";
 import {
   InputClosedError,
   createTerminalRenderer,
@@ -20,7 +21,8 @@ import {
 const noEsc = (): void => {};
 const returns = (events: TerminalEvent[]): number =>
   events.filter((e) => e.type === "key" && e.key === "return").length;
-const parse = (s: string): TerminalEvent[] => parseChunk(Buffer.from(s, "utf-8"), noEsc);
+const parse = (s: string): TerminalEvent[] => parseChunk(Buffer.from(s, "utf-8"), noEsc, true);
+const parseTty = (s: string): TerminalEvent[] => parseChunk(Buffer.from(s, "utf-8"), noEsc, false);
 
 function pipedRenderer(typeahead = true): TerminalRenderer {
   return createTerminalRenderer(
@@ -54,6 +56,81 @@ describe("parseChunk Enter keys (#1296)", () => {
 
   it("empty lines each submit", () => {
     expect(returns(parse("x\n\n\n"))).toBe(3);
+  });
+});
+
+describe("a terminal's keys are exactly main's (#1296 review)", () => {
+  it('TTY "ab\\ncd\\r" is ONE line "abcd": Ctrl+J is not Enter on a terminal', async () => {
+    const events = parseTty("ab\ncd\r");
+    expect(returns(events)).toBe(1);
+    const r = createTerminalRenderer({ write: () => {}, columns: () => 80, isTTY: true });
+    const read = r.readInput("you> ");
+    for (const e of events) r.handleEvent(e);
+    await expect(read).resolves.toBe("abcd");
+  });
+
+  it("a TTY Enter never swallows a following piped \\n (no carried \\r state)", () => {
+    expect(returns(parseTty("x\r"))).toBe(1);
+    expect(returns(parseTty("\n"))).toBe(0);
+    expect(returns(parseTty("y\r"))).toBe(1);
+    // A piped \n right after a terminal Enter is its own Enter.
+    expect(returns(parse("\n"))).toBe(1);
+  });
+});
+
+describe("consent questions never read a pipe (#1296 review)", () => {
+  function piped(interactive: boolean): { r: TerminalRenderer; written: string[] } {
+    const written: string[] = [];
+    const r = createTerminalRenderer(
+      { write: (s) => void written.push(s), columns: () => 80, isTTY: false },
+      { typeahead: true, interactive },
+    );
+    return { r, written };
+  }
+
+  it("on non-interactive stdin askConsent answers no without reading, and says why", async () => {
+    const { r, written } = piped(false);
+    feed(r, "y\n");
+    await expect(r.askConsent("Allow? (y/n) ")).resolves.toBe("");
+    expect(written.join("")).toContain(NON_INTERACTIVE_CONSENT_LINE.trim());
+    // The queued "y" was not consumed: it is the next ordinary line.
+    await expect(r.readInput("you> ")).resolves.toBe("y");
+  });
+
+  it("an interactive consent question never consumes typeahead queued before it", async () => {
+    const { r } = piped(true);
+    feed(r, "y\n");
+    const answer = r.askConsent("Allow? (y/n) ");
+    let settled = false;
+    void answer.then(() => (settled = true));
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    feed(r, "n\n");
+    await expect(answer).resolves.toBe("n");
+    await expect(r.readInput("you> ")).resolves.toBe("y");
+  });
+
+  it("consentReadable refuses a non-TTY stdin with the line, and allows a TTY", () => {
+    const lines: string[] = [];
+    expect(consentReadable({ isTTY: false }, (l) => void lines.push(l))).toBe(false);
+    expect(consentReadable({}, (l) => void lines.push(l))).toBe(false);
+    expect(lines).toEqual([NON_INTERACTIVE_CONSENT_LINE, NON_INTERACTIVE_CONSENT_LINE]);
+    expect(consentReadable({ isTTY: true }, () => {})).toBe(true);
+  });
+
+  it("every readline y/n consent read in the CLI goes through consentReadable", () => {
+    const sub = (f: string): string =>
+      readFileSync(join(import.meta.dirname, "..", "subcommands", f), "utf8");
+    expect(sub("sync.ts")).toMatch(
+      /function askYesNo\(question: string\): Promise<boolean> \{\s*if \(!consentReadable\(\)\) return Promise\.resolve\(false\);/,
+    );
+    expect(sub("migrate.ts")).toMatch(
+      /async function confirmWaiver\([^)]*\): Promise<boolean> \{\s*if \(!consentReadable\(\)\) return false;/,
+    );
+    expect(sub("skills.ts")).toMatch(
+      /async function promptYesNo\(question: string\): Promise<boolean> \{\s*if \(!consentReadable\(\)\) return false;/,
+    );
+    expect(sub("seed.ts")).toMatch(/const ack = !consentReadable\(\)\s*\? ""/);
   });
 });
 
@@ -104,21 +181,24 @@ const CHILD = join(import.meta.dirname, "helpers", "piped-repl-child.ts");
 function runPiped(
   input: string,
   opts: { end: boolean },
-): Promise<{ code: number | null; stderr: string }> {
+): Promise<{ code: number | null; stderr: string; stdout: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", "tsx", CHILD], {
-      stdio: ["pipe", "ignore", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       cwd: join(import.meta.dirname, "..", ".."),
     });
     let stderr = "";
+    let stdout = "";
     child.stderr.on("data", (b: Buffer) => (stderr += b.toString("utf-8")));
+    child.stdout.on("data", (b: Buffer) => (stdout += b.toString("utf-8")));
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error(`child did not exit; stderr so far:\n${stderr}`));
     }, 20_000);
-    child.on("exit", (code) => {
+    // `close`, not `exit`: every stdio stream has drained.
+    child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code, stderr });
+      resolve({ code, stderr, stdout });
     });
     child.stdin.write(input);
     if (opts.end) child.stdin.end();
@@ -136,6 +216,17 @@ describe("piped REPL process (#1296)", () => {
     const { code, stderr } = await runPiped("a\r\nb\n/quit\n", { end: true });
     expect(code).toBe(0);
     expect(stderr.split("\n").filter((l) => l !== "")).toEqual(["LINE:a", "LINE:b", "QUIT"]);
+  });
+
+  it("a piped approval prompt answers no and leaves the scripted y unread", async () => {
+    const { code, stderr, stdout } = await runPiped("/ask\ny\n/quit\n", { end: true });
+    expect(code).toBe(0);
+    expect(stdout).toContain(NON_INTERACTIVE_CONSENT_LINE.trim());
+    expect(stderr.split("\n").filter((l) => /^(ANSWER|LINE|QUIT)/.test(l))).toEqual([
+      "ANSWER:",
+      "LINE:y",
+      "QUIT",
+    ]);
   });
 
   it("end of input with no /quit ends the REPL", async () => {
