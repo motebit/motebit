@@ -68,7 +68,7 @@ import { cliRuntimeConfig, daemonRelay } from "./sync-configured.js";
 import { createDaemonRelaySync } from "./daemon-relay-sync.js";
 import { startRunEventSync, startServeEventSync, type CliEventPush } from "./cli-event-push.js";
 import { enrollOnAnnounce } from "./machine-roster.js";
-import { taskResultBearer } from "./task-result-bearer.js";
+import { postTaskResult, taskResultBearer } from "./task-result-bearer.js";
 import { operatorTokenFor, type OperatorTokenSources } from "./relay-operator-token.js";
 import {
   electAttachOrCoordinate,
@@ -704,14 +704,16 @@ export async function handleRun(config: CliConfig): Promise<void> {
                             ).token
                         : null,
                   });
-                  await fetch(resultUrl, {
-                    method: "POST",
-                    headers: {
-                      "Content-Type": "application/json",
-                      Authorization: `Bearer ${resultToken}`,
-                    },
-                    body: JSON.stringify(receipt),
+                  const post = await postTaskResult({
+                    resultUrl,
+                    receipt,
+                    bearer: resultToken,
                   });
+                  if (!post.posted) {
+                    console.log(
+                      `Agent task ${task.task_id.slice(0, 8)}... receipt not posted: ${post.reason}`,
+                    );
+                  }
                   console.log(
                     `Agent task ${task.task_id.slice(0, 8)}... ${receipt.status}. Tools: [${receipt.tools_used.join(", ")}]`,
                   );
@@ -1714,9 +1716,6 @@ export async function handleServe(config: CliConfig): Promise<void> {
                 }
               }
               if (receipt) {
-                const resultHeaders: Record<string, string> = {
-                  "Content-Type": "application/json",
-                };
                 // A configured master token first (a relay with device auth
                 // off refuses device tokens here), else a minted `task:result`
                 // with the serve key — matching desktop (#827; taskResultBearer).
@@ -1735,13 +1734,13 @@ export async function handleServe(config: CliConfig): Promise<void> {
                           ).token
                       : null,
                 });
-                if (resultToken) resultHeaders["Authorization"] = `Bearer ${resultToken}`;
                 const resultUrl = `${operator?.relayUrl ?? syncUrl}/agent/${motebitId}/task/${task.task_id}/result`;
-                await fetch(resultUrl, {
-                  method: "POST",
-                  headers: resultHeaders,
-                  body: JSON.stringify(receipt),
-                });
+                const post = await postTaskResult({ resultUrl, receipt, bearer: resultToken });
+                if (!post.posted) {
+                  log(
+                    `Agent task ${task.task_id.slice(0, 8)}... receipt not posted: ${post.reason}`,
+                  );
+                }
                 log(`Agent task ${task.task_id.slice(0, 8)}... completed`);
               }
             } catch (err: unknown) {
