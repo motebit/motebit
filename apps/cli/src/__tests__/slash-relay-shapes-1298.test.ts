@@ -166,7 +166,12 @@ describe("the sibling relay readers survive a malformed answer (#1298)", () => {
       "deposits",
       "",
       "deposits",
-      [null, [], { transactions: "x" }, { transactions: [{ type: "deposit" }] }],
+      [
+        null,
+        [],
+        { transactions: "x" },
+        { transactions: [{ type: "deposit", created_at: "2026-01-01T00:00:00.000Z" }] },
+      ],
     ],
   ];
   for (const [command, args, what, bodies] of cases) {
