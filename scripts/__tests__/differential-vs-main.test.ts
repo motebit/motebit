@@ -651,6 +651,32 @@ it("observes", async () => {
 afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
 `;
 
+/** A passing check beside a SKIPPED real check: vitest exits 0, but the real check never ran. */
+const SKIP_PROBE = `import { afterAll, it } from "vitest";
+import { writeFileSync } from "node:fs";
+const obs: Record<string, unknown> = {};
+it("records", () => { obs.recorded = "value"; });
+it.skip("the real check", () => { obs.real = "never"; });
+afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
+`;
+
+/** Every test skipped; the observations are written at MODULE scope, so a file still appears. */
+const ALL_SKIPPED_PROBE = `import { it } from "vitest";
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.PROBE_OUT!, JSON.stringify({ recorded: "module-scope" }));
+it.skipIf(true)("the real check", () => {});
+it.skip("another check", () => {});
+`;
+
+/** A passing check beside a TODO: vitest exits 0. */
+const TODO_PROBE = `import { afterAll, it } from "vitest";
+import { writeFileSync } from "node:fs";
+const obs: Record<string, unknown> = {};
+it("records", () => { obs.recorded = "value"; });
+it.todo("the real check");
+afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
+`;
+
 interface Report {
   pkg: string;
   pkgReason: string;
@@ -707,6 +733,9 @@ describe("differential-vs-main behaviour (fixture)", () => {
     writeFileSync(join(jail, "fixture.probe.ts"), FIXTURE_PROBE); // outside the workspace
     writeFileSync(join(jail, "gate.probe.ts"), GATE_PROBE);
     writeFileSync(join(jail, "dist.probe.ts"), DIST_PROBE);
+    writeFileSync(join(jail, "skip.probe.ts"), SKIP_PROBE);
+    writeFileSync(join(jail, "allskip.probe.ts"), ALL_SKIPPED_PROBE);
+    writeFileSync(join(jail, "todo.probe.ts"), TODO_PROBE);
   }, 60_000);
   afterAll(() => rmSync(fx.jail, { recursive: true, force: true }));
 
@@ -803,6 +832,67 @@ describe("differential-vs-main behaviour (fixture)", () => {
     expect(r.stderr).not.toContain("could not build the trees");
     expect(r.stdout).not.toContain("✓");
   }, 120_000);
+
+  it("a skipped real check beside a passing one exits 1 on both sides: vitest's exit 0 is not every check run", () => {
+    const out = join(fx.jail, "skip.json");
+    const r = runScript(fx.root, relayArgs("skip.probe.ts", out), fxEnv());
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: not every probe test ran and passed: 1 skipped test\(s\)/,
+    );
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*1 skipped test\(s\)/);
+    expect(r.stdout).not.toContain("✓");
+    expect(existsSync(out)).toBe(false);
+  }, 120_000);
+
+  it("every test skipped, with observations written at module scope, exits 1: no test passed", () => {
+    const out = join(fx.jail, "allskip.json");
+    const r = runScript(fx.root, relayArgs("allskip.probe.ts", out), fxEnv());
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: not every probe test ran and passed:[^\n]*no test passed/,
+    );
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*no test passed/);
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("a todo beside a passing check exits 1 on both sides", () => {
+    const out = join(fx.jail, "todo.json");
+    const r = runScript(fx.root, relayArgs("todo.probe.ts", out), fxEnv());
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: not every probe test ran and passed: 1 todo test\(s\)/,
+    );
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*1 todo test\(s\)/);
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("the aperture names the side whose probe package has no build script", () => {
+    const pkgJson = join(fx.root, "services", "relay", "package.json");
+    const original = readFileSync(pkgJson, "utf-8");
+    try {
+      // Head drops the build script; the base (main) keeps it.
+      const head = JSON.parse(original) as { scripts: Record<string, string> };
+      delete head.scripts.build;
+      write(pkgJson, json(head));
+      const out = join(fx.jail, "nobuild-head.json");
+      const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv());
+      expect(r.status, show(r)).toBe(0);
+      expect(r.stdout).toContain(
+        "services/relay (the probe's package) has no build script on the head side",
+      );
+      expect(r.stdout).not.toContain("on either side (neither base nor head)");
+    } finally {
+      write(pkgJson, original);
+    }
+    // apps/mobile has no build script on either side.
+    const out = join(fx.jail, "nobuild-mobile.json");
+    const m = runScript(fx.root, mobileArgs(fx, out), fxEnv({ FX_MODE: "mobile" }));
+    expect(m.status, show(m)).toBe(0);
+    expect(m.stdout).toContain(
+      "apps/mobile (the probe's package) has no build script on either side (neither base nor head)",
+    );
+  }, 180_000);
 
   it("a genuine SAME still passes: both sides observe, exit 0, ✓ with the count", () => {
     const out = join(fx.jail, "same.json");

@@ -4,6 +4,10 @@
  * scripts/__tests__/differential-vs-main.test.ts red:
  *   - #851: a failed probe run, or zero observations, on either side exits 1
  *     (never `✓ … 0 observation(s)` / "0 DIFF");
+ *   - a skipped or todo probe test, or a run where no test passed, fails the
+ *     side even though vitest exits 0;
+ *   - the aperture names the side (base, head, or neither) whose probe
+ *     package has no build script;
  *   - a failed pretest, a missing observation file and an unparsable one are
  *     each named failures (exit 1), never a crash or a comparison;
  *   - #974: the probe's host is always built in each tree when it has a build,
@@ -130,6 +134,43 @@ const TAMPERS: TamperEntry[] = [
     BUILD_HOST.to,
     "always builds the probe's host when it has a build script, imported or not (#974)",
     UNITS,
+  ),
+  // --- vitest exit 0 is not "every check ran" ---------------------------------
+  entry(
+    "a skipped real check beside a passing one accepted",
+    SCRIPT,
+    "  if (c.skipped > 0) why.push(`${c.skipped} skipped test(s)`);",
+    "  if ((false as boolean) && c.skipped > 0) why.push(`${c.skipped} skipped test(s)`);",
+    "a skipped real check beside a passing one exits 1 on both sides: vitest's exit 0 is not every check run",
+  ),
+  entry(
+    "a run where no test passed accepted (all skipped, module-scope observations)",
+    SCRIPT,
+    '  if (c.passed === 0) why.push("no test passed");',
+    '  if ((false as boolean) && c.passed === 0) why.push("no test passed");',
+    "every test skipped, with observations written at module scope, exits 1: no test passed",
+  ),
+  entry(
+    "the test counts never consulted (all skipped, module-scope observations)",
+    SCRIPT,
+    "  if (notRun != null) return { failure: notRun };",
+    "  if ((false as boolean) && notRun != null) return { failure: notRun };",
+    "every test skipped, with observations written at module scope, exits 1: no test passed",
+  ),
+  entry(
+    "a todo beside a passing check accepted",
+    SCRIPT,
+    "  if (c.todo > 0) why.push(`${c.todo} todo test(s)`);",
+    "  if ((false as boolean) && c.todo > 0) why.push(`${c.todo} todo test(s)`);",
+    "a todo beside a passing check exits 1 on both sides",
+  ),
+  // --- the aperture names the side without a build ------------------------------
+  entry(
+    "the aperture checks only the base tree for the probe package's build",
+    SCRIPT,
+    "  const headLacks = !a.headFromWorkingTree && !a.builtHead.includes(host);",
+    "  const headLacks = (false as boolean) && !a.builtHead.includes(host);",
+    "the aperture names the side whose probe package has no build script",
   ),
 ];
 

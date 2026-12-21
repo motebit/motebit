@@ -56,7 +56,8 @@
  * output and vitest's `node_modules/.vite` cache. Exit 0 only when both runs
  * PASSED and each recorded at least one observation; exit 1 when either side's
  * pretest or probe run failed (any failed test, even if afterAll still wrote
- * observations — #851), when either side wrote no observation file, an
+ * observations — #851), when any probe test was skipped or todo or none passed
+ * (vitest exits 0 then; a reporter named by path counts the tests), when either side wrote no observation file, an
  * unparsable or non-object one, or an EMPTY object (`{}` — #851, #974), or
  * when the run was REFUSED. Each failure names the side and its first error.
  * "Unknown" is not a result: `✓` is never printed over zero observations. A
@@ -202,6 +203,63 @@ const PROBE_NAME = "src/__tests__/zz-differential.test.ts";
  */
 type ProbeOutcome = { obs: Record<string, unknown> } | { failure: string };
 
+/**
+ * The probe run's OWN test counts, written by this reporter (named by path, so
+ * no package config can redirect it: a config's `["json", { outputFile }]`
+ * beats `--outputFile.json` — see META_REPORTER in scripts/lib/tamper-runner.ts).
+ * vitest exits 0 when tests are skipped or todo, so its exit code alone cannot
+ * say the probe's checks ran.
+ */
+const COUNT_REPORTER = `import { writeFileSync } from "node:fs";
+export default class DifferentialCounts {
+  onTestRunEnd(modules) {
+    const c = { passed: 0, failed: 0, skipped: 0, todo: 0, other: 0 };
+    for (const m of modules ?? []) {
+      for (const t of m.children.allTests()) {
+        const state = t.result().state;
+        if (t.task?.mode === "todo" || t.options?.mode === "todo") c.todo++;
+        else if (state === "passed") c.passed++;
+        else if (state === "failed") c.failed++;
+        else if (state === "skipped") c.skipped++;
+        else c.other++;
+      }
+    }
+    writeFileSync(process.env.DIFFERENTIAL_VITEST_COUNTS, JSON.stringify(c));
+  }
+}
+`;
+
+interface TestCounts {
+  passed: number;
+  failed: number;
+  skipped: number;
+  todo: number;
+  other: number;
+}
+
+/**
+ * Why a run that exited 0 is still not a result: any skipped or todo test (a
+ * skipped real check, or a stray `.only` skipping the rest), or no test that
+ * passed. Null when every test in the probe ran and passed.
+ */
+function countsFailure(countsFile: string): string | null {
+  if (!existsSync(countsFile)) return "vitest wrote no test counts (the probe's tests never ran)";
+  let c: TestCounts;
+  try {
+    c = JSON.parse(readFileSync(countsFile, "utf-8")) as TestCounts;
+  } catch (err) {
+    return `the test counts are unreadable: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  const why: string[] = [];
+  if (c.skipped > 0) why.push(`${c.skipped} skipped test(s)`);
+  if (c.todo > 0) why.push(`${c.todo} todo test(s)`);
+  if (c.failed > 0 || c.other > 0) why.push(`${c.failed + c.other} test(s) not passed`);
+  if (c.passed === 0) why.push("no test passed");
+  return why.length === 0
+    ? null
+    : `not every probe test ran and passed: ${why.join(", ")} (every test must run: no skip, skipIf, todo or stray only)`;
+}
+
 /** The first error line in a vitest run's output, for the refusal message. */
 function firstError(text: string): string {
   const lines = text
@@ -219,6 +277,9 @@ async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeO
   const pkgDir = join(treeDir, host);
   const target = join(pkgDir, PROBE_NAME);
   const obsFile = join(work, `obs-${label}.json`);
+  const countsFile = join(work, `counts-${label}.json`);
+  const reporterFile = join(work, "differential-counts-reporter.mjs");
+  writeFileSync(reporterFile, COUNT_REPORTER);
   try {
     await runPretest(treeDir, readPackage(treeDir, host));
   } catch (err) {
@@ -235,7 +296,7 @@ async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeO
       join(treeDir, "node_modules", ".bin", "vitest"),
     ].find((f) => existsSync(f));
     if (shim == null) throw new Error(`no vitest in ${host}'s or the root node_modules/.bin`);
-    execFileSync(shim, ["run", PROBE_NAME], {
+    execFileSync(shim, ["run", PROBE_NAME, "--reporter=default", `--reporter=${reporterFile}`], {
       cwd: pkgDir,
       // treeEnv is already scrubbed; the outer cleanEnv states it at the spawn
       // (check-fixture-git-env reads one file at a time).
@@ -243,6 +304,7 @@ async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeO
         treeEnv(treeDir, binPath(treeDir, host), {
           PROBE_OUT: obsFile,
           DIFFERENTIAL_SIDE: label,
+          DIFFERENTIAL_VITEST_COUNTS: countsFile,
         }),
       ),
       stdio: ["ignore", "pipe", "pipe"],
@@ -262,6 +324,9 @@ async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeO
   } finally {
     rmSync(target, { force: true });
   }
+  // Exit 0 is not "every check ran": a skipped or todo test, or none passing, fails the side.
+  const notRun = countsFailure(countsFile);
+  if (notRun != null) return { failure: notRun };
   if (!existsSync(obsFile)) {
     return { failure: "the probe wrote no observation file to process.env.PROBE_OUT" };
   }
@@ -281,6 +346,29 @@ async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeO
     return { failure: "the probe recorded zero observations ({})" };
   }
   return { obs: parsed as Record<string, unknown> };
+}
+
+/**
+ * The aperture line for a probe package that one or both trees did not build
+ * (no build script on that side), naming the side; empty when both built it.
+ * With --head-from-working-tree the head side reads the working tree's own
+ * builds, so only the base side is stated.
+ */
+function hostBuildLine(a: {
+  builtBase: string[];
+  builtHead: string[];
+  headFromWorkingTree: boolean;
+}): string {
+  const baseLacks = !a.builtBase.includes(host);
+  const headLacks = !a.headFromWorkingTree && !a.builtHead.includes(host);
+  const what = `${host} (the probe's package) has no build script`;
+  if (baseLacks && headLacks)
+    return `    ${what} on either side (neither base nor head): neither tree has a dist of it.`;
+  if (baseLacks)
+    return `    ${what} on the base side (${base}): the base tree has no dist of it${a.headFromWorkingTree ? "" : "; the head tree does"}.`;
+  if (headLacks)
+    return `    ${what} on the head side: the head tree has no dist of it; the base tree (${base}) does.`;
+  return "";
 }
 
 let exitCode = 0;
@@ -316,9 +404,7 @@ async function main(): Promise<void> {
     aperture.fromMainUnbuilt.length > 0
       ? `    from ${base}, NOT built (outside the probe's declared reach — a require of it will fail on both sides): ${list(aperture.fromMainUnbuilt)}.`
       : "",
-    aperture.builtBase.includes(host)
-      ? ""
-      : `    ${host} (the probe's package) has no build script: neither tree has a dist of it.`,
+    hostBuildLine(aperture),
     aperture.headFromWorkingTree
       ? "    head side: the WORKING TREE's own builds (--head-from-working-tree) — NOT freshness-checked."
       : `    built from source in the head tree: ${list(aperture.builtHead)}.`,
