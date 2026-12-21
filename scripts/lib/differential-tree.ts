@@ -712,6 +712,8 @@ export interface Aperture {
   rootHeldAtHead: string[];
   /** The head side read the working tree's own builds: NOT freshness-checked. */
   headFromWorkingTree: boolean;
+  /** The probe reads the host's own dist, so the host was built in each tree (when it has a build). */
+  probeReadsHostDist: boolean;
 }
 
 export interface BuildTreesOptions {
@@ -729,6 +731,8 @@ export interface BuildTreesOptions {
   rootFromHead?: boolean;
   /** Fast path: the head side runs in the working tree on its own builds (NOT freshness-checked). */
   headFromWorkingTree?: boolean;
+  /** The probe reads the host's own dist: build the host in each tree (#974; see probeReadsHostDist). */
+  probeReadsHostDist?: boolean;
   log?: (line: string) => void;
 }
 
@@ -765,20 +769,41 @@ function wireNodeModules(root: string, tree: string, dirs: string[]): void {
   }
 }
 
-/** The probe's reach in `graph`, as the buildable packages to build, dependencies first. */
-function buildOrder(
+/**
+ * Does the probe read its host package's BUILT output (#974)? A probe that
+ * boots `dist/server.js`, or imports the host by its own package name (which
+ * resolves through `main`/`exports` into `dist`), reads a build that exists
+ * only if the host was built in that tree. Deliberately wide: any `dist` path
+ * segment or any mention of the host's package name counts, because a false
+ * positive costs one build while a false negative reads an absent (or the
+ * base tree's never-built) dist on both sides — a false SAME.
+ */
+export function probeReadsHostDist(probeSource: string, hostName: string | null): boolean {
+  if (/(?:^|[^A-Za-z0-9_$-])dist(?:[/\\'"`]|$)/m.test(probeSource)) return true;
+  return hostName != null && hostName !== "" && probeSource.includes(hostName);
+}
+
+/**
+ * The probe's reach in `graph`, as the buildable packages to build,
+ * dependencies first. The host is built when something else it reaches imports
+ * it, or when the probe reads the host's own dist (`hostDist`, #974).
+ */
+export function buildOrder(
   host: string,
   graph: Map<string, WorkspacePackage>,
   implicit: string[],
+  hostDist = false,
 ): string[] {
   const reach = dependencyClosure(host, graph, implicit);
-  // The host is imported by relative path; build it only if something else it reaches imports it.
+  // The host is imported by relative path; build it only if something else it
+  // reaches imports it, or the probe reads its dist.
   const hostImported = [...reach].some(
     (d) => d !== host && dependencyClosure(d, graph, implicit).has(host),
   );
+  const buildHost = hostImported || hostDist;
   return topoOrder(
     [...reach].filter(
-      (d) => (d !== host || hostImported) && baseBuildCommand(graph.get(d)?.scripts.build) != null,
+      (d) => (d !== host || buildHost) && baseBuildCommand(graph.get(d)?.scripts.build) != null,
     ),
     graph,
   );
@@ -869,9 +894,11 @@ export async function buildTrees(opts: BuildTreesOptions): Promise<Trees> {
   //    The root node_modules is the working tree's install, so these are what it links.
   const implicit = rootWorkspaceDeps(root);
   const baseGraph = workspaceGraph(baseTree, roots);
-  const baseOrder = buildOrder(host, baseGraph, implicit);
+  const hostDist = opts.probeReadsHostDist === true;
+  const baseOrder = buildOrder(host, baseGraph, implicit, hostDist);
   const headGraph = workspaceGraph(headTree, roots);
-  const headOrder = opts.headFromWorkingTree === true ? [] : buildOrder(host, headGraph, implicit);
+  const headOrder =
+    opts.headFromWorkingTree === true ? [] : buildOrder(host, headGraph, implicit, hostDist);
   for (const d of baseOrder) rewriteScripts(join(baseTree, d));
   for (const d of headOrder) rewriteScripts(join(headTree, d));
   await Promise.all([
@@ -898,6 +925,7 @@ export async function buildTrees(opts: BuildTreesOptions): Promise<Trees> {
       rootPerSide: difference.rootPaths.filter((p) => !held.includes(p)),
       rootHeldAtHead: installDiffs,
       headFromWorkingTree: opts.headFromWorkingTree === true,
+      probeReadsHostDist: hostDist,
     },
   };
 }

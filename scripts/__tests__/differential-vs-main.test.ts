@@ -30,8 +30,11 @@
  *     ← protocol), and through `@fx/hoisted` itself, declared only by the root
  *     package.json (surface-kit ← semiring). The working tree's packages are
  *     never built; the cases plant wrong `dist` output there instead.
- *     In `pnpm test:gates`: the new-package and dependency-change refusals and the decoy test (which
- *     also asserts the bundle + root-hoisted DIFF). Every case with
+ *     In `pnpm test:gates`: the new-package and dependency-change refusals, the
+ *     fail-closed cases (#851, #974: a failed run or zero observations on either
+ *     side exits 1), a genuine SAME, a dist-tier DIFF (the host built because the
+ *     probe boots its dist/server.js) and the decoy test (which also asserts the
+ *     bundle + root-hoisted DIFF). Every case with
  *     MOTEBIT_DIFFERENTIAL_FIXTURE=1 (`pnpm test:differential`).
  *   - Real-repo smoke (opt-in, `MOTEBIT_DIFFERENTIAL_SMOKE=1`; minutes): a
  *     planted protocol change observed through mobile's creature bundle and
@@ -61,11 +64,13 @@ import { fileURLToPath } from "node:url";
 import {
   READ_ONLY_GIT,
   baseBuildCommand,
+  buildOrder,
   cleanEnv,
   dependencyClosure,
   installLevelDifferences,
   mirrorNodeModules,
   packageDirOf,
+  probeReadsHostDist,
   readGit,
   shimLeaks,
   topoOrder,
@@ -304,6 +309,32 @@ describe("differential-tree units", () => {
     );
   });
 
+  it("a probe reading its host's dist, by path or by the host's package name, is dist-tier; others are not (#974)", () => {
+    expect(probeReadsHostDist('await import(resolve("dist/server.js"));', "@m/relay")).toBe(true);
+    expect(probeReadsHostDist('join(here, "dist", "server.js")', "@m/relay")).toBe(true);
+    expect(probeReadsHostDist('import("@m/relay")', "@m/relay")).toBe(true);
+    expect(probeReadsHostDist('obs.distance = 1; import("@m/other");', "@m/relay")).toBe(false);
+    expect(probeReadsHostDist('obs.distance = 1; import("@m/other");', null)).toBe(false);
+  });
+
+  it("builds the host only when another reached package imports it, or the probe reads its dist (#974)", () => {
+    const byDir = new Map<string, WorkspacePackage>([
+      [
+        "services/host",
+        { dir: "services/host", name: "@m/host", deps: ["@m/core"], scripts: { build: "tsc" } },
+      ],
+      [
+        "packages/core",
+        { dir: "packages/core", name: "@m/core", deps: [], scripts: { build: "tsc" } },
+      ],
+    ]);
+    expect(buildOrder("services/host", byDir, [])).toEqual(["packages/core"]);
+    expect(buildOrder("services/host", byDir, [], true)).toEqual([
+      "packages/core",
+      "services/host",
+    ]);
+  });
+
   it("rewrites tsc build mode to a single-project build", () => {
     expect(baseBuildCommand("tsc -b")).toBe("tsc -p tsconfig.json");
     expect(baseBuildCommand("tsc -b && pnpm run build:browser")).toBe(
@@ -383,6 +414,12 @@ writeFileSync(
   "dist/index.js",
   "export const BUNDLED = " + JSON.stringify(VALUE) + ";\\nexport const UNDECLARED = " + JSON.stringify(UNDECLARED) + ";\\n",
 );
+`;
+/** The relay's server entry, built: it serves proto's VALUE (a host whose dist a probe boots). */
+const RELAY_BUILD = `import { VALUE } from "@fx/proto";
+import { mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("dist", { recursive: true });
+writeFileSync("dist/server.js", "export const SERVED = " + JSON.stringify(VALUE) + ";\\n");
 `;
 const TSCONFIG_BASE = json({
   compilerOptions: {
@@ -478,7 +515,18 @@ writeFileSync("src/bundle.generated.txt", BUNDLED);
   );
   write(join(mobile, "src", "__tests__", ".gitkeep"), "");
   const relay = join(root, "services", "relay");
-  write(join(relay, "package.json"), json({ name: "@fx/relay", type: "module" }));
+  // A server whose BUILT entry carries proto's value (#974: a probe that boots dist/server.js).
+  write(
+    join(relay, "package.json"),
+    json({
+      name: "@fx/relay",
+      type: "module",
+      main: "dist/server.js",
+      scripts: { build: "node build.mjs" },
+      dependencies: { "@fx/proto": "workspace:*" },
+    }),
+  );
+  write(join(relay, "build.mjs"), RELAY_BUILD);
   write(join(relay, "src", "__tests__", ".gitkeep"), "");
 
   // pnpm's node_modules shape, with the real repo's vitest and typescript.
@@ -512,6 +560,7 @@ writeFileSync("src/bundle.generated.txt", BUNDLED);
   link("packages/hoisted", "proto", "../../../proto");
   link("packages/bundler", "hoisted", "../../../hoisted");
   link("apps/mobile", "bundler", "../../../../packages/bundler");
+  link("services/relay", "proto", "../../../../packages/proto");
 
   const git = (...args: string[]) => fxGit(jail, root, args, { baseEnv }).trim();
   git("init", "-q", "-b", "main");
@@ -570,6 +619,38 @@ it("observes", async () => {
 afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
 `;
 
+/**
+ * A probe for the fail-closed cases (#851): FX_FAIL names the side(s) whose
+ * test throws AFTER recording an observation; FX_EMPTY names the side(s) that
+ * record nothing (\`{}\`), FX_ARRAY the side(s) that write a JSON array. It
+ * never reads a build, so the host is not built and the case stays fast.
+ */
+const GATE_PROBE = `import { afterAll, it } from "vitest";
+import { writeFileSync } from "node:fs";
+const side = process.env.DIFFERENTIAL_SIDE!;
+const on = (v: string | undefined) => v === "both" || v === side;
+const obs: Record<string, unknown> = {};
+it("observes", () => {
+  if (!on(process.env.FX_EMPTY)) obs.recorded = "value";
+  if (on(process.env.FX_FAIL)) throw new Error("fx-probe-boom on " + side);
+});
+afterAll(() => {
+  writeFileSync(process.env.PROBE_OUT!, on(process.env.FX_ARRAY) ? "[1]" : JSON.stringify(obs));
+});
+`;
+
+/** A dist-tier probe (#974): boots the host's BUILT entry, as a probe of dist/server.js does. */
+const DIST_PROBE = `import { afterAll, it } from "vitest";
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+const obs: Record<string, unknown> = {};
+it("observes", async () => {
+  obs.served = ((await import(pathToFileURL(resolve("dist/server.js")).href)) as { SERVED: string }).SERVED;
+});
+afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
+`;
+
 interface Report {
   pkg: string;
   pkgReason: string;
@@ -582,6 +663,7 @@ interface Report {
     rootPerSide: string[];
     fromMainUnbuilt: string[];
     headFromWorkingTree: boolean;
+    probeReadsHostDist: boolean;
   };
   head: Record<string, unknown>;
   baseObs: Record<string, unknown>;
@@ -624,8 +706,110 @@ describe("differential-vs-main behaviour (fixture)", () => {
     const jail = realpathSync(mkdtempSync(join(tmpdir(), "diff-fixture-")));
     fx = buildFixture(jail);
     writeFileSync(join(jail, "fixture.probe.ts"), FIXTURE_PROBE); // outside the workspace
+    writeFileSync(join(jail, "gate.probe.ts"), GATE_PROBE);
+    writeFileSync(join(jail, "dist.probe.ts"), DIST_PROBE);
   }, 60_000);
   afterAll(() => rmSync(fx.jail, { recursive: true, force: true }));
+
+  /** The probe in services/relay (outside the workspace, no --pkg), everything else from the working tree. */
+  const relayArgs = (probeFile: string, out: string, fromMain = "host") => [
+    "--probe",
+    join(fx.jail, probeFile),
+    "--base",
+    fx.mainSha,
+    "--from-main",
+    fromMain,
+    "--out",
+    out,
+  ];
+
+  // ── Fail closed: a side that failed or observed nothing is never a result (#851, #974) ──
+
+  it("a probe whose test fails on both sides exits 1, names each side and the first error, and prints no ✓", () => {
+    const out = join(fx.jail, "fail-both.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_FAIL: "both" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: the probe run failed[^\n]*fx-probe-boom on head/,
+    );
+    expect(r.stderr).toMatch(
+      /FAILED on the base side[^\n]*the probe run failed[^\n]*fx-probe-boom on base/,
+    );
+    expect(r.stdout).not.toContain("✓");
+    expect(existsSync(out)).toBe(false);
+  }, 120_000);
+
+  it("a probe whose test fails on the base side only exits 1 and names the base side", () => {
+    const out = join(fx.jail, "fail-base.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_FAIL: "base" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*fx-probe-boom on base/);
+    expect(r.stderr).not.toContain("FAILED on the head side");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("zero observations ({}) on both sides exits 1 instead of reporting 0 DIFF", () => {
+    const out = join(fx.jail, "empty-both.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_EMPTY: "both" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toContain("FAILED on the head side: the probe recorded zero observations");
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*zero observations/);
+    expect(r.stdout).not.toContain("✓");
+    expect(r.stdout).not.toContain("0 DIFF");
+    expect(existsSync(out)).toBe(false);
+  }, 120_000);
+
+  it("zero observations on the head side only exits 1 and names the head side", () => {
+    const out = join(fx.jail, "empty-head.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_EMPTY: "head" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toContain("FAILED on the head side: the probe recorded zero observations");
+    expect(r.stderr).not.toContain("FAILED on the base side");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("an observation file that is not a JSON object exits 1", () => {
+    const out = join(fx.jail, "array.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_ARRAY: "head" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toContain(
+      "FAILED on the head side: the observation file is not a JSON object",
+    );
+  }, 120_000);
+
+  it("a genuine SAME still passes: both sides observe, exit 0, ✓ with the count", () => {
+    const out = join(fx.jail, "same.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv());
+    expect(r.status, show(r)).toBe(0);
+    expect(r.stdout).toContain("== recorded [SAME]");
+    expect(r.stdout).toContain("✓ differential-vs-main: 1 observation(s), 0 DIFF");
+    const rep = JSON.parse(readFileSync(out, "utf-8")) as Report;
+    // Not dist-tier: the host is not built.
+    expect(rep.aperture.probeReadsHostDist).toBe(false);
+    expect(rep.aperture.builtBase).not.toContain("services/relay");
+  }, 120_000);
+
+  it("a dist-tier probe gets its host built in each tree, so a genuine DIFF in the built entry reads DIFF (#974)", () => {
+    const out = join(fx.jail, "dist-diff.json");
+    const r = runScript(fx.root, relayArgs("dist.probe.ts", out, "packages/proto"), fxEnv());
+    expect(r.status, show(r)).toBe(0);
+    const rep = JSON.parse(readFileSync(out, "utf-8")) as Report;
+    expect(rep.head).toEqual({ served: "head" });
+    expect(rep.baseObs).toEqual({ served: "main" });
+    expect(rep.aperture.probeReadsHostDist).toBe(true);
+    expect(rep.aperture.builtBase).toEqual([
+      "packages/proto",
+      "packages/hoisted",
+      "services/relay",
+    ]);
+    expect(rep.aperture.builtHead).toEqual([
+      "packages/proto",
+      "packages/hoisted",
+      "services/relay",
+    ]);
+    expect(r.stdout).toContain("== served [DIFF]");
+    expect(r.stdout).toContain("✓ differential-vs-main: 1 observation(s), 1 DIFF");
+  }, 120_000);
 
   it("a probe package that is new on this branch refuses: nothing on the base to compare", () => {
     const d = join(fx.root, "apps", "newhost");
