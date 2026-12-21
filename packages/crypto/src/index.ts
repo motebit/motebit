@@ -41,6 +41,7 @@ import type {
   DigestRef,
   DigestAlgorithm,
   ProjectionClass,
+  IntentOrigin,
   IntegrityVerdict,
   IdentityBindingVerdict,
   AuthorityVerdict,
@@ -166,6 +167,34 @@ export interface ExecutionReceipt {
    * hash binding (the signature-only default does not).
    */
   service_result_hash?: string;
+  /**
+   * The relay's task id for a relay-mediated task. Signature-bound when
+   * present (see @motebit/protocol `ExecutionReceipt.relay_task_id`).
+   */
+  relay_task_id?: string;
+  /**
+   * Content digest of the raw primary-source bytes the task retrieved.
+   * Signature-bound when present (@motebit/protocol `ExecutionReceipt.source_digest`).
+   */
+  source_digest?: DigestRef;
+  /** Projection recipe id over the raw bytes. Signature-bound when present. */
+  source_projection?: string;
+  /** How re-checkable `source_projection` is. Signature-bound when present. */
+  source_projection_class?: ProjectionClass;
+  /** How this task was authorized for invocation. Signature-bound when present. */
+  invocation_origin?: IntentOrigin;
+  /**
+   * Cryptosuite discriminator. `signExecutionReceipt` always stamps
+   * `"motebit-jcs-ed25519-b64-v1"` into the signed body, so every receipt it
+   * produces carries this field and the signature covers it.
+   *
+   * Optional on this verification input type (unlike @motebit/protocol's
+   * `ExecutionReceipt`, where it is required) because `verifyReceipt` has
+   * always accepted a receipt without it — the default signature path
+   * dispatches on the one ExecutionReceipt suite and verifies the body as
+   * given. Typing it required would reject inputs that compile today.
+   */
+  suite?: "motebit-jcs-ed25519-b64-v1";
   signature: string;
 }
 

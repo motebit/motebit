@@ -300,7 +300,10 @@ describe("PolicyGate.recordEvidence — the sibling artifact recordResult names"
     // safe to run over a stranger's page as well as a user's message.
     const { gate, sink, ctx, decision } = setup();
     for (const key of [
-      "OPENAI_API_KEY=sk-proj-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      // Built from parts so no literal provider-key-shaped token sits in the
+      // source (GitHub secret scanning flagged the literal as a leaked key).
+      // The assembled value still has the `sk-proj-…` shape the guard keys on.
+      "OPENAI_API_KEY=" + ["sk", "proj", "X".repeat(40)].join("-"),
       "token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
       "xoxb-123456789012-abcdefghijkl",
     ]) {

@@ -474,8 +474,22 @@ export async function issueTrustCredential(
   return signVerifiableCredential(unsignedVC, privateKey, publicKey);
 }
 
+/**
+ * Wrap credentials in a holder-signed Verifiable Presentation.
+ *
+ * Accepts a credential of any subject type, so this package's own typed
+ * credentials (`VerifiableCredential<ReputationCredentialSubject>`,
+ * `…<TrustCredentialSubject>`, `…<GradientCredentialSubject>`) pass as their
+ * issuers return them: an interface subject has no index signature, so it is
+ * not assignable to the default `Record<string, unknown>` subject. The
+ * parameter is a widening, not a type parameter: a single inferred subject
+ * would reject an array mixing credentials of different subjects, which
+ * compiles today. The presentation does not track the subject type: its
+ * `verifiableCredential` stays the untyped `VerifiableCredential[]` every
+ * verifier takes, which every credential object is at runtime.
+ */
 export async function createPresentation(
-  credentials: VerifiableCredential[],
+  credentials: readonly VerifiableCredential<object>[],
   privateKey: Uint8Array,
   publicKey: Uint8Array,
 ): Promise<VerifiablePresentation> {
@@ -484,7 +498,9 @@ export async function createPresentation(
     "@context": ["https://www.w3.org/ns/credentials/v2"],
     type: ["VerifiablePresentation"],
     holder: holderDid,
-    verifiableCredential: credentials,
+    // Type-only erasure of the subject type; the array is passed through
+    // unchanged, so the signed bytes are identical.
+    verifiableCredential: credentials as VerifiableCredential[],
   };
 
   return signVerifiablePresentation(unsignedVP, privateKey, publicKey);
