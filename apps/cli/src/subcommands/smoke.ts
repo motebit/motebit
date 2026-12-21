@@ -33,6 +33,7 @@ import {
   TREASURY_STALE_THRESHOLD_MS,
   judgeTreasuryChain,
   overallTreasuryVerdict,
+  printableRelayToken,
   readTreasuryOverview,
   treasuryVerdictFails,
   type ChainJudgement,
@@ -127,12 +128,6 @@ interface SmokeReceipt {
  * value holding whitespace, `=` or a quote is not printed at all (it reads
  * `(malformed)`), so relay text can never forge a key such as `verdict=`.
  */
-function relayValue(text: string): string {
-  const clean = sanitizeRelayText(text);
-  if (clean === "") return "(none)";
-  return /[\s="']/.test(clean) ? "(malformed)" : clean;
-}
-
 function printReceipt(r: SmokeReceipt): void {
   console.log(`motebit smoke reconciliation`);
   console.log(`  verdict=${r.verdict}`);
@@ -143,8 +138,8 @@ function printReceipt(r: SmokeReceipt): void {
     return;
   }
   for (const c of r.chains) {
-    const chain = relayValue(c.chain);
-    const treasury = c.treasury != null ? relayValue(c.treasury) : "(none)";
+    const chain = printableRelayToken(c.chain);
+    const treasury = c.treasury != null ? printableRelayToken(c.treasury) : "(none)";
     console.log(`  chain=${chain} chain_status=${c.verdict} treasury=${treasury}`);
     console.log(`    ${c.detail}`);
   }

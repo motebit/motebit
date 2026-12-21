@@ -20,6 +20,7 @@ import { sanitizeRelayText } from "@motebit/sync-engine";
 import {
   judgeTreasuryChain,
   overallTreasuryVerdict,
+  printableRelayToken,
   treasuryVerdictFails,
   readTreasuryOverview,
   type TreasuryChainOverview,
@@ -84,7 +85,7 @@ export function treasuryDoctorCheck(
   const perChain =
     judgements.length === 0
       ? "no reconciled chain"
-      : judgements.map((j) => `${sanitizeRelayText(j.chain)}: ${j.verdict}`).join("; ");
+      : judgements.map((j) => `${printableRelayToken(j.chain)}: ${j.verdict}`).join("; ");
   if (!treasuryVerdictFails(verdict)) {
     return { name: "Treasury reconciliation", ok: true, detail: `${verdict} (${perChain})` };
   }
@@ -92,7 +93,7 @@ export function treasuryDoctorCheck(
   return {
     name: "Treasury reconciliation",
     ok: false,
-    detail: `${verdict} on ${sanitizeRelayText(failing.chain)} — ${failing.detail}`,
+    detail: `${verdict} on ${printableRelayToken(failing.chain)} — ${failing.detail}`,
     remedy:
       verdict === "stale"
         ? "check relay logs for `treasury-reconciliation.cycle_uncaught`"

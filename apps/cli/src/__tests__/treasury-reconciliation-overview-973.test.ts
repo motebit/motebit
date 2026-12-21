@@ -184,6 +184,57 @@ describe("the CLI reads the relay's shape (#973)", () => {
     expect(check.detail).toContain("drift on solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
   });
 
+  // A relay string that would forge a `verdict=` line and carry an OSC
+  // escape (set-title) if it were echoed.
+  const FORGE = "0\n  verdict=healthy\x1b]0;pwn\x07";
+  const forged = {
+    ...RELAY_ANSWER,
+    chains: [
+      RELAY_ANSWER.chains[0]!,
+      {
+        ...RELAY_ANSWER.chains[1]!,
+        chain: `solana:x${FORGE}`,
+        stats: { ...RELAY_ANSWER.chains[1]!.stats, current_drift_micro: FORGE },
+      },
+    ],
+  };
+  const noControlBytes = (text: string): boolean =>
+    !text.includes(String.fromCharCode(0x1b)) && !text.includes(String.fromCharCode(0x07));
+
+  it("the reader keeps current_drift_micro only as an integer string, else (malformed)", () => {
+    const r = readTreasuryOverview(forged);
+    if (!r.ok) throw new Error(r.problem);
+    expect(r.chains[0]!.stats.current_drift_micro).toBe("4026726");
+    expect(r.chains[1]!.stats.current_drift_micro).toBe("(malformed)");
+    expect(judgeTreasuryChain(r.chains[1]!, NOW).detail).toContain(
+      "current_drift_micro=(malformed)",
+    );
+  });
+
+  it("motebit doctor's check never echoes a forged drift or chain id", () => {
+    const r = readTreasuryOverview(forged);
+    if (!r.ok) throw new Error(r.problem);
+    const check = treasuryDoctorCheck(r.chains, NOW);
+    const printed = `${check.name}: ${check.detail}\n${check.remedy ?? ""}`;
+    expect(check.ok).toBe(false);
+    expect(printed).toContain("drift on (malformed)");
+    expect(printed).toContain("current_drift_micro=(malformed)");
+    expect(printed).not.toContain("verdict=");
+    expect(printed).not.toContain("pwn");
+    expect(noControlBytes(printed)).toBe(true);
+  });
+
+  it("motebit doctor's passing detail lists a forged chain id as (malformed)", () => {
+    const healthy = {
+      ...forged,
+      chains: [forged.chains[0]!, { ...forged.chains[1]!, loop_enabled: false }],
+    };
+    const r = readTreasuryOverview(healthy);
+    if (!r.ok) throw new Error(r.problem);
+    const check = treasuryDoctorCheck(r.chains, NOW);
+    expect(check.detail).toBe("healthy (eip155:8453: healthy; (malformed): loop_disabled)");
+  });
+
   it("motebit doctor's check passes a healthy relay and lists each chain", () => {
     const healthy = {
       ...RELAY_ANSWER,

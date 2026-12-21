@@ -16,13 +16,34 @@
  * this reader is tested against to the relay route's source.
  */
 
+import { sanitizeRelayText } from "@motebit/sync-engine";
+
 /** 2× the loop's default 15-minute cadence: one missed tick is not stale. */
 export const TREASURY_STALE_THRESHOLD_MS = 30 * 60_000;
+
+/** What a relay value that fails its strict format prints as. */
+export const MALFORMED = "(malformed)";
+
+/** A micro-unit amount as the relay serializes it: an optionally negative integer. */
+const MICRO_AMOUNT = /^-?\d+$/;
+
+/**
+ * A relay-supplied token (chain id, address) as one printable token: escape
+ * codes stripped (`sanitizeRelayText`), and a value holding whitespace, `=`
+ * or a quote refused as `(malformed)`, so relay text can never forge a
+ * `key=value` of its own on a smoke or doctor line. Empty reads `(none)`.
+ */
+export function printableRelayToken(text: string): string {
+  const clean = sanitizeRelayText(text);
+  if (clean === "") return "(none)";
+  return /[\s="']/.test(clean) ? MALFORMED : clean;
+}
 
 export interface TreasuryChainStats {
   total_runs: number;
   inconsistent_runs_24h: number;
   last_run_at: number | null;
+  /** The relay's integer string, or `MALFORMED` when it sent anything else. */
   current_drift_micro: string | null;
   current_consistent: boolean | null;
 }
@@ -67,8 +88,15 @@ export function readTreasuryOverview(body: unknown): TreasuryOverviewRead {
         total_runs: s.total_runs,
         inconsistent_runs_24h: isNum(s.inconsistent_runs_24h) ? s.inconsistent_runs_24h : 0,
         last_run_at: s.last_run_at,
+        // Printed into the verdict detail: only an integer string is
+        // relay data; anything else is never echoed (review: a relay
+        // string could forge a `verdict=` line or carry escape codes).
         current_drift_micro:
-          typeof s.current_drift_micro === "string" ? s.current_drift_micro : null,
+          s.current_drift_micro === null || s.current_drift_micro === undefined
+            ? null
+            : typeof s.current_drift_micro === "string" && MICRO_AMOUNT.test(s.current_drift_micro)
+              ? s.current_drift_micro
+              : MALFORMED,
         current_consistent: s.current_consistent,
       },
     });

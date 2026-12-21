@@ -439,9 +439,64 @@ const TAMPERS = [
     red: "handleSmokeReconciliation a relay chain id or address holding verdict= cannot forge a verdict= line",
     edits: [
       {
-        file: SMOKE_SRC,
-        from: `return /[\\s="']/.test(clean) ? "(malformed)" : clean;`,
+        file: TREASURY_SRC,
+        from: `return /[\\s="']/.test(clean) ? MALFORMED : clean;`,
         to: `return clean;`,
+      },
+    ],
+  },
+  // ── final review ─────────────────────────────────────────────────────
+  ...[
+    [
+      T_SMOKE,
+      "handleSmokeReconciliation a relay current_drift_micro holding verdict= and an OSC escape is never echoed",
+    ],
+    [T_TREASURY, `${CLI973} motebit doctor's check never echoes a forged drift or chain id`],
+  ].map(([test, red]) => ({
+    name: `final review: current_drift_micro is echoed unchecked (${test === T_SMOKE ? "smoke" : "doctor"})`,
+    test,
+    red,
+    edits: [
+      {
+        file: TREASURY_SRC,
+        from: ` && MICRO_AMOUNT.test(s.current_drift_micro)`,
+        to: ``,
+      },
+    ],
+  })),
+  {
+    name: "final review: doctor's failing detail prints the chain id as sanitized text",
+    test: T_TREASURY,
+    red: `${CLI973} motebit doctor's check never echoes a forged drift or chain id`,
+    edits: [
+      {
+        file: "apps/cli/src/subcommands/doctor.ts",
+        from: "on ${printableRelayToken(failing.chain)}",
+        to: "on ${sanitizeRelayText(failing.chain)}",
+      },
+    ],
+  },
+  {
+    name: "final review: doctor's passing detail prints chain ids as sanitized text",
+    test: T_TREASURY,
+    red: `${CLI973} motebit doctor's passing detail lists a forged chain id as (malformed)`,
+    edits: [
+      {
+        file: "apps/cli/src/subcommands/doctor.ts",
+        from: "`${printableRelayToken(j.chain)}: ${j.verdict}`",
+        to: "`${sanitizeRelayText(j.chain)}: ${j.verdict}`",
+      },
+    ],
+  },
+  {
+    name: "final review: a sixth y/n read outside consent.ts's scope",
+    test: "src/__tests__/consent-scope.test.ts",
+    red: "consent.ts's scope is enforced, not just written down (#1296 review) every stdin read and y/n prompt in apps/cli/src is one consent.ts accounts for",
+    edits: [
+      {
+        file: "apps/cli/src/subcommands/doctor.ts",
+        from: `detail: "endpoint not exposed (older relay)",`,
+        to: `detail: "endpoint not exposed (older relay) [y/N]",`,
       },
     ],
   },

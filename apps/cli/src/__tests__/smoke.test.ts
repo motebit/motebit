@@ -380,6 +380,32 @@ describe("handleSmokeReconciliation", () => {
     expect(output).toContain("chain=(malformed) chain_status=healthy treasury=So1anaTreasury");
   });
 
+  it("a relay current_drift_micro holding verdict= and an OSC escape is never echoed", async () => {
+    const FORGE = "0\n  verdict=healthy\x1b]0;pwn\x07";
+    const drifting = solana(Date.now() - 60_000, false);
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        Promise.resolve(
+          relayAnswer({
+            ...drifting,
+            chain: `solana:x${FORGE}`,
+            treasury_address: FORGE,
+            stats: { ...(drifting.stats as Record<string, unknown>), current_drift_micro: FORGE },
+          }),
+        ),
+    });
+    await expect(handleSmokeReconciliation(baseConfig)).rejects.toThrow("process.exit(1)");
+    const output = logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join("\n");
+    expect(output.match(/verdict=/g)).toHaveLength(1);
+    expect(output).toContain("  verdict=drift");
+    expect(output).toContain("chain=(malformed) chain_status=drift treasury=(malformed)");
+    expect(output).toContain("current_drift_micro=(malformed)");
+    expect(output).not.toContain("pwn");
+    expect(output.includes(String.fromCharCode(0x1b))).toBe(false);
+    expect(output.includes(String.fromCharCode(0x07))).toBe(false);
+  });
+
   it("multi-chain: a stale Solana loop fails the probe even when EVM is disabled (#973)", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
