@@ -109,8 +109,10 @@ vi.mock(
 );
 
 // Cell 23's discovery error: while `on`, federated discovery REJECTS (the
-// whole call, not one peer). Off, the router is untouched.
-const discoveryFault = vi.hoisted(() => ({ on: false }));
+// whole call, not one peer). `failNext` rejects only the next N calls (the
+// PR 2 residual: discovery fails at admission, then Phase 1 discovers).
+// Off, the router is untouched.
+const discoveryFault = vi.hoisted(() => ({ on: false, failNext: 0 }));
 vi.mock("../task-routing.js", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../task-routing.js")>();
   return {
@@ -121,6 +123,10 @@ vi.mock("../task-routing.js", async (importOriginal) => {
         get(target, prop, receiver) {
           if (prop === "fetchFederatedCandidates" && discoveryFault.on) {
             return () => Promise.reject(new Error("federated discovery unavailable (CP1 fault)"));
+          }
+          if (prop === "fetchFederatedCandidates" && discoveryFault.failNext > 0) {
+            discoveryFault.failNext--;
+            return () => Promise.reject(new Error("federated discovery unavailable (one-shot)"));
           }
           return Reflect.get(target, prop, receiver) as unknown;
         },
@@ -135,6 +141,7 @@ const logLines: string[] = [];
 beforeEach(() => {
   facilitator.reset();
   discoveryFault.on = false;
+  discoveryFault.failNext = 0;
   logLines.length = 0;
   for (const stream of [process.stdout, process.stderr]) {
     const write = stream.write.bind(stream);
@@ -878,21 +885,10 @@ describe("#923 PR 3a: refusals before admission", () => {
     expect(queuedByPrompt(relayA, prompt)).toBe(0);
   });
 
-  it("[cell 42 (b)][3a] a PINNED non-P2P remote with null pricing forwards as main does, with no forward error swallowed", async () => {
-    const { relayA, relayB } = await peeredPair();
-    const delegator = await newAgent(relayA);
-    const x = await newAgent(relayB);
-    await list(relayB, x, { endpoint: "http://127.0.0.1:1/mcp", noListing: true });
-    const xSock = fakeSocket(relayB, x.motebitId);
-    const s = await submit(relayA, x.motebitId, delegator.motebitId);
-    expect(s.status, JSON.stringify(s.body)).toBe(201);
-    const taskId = s.body.task_id as string;
-    expect(await waitFor(() => taskRequestsIn(xSock.frames).includes(taskId))).toBe(true);
-    // logger.warn goes to stdout: `logLines` captures both streams.
-    expect(
-      logLines.filter((l) => l.includes(taskId) && /"task\.forward_(failed|rejected)"/.test(l)),
-    ).toEqual([]);
-  });
+  // Cell 42 (b) ("a PINNED non-P2P remote with null pricing forwards as main
+  // does") was RETIRED by #923 PR 2 (design rev 7.2.4 §5): under Q1 a pinned
+  // remote with unknown pricing is refused 402 before admission. Cell 14b
+  // replaces it; 3a tamper M64 (b) retired with it.
 });
 
 describe("#923 PR 3a/3b: unknown id and label planner", () => {
@@ -1217,37 +1213,424 @@ describe("#923 PR 0: the relay accepts the client bodies PR 0 sends", () => {
 // PR 2 — pinned remote; PR 4 — inbound forward
 // ===========================================================================
 
-describe("#923 PR 2: a pinned remote is priced before admission", () => {
-  knownDefect(
-    "[cell 14][2] pinned remote, priced: 402 before admission (not after COMMIT)",
-    async (verdict) => {
-      const { relayA, relayB } = await peeredPair();
-      const delegator = await newAgent(relayA);
-      const x = await newAgent(relayB);
-      await list(relayB, x, { unitCost: 0.5, endpoint: "http://127.0.0.1:1/mcp" });
-      const s = await submit(relayA, x.motebitId, delegator.motebitId);
-      await verdict(() => {
-        expect(s.status).toBe(402);
-        expect(queuedByPrompt(relayA, s.prompt), "nothing admitted").toBe(0);
-      });
-    },
-  );
+// The PR 2 harness: an origin relay A and an executor relay B, peered; a
+// remote worker X on B; every relay-to-relay URL A fetches recorded.
+const PR2 = "#923 PR 2";
+const urlOfInput = (input: string | URL | Request): string =>
+  typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 
-  knownDefect(
-    "[cell 14][2] pinned remote, unknown pricing (no listing at the peer): 402 before admission",
-    async (verdict) => {
-      const { relayA, relayB } = await peeredPair();
-      const delegator = await newAgent(relayA);
-      const x = await newAgent(relayB);
-      await list(relayB, x, { endpoint: "http://127.0.0.1:1/mcp", noListing: true });
-      fakeSocket(relayB, x.motebitId);
-      const s = await submit(relayA, x.motebitId, delegator.motebitId);
-      await verdict(() => {
-        expect(s.status).toBe(402);
-        expect(queuedByPrompt(relayA, s.prompt)).toBe(0);
-      });
-    },
-  );
+interface RemoteOpts extends ListOpts {
+  /** Give X an identity-bound settlement address (default true). */
+  bound?: boolean;
+  /** Edit a discover response, given how many discover calls preceded it (0-based). */
+  discover?: (agents: Array<Record<string, unknown>>, call: number, xId: string) => unknown[];
+}
+
+async function pinnedRemoteMarket(opts: RemoteOpts = {}) {
+  let xId = "";
+  let discoverCalls = 0;
+  const { relayA, relayB } = await peeredPair((url, json) => {
+    if (!url.includes("/federation/v1/discover")) return json;
+    const call = discoverCalls++;
+    if (opts.discover == null) return json;
+    return {
+      ...json,
+      agents: opts.discover(json.agents as Array<Record<string, unknown>>, call, xId),
+    };
+  });
+  const urls: string[] = [];
+  const routed = globalThis.fetch;
+  vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
+    urls.push(urlOfInput(input));
+    return routed(input, init);
+  });
+  const delegator = await newAgent(relayA);
+  const x = await newAgent(relayB);
+  xId = x.motebitId;
+  const { bound = true, discover: _d, ...listOpts } = opts;
+  await list(relayB, x, {
+    unitCost: 0.5,
+    endpoint: "http://127.0.0.1:1/mcp",
+    ...(bound ? { settlementAddress: deriveSolanaAddress(x.kp.publicKey) } : {}),
+    ...listOpts,
+  });
+  const xSock = fakeSocket(relayB, x.motebitId, listOpts.caps ?? [CAP]);
+  return {
+    relayA,
+    relayB,
+    delegator,
+    x,
+    xSock,
+    discoverCalls: () => discoverCalls,
+    forwards: () => urls.filter((u) => u.includes("/federation/v1/task/forward")),
+  };
+}
+
+/** POST a fixed body under a fixed Idempotency-Key (the master token). */
+async function submitKeyed(
+  relay: SyncRelay,
+  pathAgentId: string,
+  body: Record<string, unknown>,
+  key: string,
+): Promise<Submitted> {
+  const res = await relay.app.request(`/agent/${pathAgentId}/task`, {
+    method: "POST",
+    headers: { ...JSON_AUTH, "Idempotency-Key": key },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    parsed = { raw: text };
+  }
+  return { status: res.status, body: parsed, prompt: body.prompt as string };
+}
+
+const keyHeld = (relay: SyncRelay, key: string): boolean =>
+  relay.moteDb.db
+    .prepare("SELECT 1 FROM relay_idempotency_keys WHERE idempotency_key = ?")
+    .get(key) !== undefined;
+
+/** A shape-P submission: an identity submitter on X's path (pinned to X). */
+const shapeP = (
+  delegatorId: string | undefined,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  prompt: `pr2 ${crypto.randomUUID()}`,
+  ...(delegatorId != null ? { submitted_by: delegatorId } : {}),
+  required_capabilities: [CAP],
+  ...extra,
+});
+
+/** A refusal BEFORE admission: 402, the stable code, zero tasks, the key freed, no token. */
+function refusedBeforeAdmission(relay: SyncRelay, s: Submitted, key: string): void {
+  expect(s.status, JSON.stringify(s.body)).toBe(402);
+  expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+  expect(queuedByPrompt(relay, s.prompt), "zero tasks for the key").toBe(0);
+  expect(keyHeld(relay, key), "the key is freed").toBe(false);
+  expect(s.body.dispatch_token, "no dispatch token").toBeUndefined();
+}
+
+/** The residual (after COMMIT by design): 402, a queued task, no forward, no token. */
+function refusedAfterAdmission(relay: SyncRelay, s: Submitted, forwards: () => string[]): void {
+  expect(s.status, JSON.stringify(s.body)).toBe(402);
+  expect(s.body.code).toBe("TASK_P2P_PROOF_REQUIRED");
+  expect(queuedByPrompt(relay, s.prompt), "the residual's task stays queued").toBe(1);
+  expect(forwards(), "nothing reached the peer's forward endpoint").toEqual([]);
+  expect(s.body.dispatch_token, "no dispatch token").toBeUndefined();
+}
+
+const messageOf = (s: Submitted): string => (typeof s.body.error === "string" ? s.body.error : "");
+const SECOND = "and it cannot be hired P2P from this request";
+/** Drop X from every discover response. */
+const withoutX = (agents: Array<Record<string, unknown>>, _call: number, xId: string) =>
+  agents.filter((a) => a.motebit_id !== xId);
+
+describe(`${PR2}: a pinned remote is priced before admission`, () => {
+  it("[cell 14][2] pinned remote, priced: 402 before admission (not after COMMIT)", async () => {
+    const m = await pinnedRemoteMarket();
+    const key = crypto.randomUUID();
+    const s = await submitKeyed(m.relayA, m.x.motebitId, shapeP(m.delegator.motebitId), key);
+    await verdict(() => {
+      refusedBeforeAdmission(m.relayA, s, key);
+      expect(m.forwards()).toEqual([]);
+    });
+  });
+
+  it("[cell 14][2] pinned remote, unknown pricing (no listing at the peer): 402 before admission", async () => {
+    const m = await pinnedRemoteMarket({ noListing: true });
+    const key = crypto.randomUUID();
+    const s = await submitKeyed(m.relayA, m.x.motebitId, shapeP(m.delegator.motebitId), key);
+    await verdict(() => refusedBeforeAdmission(m.relayA, s, key));
+  });
+
+  it("[cell 14c][2] free pinned remote: 201 and forwarded to it", async () => {
+    const m = await pinnedRemoteMarket({ unitCost: 0 });
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId),
+      crypto.randomUUID(),
+    );
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    const taskId = s.body.task_id as string;
+    expect(await waitFor(() => taskRequestsIn(m.xSock.frames).includes(taskId))).toBe(true);
+  });
+
+  it("[cell 14d][2] not discoverable: 201, as in 1.6", async () => {
+    const m = await pinnedRemoteMarket({ discover: withoutX });
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId),
+      crypto.randomUUID(),
+    );
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+  });
+
+  it("[cell 14e][2] discovery throws: 201, as in 1.6 (Q3)", async () => {
+    const m = await pinnedRemoteMarket();
+    discoveryFault.on = true;
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId),
+      crypto.randomUUID(),
+    );
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+  });
+
+  it("[cell 14f][2] multi-capability ceiling: X prices CAP only, the task requires CAP2 (advertised, unpriced): 402", async () => {
+    const m = await pinnedRemoteMarket({
+      caps: [CAP, CAP2],
+      pricing: [{ capability: CAP, unit_cost: 0.5 }],
+    });
+    const key = crypto.randomUUID();
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId, { required_capabilities: [CAP2] }),
+      key,
+    );
+    refusedBeforeAdmission(m.relayA, s, key);
+  });
+
+  it("[cell 14g][2] a refusal mints no token, records no route, and frees the key: the same key is processed fresh", async () => {
+    const m = await pinnedRemoteMarket();
+    const key = crypto.randomUUID();
+    const body = shapeP(m.delegator.motebitId);
+    const first = await submitKeyed(m.relayA, m.x.motebitId, body, key);
+    refusedBeforeAdmission(m.relayA, first, key);
+    const routesToX = m.relayA.moteDb.db
+      .prepare("SELECT COUNT(*) AS n FROM relay_task_routes WHERE executor_id = ?")
+      .get(m.x.motebitId) as { n: number };
+    expect(routesToX.n, "no route record").toBe(0);
+    // X becomes free; the same key and body are evaluated afresh, never replayed.
+    await list(m.relayB, m.x, {
+      unitCost: 0,
+      endpoint: "http://127.0.0.1:1/mcp",
+      settlementAddress: deriveSolanaAddress(m.x.kp.publicKey),
+    });
+    const second = await submitKeyed(m.relayA, m.x.motebitId, body, key);
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    const taskId = second.body.task_id as string;
+    expect(await waitFor(() => taskRequestsIn(m.xSock.frames).includes(taskId))).toBe(true);
+  });
+
+  it("[cell 14h][2] peer pricing changes between submit and Phase 1: the forward follows the admission reading, with one discovery call", async () => {
+    // Free at the first discover call; priced at any later one.
+    const m = await pinnedRemoteMarket({
+      unitCost: 0,
+      discover: (agents, call, xId) =>
+        call === 0
+          ? agents
+          : agents.map((a) =>
+              a.motebit_id !== xId
+                ? a
+                : {
+                    ...a,
+                    pricing: [{ capability: CAP, unit_cost: 0.5, currency: "USD", per: "task" }],
+                  },
+            ),
+    });
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId),
+      crypto.randomUUID(),
+    );
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+    const taskId = s.body.task_id as string;
+    expect(await waitFor(() => taskRequestsIn(m.xSock.frames).includes(taskId))).toBe(true);
+    expect(m.discoverCalls(), "no second discovery").toBe(1);
+  });
+
+  it("[cell 14i][2] the unknown-pricing message does not name payment_proof as the remedy", async () => {
+    const m = await pinnedRemoteMarket({ noListing: true });
+    const key = crypto.randomUUID();
+    const s = await submitKeyed(m.relayA, m.x.motebitId, shapeP(m.delegator.motebitId), key);
+    refusedBeforeAdmission(m.relayA, s, key);
+    expect(messageOf(s)).toContain(SECOND);
+    expect(messageOf(s)).toContain("its relay reports no usable price");
+    expect(messageOf(s)).not.toContain("payment_proof");
+  });
+
+  it("[cell 14j][2] the residual: discovery fails at admission, then Phase 1 sees a priced X: 402, no forward, no token", async () => {
+    const m = await pinnedRemoteMarket();
+    discoveryFault.failNext = 1;
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId),
+      crypto.randomUUID(),
+    );
+    refusedAfterAdmission(m.relayA, s, m.forwards);
+  });
+
+  it("[cell 14k][2] shape P with a stray payment_proof (no target_agent): 402 before admission", async () => {
+    const m = await pinnedRemoteMarket();
+    const key = crypto.randomUUID();
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId, {
+        payment_proof: { tx_hash: fakeSolanaTxHash(), chain: "solana" },
+      }),
+      key,
+    );
+    refusedBeforeAdmission(m.relayA, s, key);
+  });
+
+  it("[cell 14l][2] X priced and named in exclude_agents: 402 before admission, no token", async () => {
+    const m = await pinnedRemoteMarket();
+    const key = crypto.randomUUID();
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId, { exclude_agents: [m.x.motebitId] }),
+      key,
+    );
+    refusedBeforeAdmission(m.relayA, s, key);
+  });
+
+  it("[cell 14m][2] X priced, an operator self-pin (submitted_by = target_agent = X): 402 before admission", async () => {
+    const m = await pinnedRemoteMarket();
+    const key = crypto.randomUUID();
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.x.motebitId, { target_agent: m.x.motebitId }),
+      key,
+    );
+    refusedBeforeAdmission(m.relayA, s, key);
+  });
+
+  it("[cell 14n][2] the ceiling case's message does not name payment_proof", async () => {
+    const m = await pinnedRemoteMarket({
+      caps: [CAP, CAP2],
+      pricing: [{ capability: CAP, unit_cost: 0.5 }],
+    });
+    const key = crypto.randomUUID();
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId, { required_capabilities: [CAP2] }),
+      key,
+    );
+    refusedBeforeAdmission(m.relayA, s, key);
+    expect(messageOf(s)).toContain(SECOND);
+    expect(messageOf(s)).not.toContain("payment_proof");
+  });
+
+  it("[cell 14o][2] the residual with X in exclude_agents: discovery fails at admission, Phase 1 sees a priced X: 402, no forward, no token", async () => {
+    const m = await pinnedRemoteMarket();
+    discoveryFault.failNext = 1;
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId, { exclude_agents: [m.x.motebitId] }),
+      crypto.randomUUID(),
+    );
+    refusedAfterAdmission(m.relayA, s, m.forwards);
+  });
+
+  it("[cell 14p][2] the residual with null pricing and X in exclude_agents: 402, no forward, no token, the second message", async () => {
+    const m = await pinnedRemoteMarket({ noListing: true });
+    discoveryFault.failNext = 1;
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId, { exclude_agents: [m.x.motebitId] }),
+      crypto.randomUUID(),
+    );
+    refusedAfterAdmission(m.relayA, s, m.forwards);
+    expect(messageOf(s)).toContain(SECOND);
+    expect(messageOf(s)).not.toContain("payment_proof");
+  });
+
+  it("[cell 14r][2] the residual with X absent at admission and in Phase 1: 201, as on main (Q3)", async () => {
+    const m = await pinnedRemoteMarket({ discover: withoutX });
+    discoveryFault.failNext = 1;
+    const s = await submitKeyed(
+      m.relayA,
+      m.x.motebitId,
+      shapeP(m.delegator.motebitId),
+      crypto.randomUUID(),
+    );
+    expect(s.status, JSON.stringify(s.body)).toBe(201);
+  });
+});
+
+describe(`${PR2}: the refusal message names P2P only when no visible refusal applies [cell 14q]`, () => {
+  /** Submit a priced-X refusal and return its message (refused before admission). */
+  async function refusalMessage(
+    opts: RemoteOpts,
+    body: (m: Awaited<ReturnType<typeof pinnedRemoteMarket>>) => Record<string, unknown>,
+    caps?: string[],
+  ): Promise<string> {
+    const m = await pinnedRemoteMarket(opts);
+    const key = crypto.randomUUID();
+    const b = body(m);
+    if (caps != null) b.required_capabilities = caps;
+    const s = await submitKeyed(m.relayA, m.x.motebitId, b, key);
+    refusedBeforeAdmission(m.relayA, s, key);
+    return messageOf(s);
+  }
+
+  it("first message: a positive first entry, a settlement address and key, an identity submitter", async () => {
+    const msg = await refusalMessage({}, (m) => shapeP(m.delegator.motebitId));
+    expect(msg).not.toContain(SECOND);
+    expect(msg).toContain("goes P2P");
+    expect(msg).toContain("payment_proof");
+  });
+
+  it("second message: a zero first entry (no usable price)", async () => {
+    const msg = await refusalMessage(
+      {
+        caps: [CAP, CAP2],
+        pricing: [
+          { capability: CAP, unit_cost: 0 },
+          { capability: CAP2, unit_cost: 0.5 },
+        ],
+      },
+      (m) => shapeP(m.delegator.motebitId),
+      [CAP, CAP2],
+    );
+    expect(msg).toContain(`${SECOND}: its relay reports no usable price`);
+    expect(msg).not.toContain("payment_proof");
+  });
+
+  it("second message: no settlement address on file", async () => {
+    const msg = await refusalMessage({ bound: false }, (m) => shapeP(m.delegator.motebitId));
+    expect(msg).toContain(`${SECOND}: it has no settlement address or key on file`);
+    expect(msg).not.toContain("payment_proof");
+  });
+
+  it("second message: X is the submitter (14m)", async () => {
+    const msg = await refusalMessage({}, (m) =>
+      shapeP(m.x.motebitId, { target_agent: m.x.motebitId }),
+    );
+    expect(msg).toContain(`${SECOND}: it is the submitter`);
+    expect(msg).not.toContain("payment_proof");
+  });
+
+  it("second message: X is excluded by the request (14l)", async () => {
+    const msg = await refusalMessage({}, (m) =>
+      shapeP(m.delegator.motebitId, { exclude_agents: [m.x.motebitId] }),
+    );
+    expect(msg).toContain(`${SECOND}: it is excluded by this request`);
+    expect(msg).not.toContain("payment_proof");
+  });
+
+  it("second message: a label submitter", async () => {
+    const msg = await refusalMessage({}, (m) =>
+      shapeP(`label-${crypto.randomUUID()}`, { target_agent: m.x.motebitId }),
+    );
+    expect(msg).toContain(`${SECOND}: the submitter is not an identity`);
+    expect(msg).not.toContain("payment_proof");
+  });
 });
 
 describe("#923 PR 4: an inbound proofless forward to a priced local worker", () => {

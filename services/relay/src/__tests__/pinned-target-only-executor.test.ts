@@ -806,7 +806,11 @@ describe("legitimate flows are unchanged", () => {
     expect(routesOf(relay, taskId)).not.toContain(decoy.motebitId);
   });
 
-  it("a pinned target on a peer relay is forwarded to — and only it", async () => {
+  // Since #923 PR 2 a pinned remote discovered at admission is not
+  // discovered again, so a decoy reaches Phase 1's ranking only on the
+  // RESIDUAL path: the target is not discoverable at admission, and Phase 1's
+  // own discovery returns both the (free) target and the trusted decoy.
+  it("a pinned target on a peer relay is forwarded to — and only it (the residual path: undiscoverable at admission)", async () => {
     const relayA = await newRelay({
       enableDeviceAuth: false,
       federation: { endpointUrl: "http://relay-a.test:3000", displayName: "A" },
@@ -831,12 +835,29 @@ describe("legitimate flows are unchanged", () => {
     trust(relayA, [delegator.motebitId], decoy.motebitId);
     const targetSock = fakeSocket(relayB, target.motebitId);
     const decoySock = fakeSocket(relayB, decoy.motebitId);
+    // The admission-time discovery (the first discover call) does not list the
+    // target; every later one (Phase 1's) lists it beside the decoy.
+    const routed = globalThis.fetch;
+    let discovers = 0;
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const res = await routed(input, init);
+      if (!url.includes("/federation/v1/discover") || discovers++ > 0 || !res.ok) return res;
+      const json = (await res.json()) as { agents: Array<{ motebit_id: string }> };
+      json.agents = json.agents.filter((a) => a.motebit_id !== target.motebitId);
+      return new Response(JSON.stringify(json), {
+        status: res.status,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
 
     const { status, body } = await submitPinned(relayA, delegator.motebitId, target.motebitId);
     expect(status).toBe(201);
     const taskId = body.task_id as string;
     expect(await waitFor(() => taskRequestsIn(targetSock.frames).includes(taskId))).toBe(true);
     expect(taskRequestsIn(decoySock.frames)).not.toContain(taskId);
+    expect(discovers, "the admission-time and Phase 1 discoveries").toBe(2);
   });
 
   it("an unpinned task still uses capability routing", async () => {

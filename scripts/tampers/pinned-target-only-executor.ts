@@ -77,6 +77,8 @@ const TAMPERS: Tamper[] = [
     filter: "WebSocket decoy",
   },
   {
+    // Since #923 PR 2 its cell runs on the residual path (the target is not
+    // discoverable at admission), where Phase 1 still discovers the decoy.
     name: "scored selection (Phase 1), federated: a peer relay's decoy",
     edits: [
       {
@@ -232,8 +234,9 @@ const TAMPERS: Tamper[] = [
     edits: [
       {
         file: "services/relay/src/tasks.ts",
-        find: "        const pinHostedHere = pin != null && keysHeldBy(moteDb.db, pin).size > 0;",
-        replace: "        const pinHostedHere = false;",
+        // Re-anchored by #923 PR 2: the line moved above admission (4-space indent).
+        find: "    const pinHostedHere = pin != null && keysHeldBy(moteDb.db, pin).size > 0;",
+        replace: "    const pinHostedHere = false;",
       },
     ],
     test: ROUTES,

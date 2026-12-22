@@ -28,8 +28,9 @@
  *     2026-12-19, superseding Q14): (i) the check inverted, (ii) the
  *     no-active-peers branch admits, a suspended peer counted as active.
  *     Red: cells 9, 33, 34 and the active-peer pins.
- *   - the two readers of a peer's `pricing` (tasks.ts): M64 (a) / (b) the
- *     optional chaining dropped. Red: cell 42 (a), (b).
+ *   - the federated P2P reader of a peer's `pricing` (tasks.ts): M64 (a)
+ *     the optional chaining dropped. Red: cell 42 (a). (M64 (b) retired by
+ *     #923 PR 2 with cell 42 (b).)
  *   - `getListingUnitCost` (tasks.ts): M62 throws on a malformed listing.
  *     Red: cell 43 (the regression lock that orders PR 5 before PR 6).
  *   - the boot alarm (index.ts) and the drain gate
@@ -83,7 +84,6 @@ const CELL = {
   c34: `${REFUSE} [cell 34][3a, 3b] exemption (3a): a self-lister with only priced others is admitted at 0 and runs on itself`,
   c42: `${REFUSE} [cell 42][3a] federated unknown pricing (null, and no pricing key) is not free: never forwarded; with an active peer the request is admitted at 0, holding nothing (founder decision 2026-12-19 supersedes Q14)`,
   c42a: `${REFUSE} [cell 42 (a)][3a] a federated P2P submission to a remote with null pricing: 400 before admission, never a 500`,
-  c42b: `${REFUSE} [cell 42 (b)][3a] a PINNED non-P2P remote with null pricing forwards as main does, with no forward error swallowed`,
   c28: `${LABEL} [cell 28][3a, 3b] an unknown-id submitter counts as a label (3a): a routing request, never pinned; with only priced C, 402 and C never runs it`,
   c43: `${FALLBACK} [cell 43][lock from PR 1; guards PR 6] settleSubAnswer on a malformed listing: settles the parent, throws nothing, locks nothing, moves no money`,
 };
@@ -399,7 +399,7 @@ const TAMPERS: TamperEntry[] = [
     },
   ]),
 
-  // ── The two readers of a peer's pricing ─────────────────────────────────
+  // ── The federated P2P reader of a peer's pricing ────────────────────────
   cell("M64 (a): the federated P2P budget reads pricing unguarded (3721)", CELL.c42a, [
     {
       file: TASKS,
@@ -407,13 +407,11 @@ const TAMPERS: TamperEntry[] = [
       to: "      const fedPrice = fc.profile.listing?.pricing!.find((p) =>\n",
     },
   ]),
-  cell("M64 (b): the forward-time price check reads pricing unguarded (4812)", CELL.c42b, [
-    {
-      file: TASKS,
-      from: "                const fedPrice = fedProfile?.listing?.pricing?.find((p) =>\n",
-      to: "                const fedPrice = fedProfile?.listing?.pricing!.find((p) =>\n",
-    },
-  ]),
+  // M64 (b) (the forward-time reader, 4812) was RETIRED by #923 PR 2 with
+  // cell 42 (b): that reader now goes through `peerFreeFor`, which checks for
+  // null itself, so `?.` → `!` is erased by TypeScript and meaningless. The
+  // null-pricing guard is pinned by PR 2's M36 (cell 14b) and M78 (cell 14p),
+  // scripts/tampers/executor-priced-worker-2.ts.
 
   // ── M62: the lock that orders PR 5 before PR 6 ──────────────────────────
   cell("M62: getListingUnitCost throws on a malformed listing", CELL.c43, [
