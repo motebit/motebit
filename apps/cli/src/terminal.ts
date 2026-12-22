@@ -23,6 +23,8 @@
  * writeOutput() so output and input never collide (#456).
  */
 
+import { NON_INTERACTIVE_CONSENT_LINE } from "./consent.js";
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -44,6 +46,35 @@ export interface TerminalIO {
   write(s: string): void;
   columns(): number;
   isTTY: boolean;
+}
+
+/**
+ * Why a `readInput` promise rejected: input ended (stdin closed, #1296).
+ * The REPL treats it as the user leaving, the same as `/quit`.
+ */
+export class InputClosedError extends Error {
+  constructor() {
+    super("input closed");
+    this.name = "InputClosedError";
+  }
+}
+
+export interface TerminalRendererOptions {
+  /**
+   * Keep keystrokes that arrive while no input is being read and replay them
+   * into the next `readInput` (#1296). True for piped stdin: a script writes
+   * every line at once, and without this every line after the first lands
+   * while the REPL is busy and is dropped. A function so the singleton can
+   * ask stdin lazily. Default: off (a terminal drops them, as before).
+   */
+  typeahead?: boolean | (() => boolean);
+  /**
+   * The person at the keyboard can answer a consent question (#1296 review):
+   * stdin is a terminal. When false, `askConsent` answers no without reading,
+   * so a pipe can never approve anything (as on main, where a pipe could not
+   * submit a line at all). Default: true.
+   */
+  interactive?: boolean | (() => boolean);
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +147,12 @@ export interface TerminalRenderer {
    * without knowing whether the previous writer already left one. */
   writeGap(): void;
   readInput(promptText: string): Promise<string>;
+  /**
+   * Ask a consent (y/n) question. Answers "" (no) without reading when stdin
+   * is not interactive, and never consumes typeahead queued before the
+   * question appeared: only keys typed while it is asked answer it.
+   */
+  askConsent(promptText: string): Promise<string>;
   setStatusRow(row: string | null): void;
   /** Set (or clear with null) the persistent mode row — current-truth
    * chrome (model · provider) painted directly above the input row. */
@@ -123,8 +160,15 @@ export interface TerminalRenderer {
   handleEvent(event: TerminalEvent): void;
   /** Repaint in place — the resize path. Idempotent. */
   repaint(): void;
-  /** Abandon any active input (stdin closed / shutdown). */
+  /** Abandon any active input (shutdown). */
   detach(): void;
+  /**
+   * Input has ended (stdin `end`, #1296). Lines already received are still
+   * delivered — a final line without a trailing newline is submitted, as
+   * readline does — and every read after that rejects with
+   * {@link InputClosedError}.
+   */
+  endOfInput(): void;
   /** Retire the owned region: flush any partial line and the in-flight
    * input row into scrollback, clear the status/mode rows, park the cursor
    * at a fresh line start. After this, plain console writes (exit-path
@@ -133,11 +177,22 @@ export interface TerminalRenderer {
   finalize(): void;
 }
 
-export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
+export function createTerminalRenderer(
+  io: TerminalIO,
+  opts: TerminalRendererOptions = {},
+): TerminalRenderer {
   let inputActive = false;
   let inputState: InputState = { line: "", cursor: 0, prompt: "", promptWidth: 0 };
   let inputResolver: ((line: string) => void) | null = null;
-  let inputRejecter: (() => void) | null = null;
+  let inputRejecter: ((err: Error) => void) | null = null;
+  /** Keystrokes received while no input was active (typeahead mode only). */
+  const pending: TerminalEvent[] = [];
+  /** Input has ended: no further keystrokes will ever arrive. */
+  let inputClosed = false;
+  const typeaheadOn = (): boolean =>
+    typeof opts.typeahead === "function" ? opts.typeahead() : opts.typeahead === true;
+  const interactiveOn = (): boolean =>
+    typeof opts.interactive === "function" ? opts.interactive() : opts.interactive !== false;
 
   /** Partial output line not yet completed by a \n — painted as the region's
    * top row so streamed text and the status/input rows never collide. */
@@ -325,7 +380,10 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
       commit("");
       return;
     }
-    if (!inputActive) return;
+    if (!inputActive) {
+      if (typeaheadOn()) pending.push(event);
+      return;
+    }
     const result = applyEvent(inputState, event);
     if (result === "submit") {
       submit();
@@ -340,8 +398,40 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
     }
   }
 
-  function readInput(promptText: string): Promise<string> {
+  /** Input ended while a read is active: submit a final unterminated
+   * line, else reject the read. */
+  function closeActiveInput(): void {
+    if (!inputActive) return;
+    if (inputState.line !== "") {
+      submit();
+      return;
+    }
+    const reject = inputRejecter;
+    inputResolver = null;
+    inputRejecter = null;
+    inputActive = false;
+    reject?.(new InputClosedError());
+  }
+
+  function endOfInput(): void {
+    inputClosed = true;
+    closeActiveInput();
+  }
+
+  function askConsent(promptText: string): Promise<string> {
+    if (!interactiveOn()) {
+      writeLine(NON_INTERACTIVE_CONSENT_LINE);
+      return Promise.resolve("");
+    }
+    return readInput(promptText, false);
+  }
+
+  function readInput(promptText: string, replayTypeahead = true): Promise<string> {
     return new Promise((resolve, reject) => {
+      if (inputClosed && (!replayTypeahead || pending.length === 0)) {
+        reject(new InputClosedError());
+        return;
+      }
       // The input row needs its own line — complete any pending partial.
       if (tail !== "") writeOutput("\n");
       inputState = {
@@ -355,9 +445,13 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
       inputRejecter = reject;
       if (!io.isTTY) {
         io.write(promptText);
-        return;
+      } else {
+        commit("");
       }
-      commit("");
+      // Replay typeahead until it submits a line (or runs out) — never into
+      // a consent question.
+      while (replayTypeahead && inputActive && pending.length > 0) handleEvent(pending.shift()!);
+      if (inputClosed) closeActiveInput();
     });
   }
 
@@ -367,7 +461,7 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
       inputResolver = null;
       inputRejecter = null;
       inputActive = false;
-      reject();
+      reject(new InputClosedError());
     }
   }
 
@@ -394,12 +488,14 @@ export function createTerminalRenderer(io: TerminalIO): TerminalRenderer {
     writeOutput,
     writeLine,
     writeGap,
-    readInput,
+    readInput: (promptText: string) => readInput(promptText),
+    askConsent,
     setStatusRow,
     setModeRow,
     handleEvent,
     repaint: () => commit(""),
     detach,
+    endOfInput,
     finalize,
   };
 }
@@ -490,8 +586,24 @@ let lastEscTime = 0;
 let pendingEscTimer: ReturnType<typeof setTimeout> | null = null;
 let pasteBuffer: string | null = null; // non-null = inside paste brackets
 let pasteSplitCarry = ""; // partial PASTE_CLOSE held across chunks
+// Piped input only: a \r ended the previous key, so a following \n is the
+// same Enter. Never set on a terminal, where \n (Ctrl+J) is not Enter.
+let lastWasCR = false;
 
-function parseChunk(buf: Buffer, onBareEscape: () => void): TerminalEvent[] {
+/**
+ * Parse one stdin chunk into key events. Exported for tests (#1296).
+ *
+ * Enter is `\r`. On PIPED stdin only, `\n` is Enter too and `\r\n` is ONE
+ * Enter even when a chunk boundary splits it; on a terminal `\n` (Ctrl+J)
+ * is skipped, exactly as on main.
+ */
+export function parseChunk(
+  buf: Buffer,
+  onBareEscape: () => void,
+  /** Piped (non-TTY) stdin. A terminal's \n (Ctrl+J) stays what it is on
+   * main: a skipped control character, never Enter. */
+  piped = false,
+): TerminalEvent[] {
   const events: TerminalEvent[] = [];
   // Prepend any partial PASTE_CLOSE carried from the previous chunk
   let data = buf.toString("utf-8");
@@ -503,6 +615,8 @@ function parseChunk(buf: Buffer, onBareEscape: () => void): TerminalEvent[] {
 
   while (i < data.length) {
     const ch = data[i]!;
+    const afterCR = lastWasCR;
+    lastWasCR = false;
 
     // --- Paste mode ---
     if (pasteBuffer !== null) {
@@ -613,6 +727,10 @@ function parseChunk(buf: Buffer, onBareEscape: () => void): TerminalEvent[] {
     } else if (code === 0x0d) {
       // Enter (\r in raw mode)
       events.push({ type: "key", key: "return", ctrl: false });
+      lastWasCR = piped;
+    } else if (code === 0x0a && piped) {
+      // Enter (\n from a pipe); the \n of a \r\n pair is the same Enter
+      if (!afterCR) events.push({ type: "key", key: "return", ctrl: false });
     } else if (code === 0x15) {
       // Ctrl+U — clear line
       events.push({ type: "key", key: "u", ctrl: true });
@@ -637,7 +755,11 @@ const stdoutIO: TerminalIO = {
   isTTY: process.stdout.isTTY === true,
 };
 
-const renderer = createTerminalRenderer(stdoutIO);
+// Piped stdin keeps typeahead: a script's lines arrive all at once (#1296).
+const renderer = createTerminalRenderer(stdoutIO, {
+  typeahead: () => process.stdin.isTTY !== true,
+  interactive: () => process.stdin.isTTY === true,
+});
 
 let initialized = false;
 
@@ -653,9 +775,15 @@ function handleBareEscape(): void {
 }
 
 function onStdinData(buf: Buffer): void {
-  for (const event of parseChunk(buf, handleBareEscape)) {
+  for (const event of parseChunk(buf, handleBareEscape, process.stdin.isTTY !== true)) {
     renderer.handleEvent(event);
   }
+}
+
+/** End of input (a pipe's writer closed, Ctrl+D on a cooked stdin): the
+ * pending read rejects with InputClosedError and the REPL exits (#1296). */
+function onStdinEnd(): void {
+  renderer.endOfInput();
 }
 
 let resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -680,6 +808,7 @@ export function initTerminal(): void {
   }
   process.stdin.resume();
   process.stdin.on("data", onStdinData);
+  process.stdin.on("end", onStdinEnd);
   process.stdout.on("resize", onResize);
 
   // Enable bracketed paste
@@ -700,6 +829,7 @@ export function destroyTerminal(): void {
   renderer.finalize();
 
   process.stdin.removeListener("data", onStdinData);
+  process.stdin.removeListener("end", onStdinEnd);
   process.stdout.removeListener("resize", onResize);
 
   if (process.stdin.isTTY) {
@@ -738,11 +868,13 @@ export function readInput(promptText: string): Promise<string> {
 }
 
 /**
- * Ask a question (for approval flow). Same as readInput but with
- * a different prompt. Can be called during streaming.
+ * Ask a consent question (the approval flow). Can be called during
+ * streaming. When stdin is not a terminal it answers "" (no) without
+ * reading, and it never consumes typeahead queued before it was asked: a
+ * pipe can never approve anything.
  */
 export function askQuestion(promptText: string): Promise<string> {
-  return readInput(promptText);
+  return renderer.askConsent(promptText);
 }
 
 /**

@@ -39,6 +39,7 @@ import type { CliConfig } from "../args.js";
 import { loadFullConfig, saveFullConfig, type FullConfig } from "../config.js";
 import { decryptPrivateKey, promptPassphrase } from "../identity.js";
 import { bold, dim, success, warn } from "../colors.js";
+import { consentReadable } from "../consent.js";
 
 /** The config fields the seed-backup posture reads. */
 export interface SeedBackupConfig {
@@ -262,16 +263,20 @@ export async function handleSeed(config: CliConfig): Promise<void> {
     dim(`\n  Recover later with: motebit restore${sovereign ? "" : " path/to/motebit.md"}`),
   );
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const ack = await new Promise<string>((resolve) =>
-    rl.question(
-      `\n  Type ${bold("y")} once it is written down (anything else records nothing): `,
-      (a) => {
-        rl.close();
-        resolve(a);
-      },
-    ),
-  );
+  // A pipe cannot have written the seed down: no acknowledgment is read
+  // from one (consent.ts).
+  const ack = !consentReadable()
+    ? ""
+    : await new Promise<string>((resolve) => {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        rl.question(
+          `\n  Type ${bold("y")} once it is written down (anything else records nothing): `,
+          (a) => {
+            rl.close();
+            resolve(a);
+          },
+        );
+      });
   if (ack.trim().toLowerCase() === "y") {
     // For the identity and key the seed was shown for (`full`, read before
     // the reveal) — refused if either changed meanwhile.

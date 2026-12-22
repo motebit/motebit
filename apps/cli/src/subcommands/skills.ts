@@ -57,6 +57,7 @@ import { decryptPrivateKey, fromHex, resolveUnlockPassphrase } from "../identity
 import { bold, cyan, dim, error as errorColor, success, warn } from "../colors.js";
 import { sanitizeRelayText } from "@motebit/sync-engine";
 import { normalizeRelayUrl, SYNC_OFF_MESSAGE } from "../sync-opt-in.js";
+import { consentReadable } from "../consent.js";
 
 /**
  * Pattern for the registry addressing tuple: `did:key:z…/<name>@<version>`.
@@ -883,6 +884,7 @@ function detectInterpreter(bytes: Uint8Array, scriptName: string): InterpreterCh
 }
 
 async function promptYesNo(question: string): Promise<boolean> {
+  if (!consentReadable()) return false;
   return new Promise((resolveFn) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     rl.question(question, (answer) => {

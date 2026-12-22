@@ -60,6 +60,7 @@ import {
   setModeRow,
   initTerminal,
   destroyTerminal,
+  InputClosedError,
 } from "./terminal.js";
 import { renderModeRow } from "./mode-render.js";
 import { electCliRuntimeHost } from "./runtime-host.js";
@@ -1130,22 +1131,32 @@ async function main(): Promise<void> {
     );
     readInput(promptColor("you>") + " ").then(
       (line) => void handleLine(line),
-      () => {}, // Ignore errors (e.g. stdin closed)
+      // End of input (a pipe's writer closed, #1296) is the user leaving:
+      // the same exit as `/quit`. Without it the REPL sat forever on a
+      // closed stdin, held open by its live handles.
+      (err: unknown) => {
+        if (err instanceof InputClosedError) void exitRepl();
+      },
     );
+  };
+
+  const exitRepl = async (): Promise<void> => {
+    writeOutput("Goodbye!\n");
+    await shutdown();
+    // Mirror the SIGINT path: exit explicitly. Waiting for the event
+    // loop to drain leaves a zombie REPL holding the terminal whenever
+    // any live handle remains (the sovereign rail's RPC connection, an
+    // MCP socket) — observed 2026-07-07: "Goodbye!" printed, process
+    // survived, terminal unusable until a new window.
+    process.exit(0);
   };
 
   const handleLine = async (line: string): Promise<void> => {
     const trimmed = line.trim();
 
     if (isExitInput(trimmed)) {
-      writeOutput("Goodbye!\n");
-      await shutdown();
-      // Mirror the SIGINT path: exit explicitly. Waiting for the event
-      // loop to drain leaves a zombie REPL holding the terminal whenever
-      // any live handle remains (the sovereign rail's RPC connection, an
-      // MCP socket) — observed 2026-07-07: "Goodbye!" printed, process
-      // survived, terminal unusable until a new window.
-      process.exit(0);
+      await exitRepl();
+      return;
     }
 
     if (trimmed === "") {

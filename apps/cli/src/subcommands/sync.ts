@@ -45,6 +45,7 @@ import { loadFullConfig, saveFullConfig, type FullConfig } from "../config.js";
 import { getDbPath } from "../runtime-factory.js";
 import { PUBLIC_RELAY_URL, normalizeRelayUrl } from "../sync-opt-in.js";
 import { requireMotebitId, resolveRelayUrl } from "./_helpers.js";
+import { consentReadable } from "../consent.js";
 
 const USAGE =
   "Usage: motebit sync enable [url] | motebit sync disable | motebit sync status [--json] | motebit sync retire <relay-url> [--force] [--yes] | motebit sync clear-intent [--force] [--yes]";
@@ -374,6 +375,7 @@ export async function statusLines(ctx: {
 }
 
 function askYesNo(question: string): Promise<boolean> {
+  if (!consentReadable()) return Promise.resolve(false);
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   return new Promise((resolve) => {
     rl.question(`${question} [y/N] `, (answer) => {

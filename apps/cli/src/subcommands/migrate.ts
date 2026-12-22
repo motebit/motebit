@@ -20,6 +20,7 @@ import type { CliConfig } from "../args.js";
 import { loadFullConfig } from "../config.js";
 import { fromHex, resolveUnlockPassphrase, decryptPrivateKey } from "../identity.js";
 import { getRelayUrl, getRelayAuthHeaders, requireMotebitId } from "./_helpers.js";
+import { consentReadable } from "../consent.js";
 
 async function loadIdentityPrivateKey(): Promise<Uint8Array | null> {
   const config = loadFullConfig();
@@ -37,6 +38,7 @@ async function loadIdentityPrivateKey(): Promise<Uint8Array | null> {
 }
 
 async function confirmWaiver(motebitId: string, balanceMicro: number): Promise<boolean> {
+  if (!consentReadable()) return false;
   const usd = fromMicro(balanceMicro).toFixed(6);
   process.stdout.write(
     `\n  This will forfeit $${usd} USD (${balanceMicro} micro-units) of ${motebitId}'s balance.\n  Signing a BalanceWaiver is irreversible — the relay retains the funds.\n  Continue? [y/N] `,
