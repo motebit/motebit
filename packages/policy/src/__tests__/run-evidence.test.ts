@@ -2,6 +2,11 @@ import { describe, it, expect } from "vitest";
 import type { RunEvidenceEntry, RunEvidenceSink, ToolResult } from "@motebit/protocol";
 import { PolicyGate } from "../policy-gate.js";
 
+// Key-shaped fixtures are assembled at runtime so no source literal matches a
+// secret scanner's pattern. The assembled values are byte-identical to the
+// former literals; the shape assertions below pin that.
+const AWS_KEY = ["AKIA", "IOSFODNN7EXAMPLE"].join(""); // AKIA + 16, 20 chars
+
 class MemorySink implements RunEvidenceSink {
   entries: RunEvidenceEntry[] = [];
   record(entry: RunEvidenceEntry): void {
@@ -141,6 +146,7 @@ describe("PolicyGate.recordEvidence — the sibling artifact recordResult names"
   });
 
   it("a withholding is RECORDED, and carries nothing that was retrieved", () => {
+    expect(AWS_KEY).toMatch(/^AKIA[0-9A-Z]{16}$/);
     // The guard used to make the evidence vanish, so a refusal and a
     // tool that retrieved nothing both read as "none recorded" — an
     // ambiguous absence, produced by the guard whose justification is
@@ -148,7 +154,7 @@ describe("PolicyGate.recordEvidence — the sibling artifact recordResult names"
     const { gate, sink, ctx, decision } = setup();
     gate.recordEvidence(ctx, decision, "read_url", {
       ok: true,
-      data: "aws_access_key_id = AKIAIOSFODNN7EXAMPLE",
+      data: `aws_access_key_id = ${AWS_KEY}`,
       source_digest: DIGEST,
       source_ref: "https://host/data",
     });
@@ -173,7 +179,8 @@ describe("PolicyGate.recordEvidence — the sibling artifact recordResult names"
     // return by the guard that exists to prevent exactly that.
     const { gate, sink, ctx, decision } = setup();
     const pem =
-      "-----BEGIN RSA PRIVATE KEY-----\n" +
+      ["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].join(" ") +
+      "\n" +
       "MIIEow".repeat(200) +
       "\n-----END RSA PRIVATE KEY-----";
     gate.recordEvidence(ctx, decision, "read_url", {
@@ -215,7 +222,7 @@ describe("PolicyGate.recordEvidence — the sibling artifact recordResult names"
     const { gate, sink, ctx, decision } = setup();
     gate.recordEvidence(ctx, decision, "read_url", {
       ok: true,
-      data: "authorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\naws_access_key_id = AKIAIOSFODNN7EXAMPLE",
+      data: `authorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\naws_access_key_id = ${AWS_KEY}`,
       source_digest: DIGEST,
       source_ref: "https://example.com/secret",
     });
@@ -250,7 +257,7 @@ describe("PolicyGate.recordEvidence — the sibling artifact recordResult names"
       "https://b.s3.amazonaws.com/x?X-Amz-Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe",
       "https://storage.googleapis.com/b/o?X-Goog-Signature=abcdef0123456789abcdef0123",
       "https://a.blob.core.windows.net/c/b?sv=2021&sig=AAAAAAAAAAAAAAAAAAAA",
-      "https://api.example.com/v1/keys/sk_live_AAAAAAAAAAAAAAAAAAAA/data",
+      `https://api.example.com/v1/keys/${["sk", "live", "A".repeat(20)].join("_")}/data`,
       "https://alice:hunter2hunter2@host.example.com/data",
     ]) {
       gate.recordEvidence(ctx, decision, "read_url", {
@@ -302,10 +309,11 @@ describe("PolicyGate.recordEvidence — the sibling artifact recordResult names"
     for (const key of [
       // Built from parts so no literal provider-key-shaped token sits in the
       // source (GitHub secret scanning flagged the literal as a leaked key).
-      // The assembled value still has the `sk-proj-…` shape the guard keys on.
+      // The assembled values keep the `sk-proj-…`, `ghp_…` and `xoxb-…`
+      // shapes the guard keys on (key-fixtures-runtime-built.tampers.mjs).
       "OPENAI_API_KEY=" + ["sk", "proj", "X".repeat(40)].join("-"),
-      "token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-      "xoxb-123456789012-abcdefghijkl",
+      "token " + ["ghp", "A".repeat(28)].join("_"),
+      ["xoxb", "123456789012", "abcdefghijkl"].join("-"),
     ]) {
       gate.recordEvidence(ctx, decision, "read_url", {
         ok: true,

@@ -72,7 +72,7 @@ let fetchFn: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   process.env.RELAY_PUBLIC_KEY = relayPubHex;
-  process.env.ANTHROPIC_API_KEY = "sk-ant-test-never-real";
+  process.env.ANTHROPIC_API_KEY = ["sk", "ant", "test", "never", "real"].join("-");
   process.env.OPENAI_API_KEY = "sk-openai-test-never-real";
   process.env.GOOGLE_AI_API_KEY = "google-test-never-real";
   process.env.GROQ_API_KEY = "groq-test-never-real";

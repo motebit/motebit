@@ -61,7 +61,7 @@ describe("isValidLuhn", () => {
 
 describe("scanText — secrets", () => {
   it("flags AWS access keys", () => {
-    const r = scanText("My key is AKIAABCDEFGHIJKLMNOP please use it");
+    const r = scanText(`My key is ${["AKIA", "ABCDEFGHIJKLMNOP"].join("")} please use it`);
     expect(r.level).toBe("secret");
     expect(r.matches[0]!.rule).toBe("secret.aws_access_key");
   });
@@ -83,7 +83,7 @@ describe("scanText — secrets", () => {
   });
 
   it("flags Slack bot tokens", () => {
-    const r = scanText("xoxb-abc123defghi456jk");
+    const r = scanText(["xoxb", "abc123defghi456jk"].join("-"));
     expect(r.level).toBe("secret");
     expect(r.matches[0]!.rule).toBe("secret.slack_bot_token");
   });
@@ -106,13 +106,13 @@ describe("scanText — secrets", () => {
   });
 
   it("flags PEM private key blocks (RSA / EC / generic)", () => {
-    expect(scanText("-----BEGIN RSA PRIVATE KEY-----").matches[0]!.rule).toBe(
+    expect(scanText(["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].join(" ")).matches[0]!.rule).toBe(
       "secret.private_key_block",
     );
-    expect(scanText("-----BEGIN EC PRIVATE KEY-----").matches[0]!.rule).toBe(
+    expect(scanText(["-----BEGIN", "EC", "PRIVATE", "KEY-----"].join(" ")).matches[0]!.rule).toBe(
       "secret.private_key_block",
     );
-    expect(scanText("-----BEGIN PRIVATE KEY-----").matches[0]!.rule).toBe(
+    expect(scanText(["-----BEGIN", "PRIVATE", "KEY-----"].join(" ")).matches[0]!.rule).toBe(
       "secret.private_key_block",
     );
   });
