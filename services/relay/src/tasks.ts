@@ -199,6 +199,7 @@ import type { ReconcileKeyConnections } from "./connection-ports.js";
 import { candidatesUnderPin, pinRefusesClaim, pinnedSelection, taskPinOf } from "./task-pin.js";
 import { routingRequestAdmissible, type RoutingAdmission } from "./routing-request.js";
 import { localFreeFor, peerFreeFor } from "./free-for.js";
+import { pinnedCandidate, pinnedRemoteRefusal } from "./pinned-remote.js";
 
 const logger = createLogger({ service: "tasks" });
 
@@ -3803,6 +3804,51 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
       }
     }
 
+    // === #923 PR 2: a pinned remote is priced BEFORE admission (delegation-v1 1.7) ===
+    // A non-P2P submission (`!terms.p2p`, never the absence of a stray
+    // `payment_proof`) pinned to a worker this relay holds no key for, with
+    // capabilities and the relay presenting, is priced against federated
+    // discovery by `peerFreeFor` (unknown pricing is not free). The pin is
+    // looked up BY ID with no exclusion filter (`pinnedCandidate`, the same
+    // first match the forward takes): not free ⇒ 402 here, before any task
+    // exists (the error boundary frees the key). Free ⇒ admitted at 0, and
+    // Phase 1 forwards on THIS reading without discovering again (Q2). Not
+    // discoverable, or discovery errored ⇒ admitted at 0 as in 1.6 (Q3), and
+    // Phase 1 prices the pin by id before anything can drop it.
+    const pinHostedHere = pin != null && keysHeldBy(moteDb.db, pin).size > 0;
+    const pinnedRemote =
+      pin != null &&
+      !pinHostedHere &&
+      !terms.p2p &&
+      !submitterPresenter &&
+      (task.required_capabilities ?? []).length > 0;
+    const pinnedRemoteCtx = {
+      caps: task.required_capabilities ?? [],
+      excludeAgents: body.exclude_agents,
+      submitter: submittedBy,
+      submitterIsIdentity:
+        submittedBy != null &&
+        (submittedBy === callerMotebitId || isKnownIdentity(moteDb.db, submittedBy)),
+    };
+    let pinnedRemoteCapture:
+      Awaited<ReturnType<TaskRouter["fetchFederatedCandidates"]>> | undefined;
+    if (pinnedRemote && pin != null) {
+      try {
+        const found = await taskRouter.fetchFederatedCandidates(
+          pinnedRemoteCtx.caps,
+          callerMotebitId,
+        );
+        const x = pinnedCandidate(found.candidates, pin);
+        if (x != null) pinnedRemoteCapture = { ...found, candidates: [x] };
+      } catch {
+        // Q3: a discovery error admits at 0, as "not found" does.
+      }
+      const x = pinnedRemoteCapture?.candidates[0];
+      if (x != null && !peerFreeFor(x.profile.listing?.pricing, pinnedRemoteCtx.caps)) {
+        throw pinnedRemoteRefusal(pin, x, pinnedRemoteCtx);
+      }
+    }
+
     // === Federated P2P: discover and validate BEFORE admission (#888 r2) ===
     // A paid delegation to a pinned REMOTE worker is refused here, before any
     // task exists, when the worker is not discoverable, its settlement address
@@ -4757,11 +4803,15 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
         }> = [];
         const remoteAgentRelay = new Map<string, string>(); // remote agent motebit_id → peer relay endpoint_url
         const peerEndpointByRelayId = new Map<string, string>(); // peer relay id → endpoint_url (dispatch consumes the planned route)
+        // Every candidate discovery returned, before any filter (#923 PR 2).
+        let phase1Discovered: FederatedCandidate[] = [];
         try {
-          const fedResult = await taskRouter.fetchFederatedCandidates(
-            requiredCaps,
-            callerMotebitId,
-          );
+          // A pinned remote captured at admission is NOT discovered again
+          // (#923 PR 2, Q2): the price that admitted it is the one it forwards on.
+          const fedResult =
+            pinnedRemoteCapture ??
+            (await taskRouter.fetchFederatedCandidates(requiredCaps, callerMotebitId));
+          phase1Discovered = fedResult.candidates;
           // A routing request runs only on a remote free for every capability
           // as its peer reported it; unknown (null or absent) pricing is not
           // free (#923 PR 3a, `peerFreeFor`). Filtered before ranking, so a
@@ -4790,6 +4840,18 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
           // Federation candidate fetch is best-effort — don't block local routing
         }
 
+        // #923 PR 2, the residual: a pinned remote NOT discovered at admission
+        // is priced here, by id, in the unfiltered result, before the
+        // exclusion filter and the route / circuit `continue`s below can drop
+        // it (each would otherwise fall through to a dispatch token naming a
+        // priced worker). Absent (or discovery failed) ⇒ as in 1.6 (Q3).
+        if (pinnedRemote && pin != null && pinnedRemoteCapture == null) {
+          const xNow = pinnedCandidate(phase1Discovered, pin);
+          if (xNow != null && !peerFreeFor(xNow.profile.listing?.pricing, requiredCaps)) {
+            throw pinnedRemoteRefusal(pin, xNow, pinnedRemoteCtx);
+          }
+        }
+
         // Merge local and federated candidates before ranking
         // A pinned identity this relay holds a key for is HOSTED here: it is
         // executed through this relay or the task waits — never through a
@@ -4798,8 +4860,7 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
         // relay's shelf, so nothing else would stop a squatter on a peer
         // (#1123 cold reviews 1 and 2). An id this relay holds no key for is
         // addressed across federation as the peer lists it (rule 33's stated
-        // residual).
-        const pinHostedHere = pin != null && keysHeldBy(moteDb.db, pin).size > 0;
+        // residual). `pinHostedHere` is read once, above admission (#923 PR 2).
         const federatedProfiles = pinHostedHere
           ? []
           : candidatesUnderPin(
@@ -4956,15 +5017,14 @@ export async function registerTaskRoutes(deps: TasksDeps): Promise<TaskRoutesHan
                 const fedProfile = federatedCandidates.find(
                   (fc) => fc.profile.motebit_id === selId,
                 )?.profile;
-                // Null pricing (the peer reported none) is "no priced entry"
-                // here, never a throw after COMMIT that the routing catch would
-                // swallow (#923 PR 3a). Only a PINNED remote reaches this point
-                // with it (a routing request filtered it out above); it forwards
-                // as before. PR 2 refuses unknown pricing before admission.
-                const fedPrice = fedProfile?.listing?.pricing?.find((p) =>
-                  (requiredCaps as readonly string[]).includes(p.capability),
-                );
-                if (fedPrice != null && fedPrice.unit_cost > 0) {
+                // The backstop (#923 PR 2, Q6), read by `peerFreeFor` (every
+                // capability; unknown pricing is not free). Unreachable today: a
+                // routing request's candidates were filtered free above, and a
+                // pinned remote was priced at admission or by id after discovery.
+                // It MUST never become a `continue`: a skip placed above the flags
+                // would leave `federationAttempted` false, let Phases 2-4 run, and
+                // mint a dispatch token naming a priced worker.
+                if (!peerFreeFor(fedProfile?.listing?.pricing, requiredCaps)) {
                   // The same refusal as the Arc 3.5 gate (paid delegation to
                   // another agent without a P2P proof), so the same stable
                   // code: a client tells "pay P2P" from "deposit" by it. A
