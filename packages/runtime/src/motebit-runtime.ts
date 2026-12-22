@@ -116,14 +116,17 @@ export class SovereignTierRequiredError extends Error {
 }
 
 /**
- * The one refusal another principal ever sees from the privacy gate (#943).
- * `SovereignTierRequiredError` names the owner's session tier and whether a
- * sensitive slab item is open — the owner's interior, which a stranger's
- * `motebit_query` / `motebit_task` must not learn. A foreign turn refused by
- * the gate gets THIS instead: one fixed, content-free message, identical for
- * every tier and every reason. (The single bit "refused" is accepted.)
+ * The one refusal another principal ever sees (#943, #970) — from the privacy
+ * gate and from the policy gate alike. `SovereignTierRequiredError` names the
+ * owner's session tier and whether a sensitive slab item is open; a policy
+ * denial names the owner's governance configuration (operator mode, the
+ * allowed-domains list, the denylist). A stranger's `motebit_query` /
+ * `motebit_task` must learn neither, so a foreign refusal gets THIS: one
+ * fixed, content-free message, identical for every gate and every reason.
+ * Defined in `@motebit/policy` so the MCP server's served doors speak the
+ * same string; re-exported here, where it has always been exported.
  */
-export const FOREIGN_REFUSAL_MESSAGE = "Refused: this motebit cannot serve this request right now.";
+export { FOREIGN_REFUSAL_MESSAGE };
 
 export class ForeignTurnRefusedError extends Error {
   readonly code = "FOREIGN_TURN_REFUSED" as const;
@@ -295,6 +298,7 @@ import {
   ChainedAuditSink,
   classifyTool,
   InMemoryGrantSpendStore,
+  FOREIGN_REFUSAL_MESSAGE,
 } from "@motebit/policy";
 import type { GrantSpendStore } from "@motebit/policy";
 import {
@@ -1973,7 +1977,12 @@ export class MotebitRuntime {
       deps.meterMoneyAction != null ? { meterMoneyAction: this.meterForLoop(principal) } : {};
     if (!foreignPrincipal) return { ...deps, foreignPrincipal, ...turnTools, ...turnMeter };
     const policyGate = this.policyForLoop(this.policy.withoutApprovalChannel());
-    return { ...deps, foreignPrincipal, policyGate, ...turnTools, ...turnMeter };
+    // #970: a policy denial's reason names the owner's governance config;
+    // the foreign turn's model (whose reply the other principal reads) gets
+    // the fixed refusal instead. The denied chunk — the owner's event log
+    // and tool receipt — keeps the reason; the gate's audit row is unchanged.
+    const foreignRefusal = FOREIGN_REFUSAL_MESSAGE;
+    return { ...deps, foreignPrincipal, foreignRefusal, policyGate, ...turnTools, ...turnMeter };
   }
 
   /**
@@ -7256,9 +7265,16 @@ export class MotebitRuntime {
       foreign ? { noApprovalChannel: true } : undefined,
     );
     if (!decision.allowed || decision.requiresApproval) {
-      const why = !decision.allowed
-        ? `Policy denied: ${decision.reason ?? "denied by policy"}`
-        : `Governance: tool "${name}" requires approval from the motebit owner — a direct (no-loop) execution carries no approval channel.`;
+      // #970: a foreign caller's refusal is content-free — the reason names
+      // the owner's governance configuration (operator mode, the allowed
+      // domains, the denylist) and lands in the caller's signed receipt. The
+      // gate's audit row keeps it. The binding note below is about the
+      // caller's OWN presented grant, never the owner's config.
+      const why = foreign
+        ? FOREIGN_REFUSAL_MESSAGE
+        : !decision.allowed
+          ? `Policy denied: ${decision.reason ?? "denied by policy"}`
+          : `Governance: tool "${name}" requires approval from the motebit owner — a direct (no-loop) execution carries no approval channel.`;
       const binding =
         foreign && options.delegation != null && presentedGrant == null
           ? presenter == null

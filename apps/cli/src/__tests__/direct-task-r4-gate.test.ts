@@ -12,7 +12,12 @@
  * stands between a stranger's task and the money.
  */
 import { describe, it, expect, vi } from "vitest";
-import { MotebitRuntime, NullRenderer, createInMemoryStorage } from "@motebit/runtime";
+import {
+  MotebitRuntime,
+  NullRenderer,
+  createInMemoryStorage,
+  FOREIGN_REFUSAL_MESSAGE,
+} from "@motebit/runtime";
 import { RiskLevel } from "@motebit/sdk";
 import type { ToolDefinition } from "@motebit/sdk";
 import {
@@ -161,7 +166,9 @@ describe("M2: serve --direct / relay task path — R4 needs a verified grant", (
     const receipt = await runTask(runtime);
     expect(moved).not.toHaveBeenCalled();
     expect(receipt.status).toBe("failed");
-    expect(String(receipt.result)).toMatch(/approval/i);
+    // #970: the caller is foreign, so the refusal is the fixed, content-free
+    // text — never the gate's reason (which named the owner's approval band).
+    expect(String(receipt.result)).toBe(FOREIGN_REFUSAL_MESSAGE);
   });
 
   it("with a valid in-scope grant whose delegate is the verified caller, the R4 tool proceeds", async () => {

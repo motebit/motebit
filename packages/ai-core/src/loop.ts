@@ -608,6 +608,18 @@ export interface MotebitLoopDependencies {
    */
   foreignPrincipal?: boolean;
   /**
+   * The fixed, content-free refusal text a FOREIGN turn's model reads in
+   * place of a policy denial's reason (#970). A denial's reason names the
+   * owner's governance configuration (operator mode, the allowed-domains
+   * list, the denylist), and the model's reply goes to the other principal,
+   * so the tool result it sees carries this instead. Set by the runtime with
+   * `foreignPrincipal` (`@motebit/policy`'s `FOREIGN_REFUSAL_MESSAGE`); absent
+   * on a foreign turn ⇒ a bare `"denied"` (fail closed — never the reason).
+   * The owner channel (the `tool_status` chunk: the owner's event log and
+   * tool receipts) keeps the descriptive reason. Ignored on an owner turn.
+   */
+  foreignRefusal?: string;
+  /**
    * The relay the runtime is bound to for delegation, as an
    * {@link ApprovalRelayIdentity}, or null when it is unbound or its URL
    * cannot be pinned. Read synchronously at each `approval_request` pause
@@ -1543,10 +1555,17 @@ export async function* runTurnStreaming(
               ? { missing_authority: decision.missing_authority }
               : {}),
           };
+          // #970: the model's reply goes to the turn's principal, so a
+          // FOREIGN turn's model reads the fixed refusal, never the reason
+          // (the owner's governance configuration). The chunk above is the
+          // owner channel and keeps it.
           conversationHistory.push({
             role: "tool",
             tool_call_id: toolCall.id,
-            content: JSON.stringify({ ok: false, error: decision.reason }),
+            content: JSON.stringify({
+              ok: false,
+              error: foreign ? (deps.foreignRefusal ?? "denied") : decision.reason,
+            }),
           });
           continue;
         }

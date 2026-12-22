@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { McpServerAdapter } from "../index.js";
+import { FOREIGN_REFUSAL_MESSAGE } from "@motebit/policy";
 import type { MotebitServerDeps, McpServerConfig } from "../index.js";
 import type { ToolDefinition } from "@motebit/sdk";
 import { McpClientAdapter } from "@motebit/mcp-client";
@@ -353,8 +354,12 @@ describe("E2E: Policy enforcement through StreamableHTTP", () => {
         message: "should be denied",
       });
       expect(echoResult.ok).toBe(false);
-      expect(echoResult.error).toContain("Policy denied");
-      expect(echoResult.error).toContain("echo is denied");
+      // #970: an HTTP caller is never the owner, so the gate's reason (the
+      // owner's governance configuration) never reaches it — only the fixed
+      // refusal does.
+      expect(echoResult.error).toContain(FOREIGN_REFUSAL_MESSAGE);
+      expect(echoResult.error).not.toContain("echo is denied");
+      expect(echoResult.error).not.toContain("Policy denied");
 
       // Ping is allowed
       const pingResult = await client.executeTool("policy-test__ping", {});

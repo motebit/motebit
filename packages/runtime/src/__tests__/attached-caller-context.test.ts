@@ -13,6 +13,7 @@ import {
   createInMemoryStorage,
   resolveAttachedAct,
   resolveAttachedRead,
+  FOREIGN_REFUSAL_MESSAGE,
 } from "../index";
 import { RiskLevel } from "@motebit/sdk";
 import type { PolicyDecision, ToolDefinition } from "@motebit/sdk";
@@ -64,7 +65,10 @@ describe("attached frontend frames carry the request's caller (#880)", () => {
       caller: { motebit_id: "peer", trust_level: "verified" },
     })) as { ok: boolean; error?: string };
     expect(r.ok).toBe(false);
-    expect(r.error).toContain("requires human approval");
+    // The frame names no `principal`, so it is a FOREIGN call: the refusal
+    // text is content-free (#970). The decision (approval) is proven by
+    // policy_validate below.
+    expect(r.error).toBe(FOREIGN_REFUSAL_MESSAGE);
     expect(write).not.toHaveBeenCalled();
   });
 
@@ -86,8 +90,17 @@ describe("attached frontend frames carry the request's caller (#880)", () => {
       caller: { motebit_id: "peer", trust_level: "blocked" },
     })) as { ok: boolean; error?: string };
     expect(r.ok).toBe(false);
-    expect(r.error).toContain("blocked");
+    // Foreign frame ⇒ the fixed refusal (#970); the gate's reason — the
+    // caller rule that fired — is the owner's, read via policy_validate.
+    expect(r.error).toBe(FOREIGN_REFUSAL_MESSAGE);
     expect(update).not.toHaveBeenCalled();
+    const d = (await resolveAttachedRead(runtime, "policy_validate", {
+      name: "ext_update",
+      args: {},
+      caller: { motebit_id: "peer", trust_level: "blocked" },
+    })) as PolicyDecision;
+    expect(d.allowed).toBe(false);
+    expect(d.reason).toContain("blocked");
   });
 
   it("a forwarded Trusted claim never widens: balanced still sends R2 to approval", async () => {

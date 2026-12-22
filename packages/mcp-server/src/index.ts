@@ -23,6 +23,7 @@ import {
   verifySignedToken as defaultVerifySignedToken,
 } from "@motebit/encryption";
 import type { DelegationToken } from "@motebit/encryption";
+import { FOREIGN_REFUSAL_MESSAGE } from "@motebit/policy";
 import { startSelfWatchdog } from "./self-watchdog.js";
 import { isServableTool } from "./serve-exposure.js";
 import {
@@ -827,6 +828,30 @@ export class McpServerAdapter {
     return servedPrincipal(extra, this.transportKind) === "owner" ? "owner" : null;
   }
 
+  /**
+   * The caller-facing result of a policy refusal (#970) — called only once
+   * the decision refuses (denied, or in the approval band). A gate's reason
+   * (and its approval-band note) names the OWNER's governance configuration
+   * — operator mode, the allowed-domains list, the denylist, the band — so
+   * only the owner principal (`servedPrincipal`: the stdio session) reads
+   * it; every other principal (every HTTP caller, whatever the credential)
+   * gets {@link FOREIGN_REFUSAL_MESSAGE}. The decision is the gate's,
+   * unchanged; only the text differs.
+   */
+  private policyRefusal(
+    decision: PolicyDecision,
+    toolName: string,
+    extra: unknown,
+  ): { content: Array<{ type: "text"; text: string }>; isError: true } {
+    const text =
+      servedPrincipal(extra, this.transportKind) !== "owner"
+        ? FOREIGN_REFUSAL_MESSAGE
+        : decision.requiresApproval
+          ? `Governance: tool "${toolName}" requires approval from the motebit owner. This tool is in the approval band of the governance policy.`
+          : `Policy denied: ${decision.reason ?? "tool not allowed by governance policy"}`;
+    return { content: [{ type: "text" as const, text }], isError: true };
+  }
+
   /** The transport this adapter serves — decides what an absent auth context means. */
   private get transportKind(): "stdio" | "http" {
     return this.config.transport === "stdio" ? "stdio" : "http";
@@ -854,27 +879,11 @@ export class McpServerAdapter {
     const decision = await this.deps.validateTool(tool, args, caller);
 
     if (!decision.allowed && !decision.requiresApproval) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Policy denied: ${decision.reason ?? "tool not allowed by governance policy"}`,
-          },
-        ],
-        isError: true,
-      };
+      return this.policyRefusal(decision, tool.name, extra);
     }
 
     if (decision.requiresApproval) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Governance: tool "${tool.name}" requires approval from the motebit owner. This tool is in the approval band of the governance policy.`,
-          },
-        ],
-        isError: true,
-      };
+      return this.policyRefusal(decision, tool.name, extra);
     }
 
     // Execute
@@ -934,27 +943,11 @@ export class McpServerAdapter {
     );
 
     if (!decision.allowed && !decision.requiresApproval) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Policy denied: ${decision.reason ?? "tool not allowed by governance policy"}`,
-          },
-        ],
-        isError: true,
-      };
+      return this.policyRefusal(decision, toolDef.name, extra);
     }
 
     if (decision.requiresApproval) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Governance: tool "${toolDef.name}" requires approval from the motebit owner. This tool is in the approval band of the governance policy.`,
-          },
-        ],
-        isError: true,
-      };
+      return this.policyRefusal(decision, toolDef.name, extra);
     }
 
     return null;
