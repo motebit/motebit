@@ -68,12 +68,16 @@ import {
   buildOrder,
   cleanEnv,
   dependencyClosure,
+  firstErrorLine,
   installLevelDifferences,
   mirrorNodeModules,
   packageDirOf,
   readGit,
+  runPretest,
   shimLeaks,
+  stripAnsi,
   topoOrder,
+  treeEnv,
   type WorkspacePackage,
 } from "../lib/differential-tree.js";
 
@@ -373,6 +377,68 @@ describe("differential-tree units", () => {
       rmSync(t, { recursive: true, force: true });
     }
   });
+
+  /** vitest 4's failure summary as CI prints it (coloured: no agent, `CI` set), byte for byte. */
+  const COLOURED_FAILURE = [
+    "\x1b[31m⎯⎯⎯⎯⎯⎯⎯\x1b[39m\x1b[1m\x1b[41m Failed Tests 1 \x1b[49m\x1b[22m\x1b[31m⎯⎯⎯⎯⎯⎯⎯\x1b[39m",
+    "",
+    "\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m src/__tests__/zz-differential.test.ts\x1b[2m > \x1b[22mobserves",
+    "\x1b[31m\x1b[1mError\x1b[22m: fx-probe-boom on head\x1b[39m",
+    '    \x1b[90m  9|\x1b[39m   \x1b[35mif\x1b[39m (on(process\x1b[33m.\x1b[39menv\x1b[33m.\x1b[39m\x1b[33mFX_FAIL\x1b[39m)) \x1b[35mthrow\x1b[39m \x1b[35mnew\x1b[39m \x1b[33mError\x1b[39m(\x1b[32m"fx-probe-boom on "\x1b[39m)',
+  ].join("\n");
+
+  it("the first error line of coloured vitest output is the thrown error's message, de-coloured", () => {
+    expect(stripAnsi(COLOURED_FAILURE)).not.toContain("\x1b");
+    expect(stripAnsi("\x1b]8;;https://x\x07link\x1b]8;;\x07 \x9b31mred")).toBe("link red");
+    const line = firstErrorLine(COLOURED_FAILURE);
+    expect(line).toBe("Error: fx-probe-boom on head");
+    // Uncoloured output reads the same.
+    expect(firstErrorLine(stripAnsi(COLOURED_FAILURE))).toBe(line);
+  });
+
+  it("every child in a tree runs with colour off, whatever the caller's FORCE_COLOR", () => {
+    const saved = { FORCE_COLOR: process.env.FORCE_COLOR, NO_COLOR: process.env.NO_COLOR };
+    process.env.FORCE_COLOR = "1";
+    delete process.env.NO_COLOR;
+    try {
+      const env = treeEnv("/tree", ["/tree/node_modules/.bin"], { EXTRA: "x" });
+      expect(env.NO_COLOR).toBe("1");
+      expect("FORCE_COLOR" in env).toBe(false);
+      expect(env.EXTRA).toBe("x");
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v == null) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it("a failed tree command's error carries its output de-coloured", async () => {
+    const t = realpathSync(mkdtempSync(join(tmpdir(), "diff-pretest-colour-")));
+    try {
+      mkdirSync(join(t, "pkg"));
+      const pkg: WorkspacePackage = {
+        dir: "pkg",
+        name: "pkg",
+        deps: [],
+        scripts: {
+          pretest:
+            "printf '\\033[31m\\033[1mError\\033[22m: pretest-colour-boom\\033[39m\\n'; exit 3",
+        },
+      };
+      const err = await runPretest(t, pkg).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).toContain("Error: pretest-colour-boom");
+      expect(msg).not.toContain("\x1b");
+      expect(firstErrorLine(msg)).toBe("Error: pretest-colour-boom");
+    } finally {
+      rmSync(t, { recursive: true, force: true });
+    }
+  });
 });
 
 // ── Behavioural fixture ────────────────────────────────────────────────
@@ -618,7 +684,8 @@ afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
  * test throws AFTER recording an observation; FX_EMPTY names the side(s) that
  * record nothing (\`{}\`), FX_ARRAY the side(s) that write a JSON array,
  * FX_BADJSON the side(s) that write invalid JSON, FX_NOWRITE the side(s) that
- * write no observation file at all.
+ * write no observation file at all, FX_DECOY the side(s) that LOG a line that
+ * reads like an error before the real one is thrown.
  */
 const GATE_PROBE = `import { afterAll, it } from "vitest";
 import { writeFileSync } from "node:fs";
@@ -627,6 +694,7 @@ const on = (v: string | undefined) => v === "both" || v === side;
 const obs: Record<string, unknown> = {};
 it("observes", () => {
   if (!on(process.env.FX_EMPTY)) obs.recorded = "value";
+  if (on(process.env.FX_DECOY)) console.log("Error: fx-decoy-log on " + side);
   if (on(process.env.FX_FAIL)) throw new Error("fx-probe-boom on " + side);
 });
 afterAll(() => {
@@ -717,6 +785,37 @@ function mobileArgs(fx: Fixture, out: string, fromMain = "packages/proto"): stri
 const fxEnv = (extra: Record<string, string> = {}) => cleanEnv(process.env, extra);
 
 /**
+ * The variables std-env reads to decide `isAgent` (std-env 4: claude, replit,
+ * gemini, codex, opencode, pi, auggie, goose, devin, cursor, kiro). Under an
+ * agent vitest 4 calls tinyrainbow's `disableDefaultColors()`, so a run from a
+ * coding agent never sees the coloured output CI sees (PR #1359's CI failure).
+ */
+const AGENT_ENV_KEYS = [
+  "AI_AGENT",
+  "CLAUDECODE",
+  "CLAUDE_CODE",
+  "REPL_ID",
+  "GEMINI_CLI",
+  "CODEX_SANDBOX",
+  "CODEX_THREAD_ID",
+  "OPENCODE",
+  "AUGMENT_AGENT",
+  "GOOSE_PROVIDER",
+  "CURSOR_AGENT",
+  "EDITOR",
+  "TERM_PROGRAM",
+];
+
+/** CI's colour conditions: no agent, no NO_COLOR, FORCE_COLOR and CI set — vitest colours its output. */
+function ciColourEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env = fxEnv({ ...extra, FORCE_COLOR: "1", CI: "true", TERM: "xterm-256color" });
+  for (const k of [...AGENT_ENV_KEYS, "NO_COLOR", "NODE_DISABLE_COLORS"]) delete env[k];
+  return env;
+}
+
+const ESC = "\x1b";
+
+/**
  * The slower fixture cases run only with MOTEBIT_DIFFERENTIAL_FIXTURE=1
  * (`pnpm test:differential`), so every pre-push `pnpm test:gates` pays only for
  * the units, the new-package refusal and the decoy test (which also asserts the
@@ -774,6 +873,55 @@ describe("differential-vs-main behaviour (fixture)", () => {
     expect(r.stderr).toMatch(/FAILED on the base side[^\n]*fx-probe-boom on base/);
     expect(r.stderr).not.toContain("FAILED on the head side");
     expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("under CI's colour conditions a failed probe still names the thrown error on each side, and nothing printed carries an ANSI escape", () => {
+    // Precondition: this environment really does make vitest colour its output
+    // (no agent variables, FORCE_COLOR and CI set), so the case is not vacuous.
+    const pre = join(fx.jail, "colour-precondition");
+    mkdirSync(pre, { recursive: true });
+    writeFileSync(join(pre, "vitest.config.mjs"), "export default {};\n");
+    writeFileSync(
+      join(pre, "c.test.ts"),
+      'import { it } from "vitest";\nit("x", () => { throw new Error("colour-check"); });\n',
+    );
+    const v = spawnSync(resolve(ROOT, "node_modules", ".bin", "vitest"), ["run", "c.test.ts"], {
+      cwd: pre,
+      encoding: "utf8",
+      env: ciColourEnv(),
+    });
+    expect(`${v.stdout}${v.stderr}`, "the CI-colour env must make vitest colour").toContain(ESC);
+
+    const out = join(fx.jail, "fail-colour.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), ciColourEnv({ FX_FAIL: "both" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: the probe run failed[^\n]*first error: Error: fx-probe-boom on head/,
+    );
+    expect(r.stderr).toMatch(
+      /FAILED on the base side \([0-9a-f]{40}\): the probe run failed[^\n]*first error: Error: fx-probe-boom on base/,
+    );
+    expect(r.stderr, show(r)).not.toContain(ESC);
+    expect(r.stdout).not.toContain(ESC);
+    expect(r.stdout).not.toContain("✓");
+    expect(existsSync(out)).toBe(false);
+  }, 120_000);
+
+  it("the first error is the thrown error's message, never an earlier logged line that reads like one", () => {
+    const out = join(fx.jail, "fail-decoy.json");
+    const r = runScript(
+      fx.root,
+      relayArgs("gate.probe.ts", out),
+      fxEnv({ FX_FAIL: "both", FX_DECOY: "both" }),
+    );
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: the probe run failed[^\n]*first error: Error: fx-probe-boom on head/,
+    );
+    expect(r.stderr).toMatch(
+      /FAILED on the base side \([0-9a-f]{40}\): the probe run failed[^\n]*first error: Error: fx-probe-boom on base/,
+    );
+    expect(r.stderr).not.toMatch(/FAILED on [^\n]*fx-decoy-log/);
   }, 120_000);
 
   it("zero observations ({}) on both sides exits 1 instead of reporting 0 DIFF", () => {

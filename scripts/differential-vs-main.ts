@@ -120,11 +120,13 @@ import {
   buildTrees,
   binPath,
   DifferentialRefusal,
+  firstErrorLine,
   packageDirOf,
   readGit,
   readPackage,
   runPretest,
   cleanEnv,
+  stripAnsi,
   treeEnv,
   workspaceRoots,
 } from "./lib/differential-tree.js";
@@ -208,22 +210,31 @@ type ProbeOutcome = { obs: Record<string, unknown> } | { failure: string };
  * no package config can redirect it: a config's `["json", { outputFile }]`
  * beats `--outputFile.json` — see META_REPORTER in scripts/lib/tamper-runner.ts).
  * vitest exits 0 when tests are skipped or todo, so its exit code alone cannot
- * say the probe's checks ran.
+ * say the probe's checks ran. It also records the run's first failure as the
+ * thrown error's own `name: message` (a failed test's, else a module's, else
+ * an unhandled one): structured, so neither colour nor a logged line that
+ * reads like an error can stand in for it the way they can in scraped text.
  */
 const COUNT_REPORTER = `import { writeFileSync } from "node:fs";
+const describe = (e) => (e == null ? null : (e.name ?? "Error") + ": " + (e.message ?? String(e)));
 export default class DifferentialCounts {
-  onTestRunEnd(modules) {
-    const c = { passed: 0, failed: 0, skipped: 0, todo: 0, other: 0 };
+  onTestRunEnd(modules, unhandledErrors) {
+    const c = { passed: 0, failed: 0, skipped: 0, todo: 0, other: 0, firstFailure: null };
+    const moduleErrors = [];
     for (const m of modules ?? []) {
+      moduleErrors.push(...(m.errors?.() ?? []));
       for (const t of m.children.allTests()) {
-        const state = t.result().state;
+        const r = t.result();
+        const state = r.state;
         if (t.task?.mode === "todo" || t.options?.mode === "todo") c.todo++;
         else if (state === "passed") c.passed++;
         else if (state === "failed") c.failed++;
         else if (state === "skipped") c.skipped++;
         else c.other++;
+        if (state === "failed" && c.firstFailure == null) c.firstFailure = describe(r.errors?.[0]);
       }
     }
+    c.firstFailure ??= describe(moduleErrors[0]) ?? describe(unhandledErrors?.[0]);
     writeFileSync(process.env.DIFFERENTIAL_VITEST_COUNTS, JSON.stringify(c));
   }
 }
@@ -235,6 +246,8 @@ interface TestCounts {
   skipped: number;
   todo: number;
   other: number;
+  /** The run's first failure as `name: message`, or null when nothing failed. */
+  firstFailure?: string | null;
 }
 
 /**
@@ -260,17 +273,26 @@ function countsFailure(countsFile: string): string | null {
     : `not every probe test ran and passed: ${why.join(", ")} (every test must run: no skip, skipIf, todo or stray only)`;
 }
 
-/** The first error line in a vitest run's output, for the refusal message. */
-function firstError(text: string): string {
-  const lines = text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const hit = lines.find((l) => /^(?:\w*Error|AssertionError)\b[:]?/.test(l));
-  return (hit ?? lines.find((l) => /FAIL|Error/.test(l)) ?? lines.at(-1) ?? "(no output)").slice(
-    0,
-    300,
-  );
+/**
+ * The failed probe run's first error, for the refusal message: the reporter's
+ * structured record of the thrown error when there is one, else the first
+ * error line scraped from the de-coloured output. Plain text either way.
+ */
+function probeFirstError(countsFile: string, output: string): string {
+  let recorded: string | null | undefined;
+  try {
+    recorded = (JSON.parse(readFileSync(countsFile, "utf-8")) as TestCounts).firstFailure;
+  } catch {
+    recorded = null; // no or unreadable counts: the run died before the reporter wrote
+  }
+  const line =
+    typeof recorded === "string"
+      ? stripAnsi(recorded)
+          .split("\n")
+          .map((l) => l.trim())
+          .find(Boolean)
+      : undefined;
+  return (line ?? firstErrorLine(output)).slice(0, 300);
 }
 
 async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeOutcome> {
@@ -285,7 +307,7 @@ async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeO
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`▸ pretest FAILED on ${label}: ${msg}`);
-    return { failure: `the pretest failed: ${firstError(msg)}` };
+    return { failure: `the pretest failed: ${firstErrorLine(msg)}` };
   }
   copyFileSync(probe, target);
   try {
@@ -314,12 +336,13 @@ async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeO
     const e = err as { stdout?: Buffer; stderr?: Buffer; status?: number | null; message?: string };
     const stdout = String(e.stdout ?? "");
     const stderr = String(e.stderr ?? "");
+    // Echoed as plain text; the first-error parse below de-colours on its own.
     console.error(`▸ probe run FAILED on ${label}:`);
-    console.error(stdout.split("\n").slice(-25).join("\n"));
-    console.error(stderr.split("\n").slice(-10).join("\n"));
+    console.error(stripAnsi(stdout).split("\n").slice(-25).join("\n"));
+    console.error(stripAnsi(stderr).split("\n").slice(-10).join("\n"));
     // A failed run is never a result, even when afterAll still wrote observations (#851).
     return {
-      failure: `the probe run failed (vitest exit ${e.status ?? "?"}); first error: ${firstError(`${stdout}\n${stderr}\n${e.message ?? ""}`)}`,
+      failure: `the probe run failed (vitest exit ${e.status ?? "?"}); first error: ${probeFirstError(countsFile, `${stdout}\n${stderr}\n${e.message ?? ""}`)}`,
     };
   } finally {
     rmSync(target, { force: true });

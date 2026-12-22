@@ -12,7 +12,14 @@
  *     each named failures (exit 1), never a crash or a comparison;
  *   - #974: the probe's host is always built in each tree when it has a build,
  *     so a genuine change in its built entry reads DIFF even when the probe
- *     reaches the entry by a computed path.
+ *     reaches the entry by a computed path;
+ *   - PR #1359's CI failure: a failed side names the THROWN error, de-coloured,
+ *     under CI's colour conditions. The extraction (the reporter's structured
+ *     message first, ANSI stripped before any parse) and the echo (stripped
+ *     before printing) each hold it; colour off in every tree child makes the
+ *     output deterministic on top. The end-to-end case can only go red once
+ *     colour reaches the probe, so each end-to-end entry also reverts the
+ *     colour-off; each layer alone has its own case.
  *
  *   node scripts/tampers/differential-fail-closed.ts
  *
@@ -42,6 +49,42 @@ function entry(
 ): TamperEntry {
   return { name, edits: [{ file, from, to }], test: TEST, red: `${suite} ${red}`, only: true };
 }
+
+function multi(
+  name: string,
+  edits: { file: string; from: string; to: string }[],
+  red: string,
+  suite = FX,
+): TamperEntry {
+  return { name, edits, test: TEST, red: `${suite} ${red}`, only: true };
+}
+
+/** The scraped first-error line parses the raw (coloured) text. */
+const NO_STRIP_PARSE = {
+  file: TREE,
+  from: "  const lines = stripAnsi(text)\n    .split(",
+  to: "  const lines = text\n    .split(",
+};
+/** The reporter's structured message is ignored: the text is always scraped. */
+const NO_STRUCTURED = {
+  file: SCRIPT,
+  from: '    typeof recorded === "string"\n',
+  to: '    (false as boolean) && typeof recorded === "string"\n',
+};
+/** Tree children inherit the caller's colour settings. */
+const COLOUR_ON = {
+  file: TREE,
+  from: '  delete env.FORCE_COLOR;\n  env.NO_COLOR = "1";\n',
+  to: "",
+};
+/** The failed run's output is echoed with its escapes. */
+const NO_STRIP_ECHO = {
+  file: SCRIPT,
+  from: '    console.error(stripAnsi(stdout).split("\\n").slice(-25).join("\\n"));\n    console.error(stripAnsi(stderr).split("\\n").slice(-10).join("\\n"));',
+  to: '    console.error(stdout.split("\\n").slice(-25).join("\\n"));\n    console.error(stderr.split("\\n").slice(-10).join("\\n"));',
+};
+const CI_COLOUR =
+  "under CI's colour conditions a failed probe still names the thrown error on each side, and nothing printed carries an ANSI escape";
 
 const FAILED_RUN = {
   from: "    // A failed run is never a result, even when afterAll still wrote observations (#851).\n    return {",
@@ -101,8 +144,8 @@ const TAMPERS: TamperEntry[] = [
   entry(
     "a failed pretest ignored (the probe runs anyway)",
     SCRIPT,
-    "    return { failure: `the pretest failed: ${firstError(msg)}` };",
-    "    if (false as boolean) return { failure: `the pretest failed: ${firstError(msg)}` };",
+    "    return { failure: `the pretest failed: ${firstErrorLine(msg)}` };",
+    "    if (false as boolean) return { failure: `the pretest failed: ${firstErrorLine(msg)}` };",
     "a failed pretest on either side exits 1, names the side and the pretest's error",
   ),
   entry(
@@ -171,6 +214,42 @@ const TAMPERS: TamperEntry[] = [
     "  const headLacks = !a.headFromWorkingTree && !a.builtHead.includes(host);",
     "  const headLacks = (false as boolean) && !a.builtHead.includes(host);",
     "the aperture names the side whose probe package has no build script",
+  ),
+  // --- PR #1359's CI failure: coloured probe output ------------------------------
+  multi(
+    "the ANSI-robust extraction reverted, with colour reaching the probe (the CI failure)",
+    [NO_STRIP_PARSE, NO_STRUCTURED, COLOUR_ON],
+    CI_COLOUR,
+  ),
+  multi(
+    "the failed run's output echoed with its escapes, with colour reaching the probe",
+    [NO_STRIP_ECHO, COLOUR_ON],
+    CI_COLOUR,
+  ),
+  multi(
+    "the scraped first error parses the coloured text (unit)",
+    [NO_STRIP_PARSE],
+    "the first error line of coloured vitest output is the thrown error's message, de-coloured",
+    UNITS,
+  ),
+  multi(
+    "the reporter's structured message ignored: a logged decoy line wins",
+    [NO_STRUCTURED],
+    "the first error is the thrown error's message, never an earlier logged line that reads like one",
+  ),
+  multi(
+    "tree children inherit the caller's colour (unit)",
+    [COLOUR_ON],
+    "every child in a tree runs with colour off, whatever the caller's FORCE_COLOR",
+    UNITS,
+  ),
+  entry(
+    "a failed tree command's output kept coloured in its error",
+    TREE,
+    '  const tail = stripAnsi(out).split("\\n")',
+    '  const tail = out.split("\\n")',
+    "a failed tree command's error carries its output de-coloured",
+    UNITS,
   ),
 ];
 
