@@ -1066,7 +1066,7 @@ export class McpServerAdapter {
           // write is logged with EMPTY args: the refused content (a secret,
           // an injection) never reaches the event log.
           const owner = servedPrincipal(extra, this.transportKind) === "owner";
-          const refuse = (
+          const refuseRemember = (
             ownerText: string,
           ): { content: Array<{ type: "text"; text: string }>; isError: true } => {
             this.deps.logToolCall("motebit_remember", {}, { ok: false, error: "refused" });
@@ -1081,15 +1081,15 @@ export class McpServerAdapter {
           try {
             result = await storeMemory(args.content, args.sensitivity);
           } catch (err: unknown) {
-            return refuse(
+            return refuseRemember(
               `Memory write failed: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
           if (!isPeerMemoryWriteResult(result)) {
-            return refuse("Memory write failed: malformed result from the memory backend");
+            return refuseRemember("Memory write failed: malformed result from the memory backend");
           }
           if (!result.ok) {
-            return refuse(
+            return refuseRemember(
               result.refusal === "input"
                 ? "Denied: invalid sensitivity"
                 : "Denied: memory rejected by governance",

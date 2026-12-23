@@ -20,8 +20,8 @@ Census for [identity-authority-writers.md](identity-authority-writers.md). Metho
 
 | weakest proof                | authority writers | all writers |
 | ---------------------------- | ----------------- | ----------- |
-| none                         | 7                 | 63          |
-| device token (any id)        | 23                | 57          |
+| none                         | 7                 | 62          |
+| device token (any id)        | 23                | 58          |
 | device token (caller = path) | 7                 | 26          |
 | peer signature               | 0                 | 0           |
 | request signature            | 5                 | 10          |
