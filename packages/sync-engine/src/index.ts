@@ -693,10 +693,11 @@ function byClockThenId(a: EventLogEntry, b: EventLogEntry): number {
  * one failed member, holds the cursor below it.
  *
  * Precondition: every local append takes a clock above every event already
- * stored (an ATOMIC `appendWithClock`). A store whose clock assignment is a
- * non-atomic read-max-then-insert (TauriEventStore, ExpoSqliteEventStore
- * today) can land a concurrent append at or below a clock this cursor has
- * passed, and that event is never pushed — as on main. Tracked in #964.
+ * stored (an ATOMIC `appendWithClock`). Every local store assigns clocks
+ * atomically (SQLite, Tauri and Expo in one INSERT since #964; IndexedDB in
+ * one readwrite transaction; in-memory synchronously). A store that fell
+ * back to a read-max-then-insert could land a concurrent append at or below
+ * a clock this cursor has passed, and that event would never be pushed.
  */
 export function ackedPushCursor(
   cursor: number,
@@ -1113,9 +1114,8 @@ export class SyncEngine {
    * event at or below it was read. An event appended after the read carries
    * a clock above everything read (the store's max + 1), so a later push
    * takes it — PROVIDED the store assigns clocks atomically
-   * (`appendWithClock`). The Tauri and Expo stores do not yet: a concurrent
-   * append there can land at or below the cursor and is never pushed, a loss
-   * main shares. Tracked in #964; see `ackedPushCursor`.
+   * (`appendWithClock`), which every local store does since #964; see
+   * `ackedPushCursor`.
    */
   private async pushEvents(
     remote: EventStoreAdapter,
