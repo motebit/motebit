@@ -202,6 +202,10 @@ Store a memory in the agent's semantic memory graph.
 
 **Security:** Fail-closed. External callers cannot store high-sensitivity memories. The `EXCLUDED_SENSITIVITIES` set (`personal`, `medical`, `financial`, `secret`) blocks any attempt to write above `"none"` sensitivity from external MCP callers.
 
+**Governance:** every write is evaluated by `MotebitRuntime.storePeerMemory` under a fixed peer floor (secret rejection on, the default persistence threshold), never the owner's governance config. Secret-bearing or prompt-injection content is refused with nothing written; at the Secret session tier every write is refused; a `sensitivity` that is not a sensitivity level (including `""`) is refused. The stored node's provenance is always `peer_agent`.
+
+**Refusal:** `isError: true` with no reason. Any non-owner caller gets `Refused: this motebit cannot serve this request right now.` for every cause, including an infrastructure error. The owner's stdio session gets `Denied: memory rejected by governance`, `Denied: invalid sensitivity`, or `Memory write failed: <error>`. A refused call is logged without its arguments.
+
 ### `motebit_recall`
 
 Search the agent's semantic memory using cosine similarity. Served to the motebit's **owner only**, and the owner is the local stdio session. HTTP callers are never the owner, even with a token signed under this motebit's own key. The motebit signs those for workers and servers, so they could be replayed. Every HTTP caller is refused with no memory content.

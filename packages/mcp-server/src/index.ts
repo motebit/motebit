@@ -115,6 +115,24 @@ interface InboundCredentialVerifier {
   verify(token: string): Promise<boolean>;
 }
 
+/**
+ * The result of a peer memory write (#956) — the runtime's
+ * `storePeerMemory` returns this shape. A refusal names only its CLASS:
+ * `governance` (the fixed peer floor refused it) or `input` (a malformed
+ * declared sensitivity). The governor's reason never crosses: it can name
+ * the owner's session tier.
+ */
+export type PeerMemoryWriteResult =
+  { ok: true; node_id: string } | { ok: false; refusal: "governance" | "input" };
+
+/** A value is a well-formed {@link PeerMemoryWriteResult}. Anything else fails closed. */
+export function isPeerMemoryWriteResult(value: unknown): value is PeerMemoryWriteResult {
+  if (value === null || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  if (v["ok"] === true) return typeof v["node_id"] === "string" && v["node_id"] !== "";
+  return v["ok"] === false && (v["refusal"] === "governance" || v["refusal"] === "input");
+}
+
 /** Default verifier: constant-time-ish string comparison against a static token. */
 class StaticTokenVerifier implements InboundCredentialVerifier {
   constructor(private readonly expectedToken: string) {}
@@ -214,7 +232,14 @@ interface MotebitServerDeps {
       created_at?: number;
     }>
   >;
-  storeMemory?(content: string, sensitivity?: string): Promise<{ node_id: string }>;
+  /**
+   * `motebit_remember`'s backend (#956): a governed PEER write. Every
+   * definition delegates to the runtime's `storePeerMemory` (the attached
+   * forwarder to its `peer_memory_store` frame) — fixed peer floor,
+   * hard-coded `peer_agent`, refusal returned as a value with no reason.
+   * Locked by `check-peer-memory-write-chokepoint`.
+   */
+  storeMemory?(content: string, sensitivity?: string): Promise<PeerMemoryWriteResult>;
   handleAgentTask?(
     prompt: string,
     options?: {
@@ -1033,7 +1058,43 @@ export class McpServerAdapter {
               isError: true,
             };
           }
-          const result = await storeMemory(args.content, args.sensitivity);
+          // #956: a refusal is a value, and its text depends only on WHO
+          // asked and the refusal's class — never the governor's reason
+          // (it can name the owner's session tier). Every other principal
+          // gets FOREIGN_REFUSAL_MESSAGE for every cause; the owner (stdio)
+          // reads the class, and their own infrastructure error. A refused
+          // write is logged with EMPTY args: the refused content (a secret,
+          // an injection) never reaches the event log.
+          const owner = servedPrincipal(extra, this.transportKind) === "owner";
+          const refuse = (
+            ownerText: string,
+          ): { content: Array<{ type: "text"; text: string }>; isError: true } => {
+            this.deps.logToolCall("motebit_remember", {}, { ok: false, error: "refused" });
+            return {
+              content: [
+                { type: "text" as const, text: owner ? ownerText : FOREIGN_REFUSAL_MESSAGE },
+              ],
+              isError: true,
+            };
+          };
+          let result: unknown;
+          try {
+            result = await storeMemory(args.content, args.sensitivity);
+          } catch (err: unknown) {
+            return refuse(
+              `Memory write failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          if (!isPeerMemoryWriteResult(result)) {
+            return refuse("Memory write failed: malformed result from the memory backend");
+          }
+          if (!result.ok) {
+            return refuse(
+              result.refusal === "input"
+                ? "Denied: invalid sensitivity"
+                : "Denied: memory rejected by governance",
+            );
+          }
           this.deps.logToolCall("motebit_remember", args, { ok: true, data: result.node_id });
           return fmt({ node_id: result.node_id });
         },

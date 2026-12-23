@@ -5168,6 +5168,8 @@ Sends a message through the AI turn loop: context packing, tool use and memory f
 
 Stores a memory in the motebit's semantic graph. External callers may store only `"none"` sensitivity — attempts to store `"personal"`, `"medical"`, `"financial"`, or `"secret"` memories are denied (fail-closed).
 
+Every write then passes the motebit's memory governance under a fixed floor that the owner's own governance settings never relax: content carrying a secret (an API key, a token, a password) or a prompt-injection pattern is refused and nothing is written, and while the motebit's session is at the Secret tier every write is refused. The memory is stored as `peer_agent` provenance. A refused write returns an error with no reason attached: any caller other than the owner gets `Refused: this motebit cannot serve this request right now.` for every cause, and the owner's local stdio host gets `Denied: memory rejected by governance` (or `Denied: invalid sensitivity` for a sensitivity that is not a level). The refused content is never written to the motebit's event log.
+
 ```json
 { "content": "The deploy key rotates every 90 days", "sensitivity": "none" }
 ```
@@ -5561,6 +5563,10 @@ Store a memory in the agent's semantic memory graph.
 **Output:** JSON with `node_id` of the created memory node.
 
 **Security:** Fail-closed. External callers cannot store high-sensitivity memories. The `EXCLUDED_SENSITIVITIES` set (`personal`, `medical`, `financial`, `secret`) blocks any attempt to write above `"none"` sensitivity from external MCP callers.
+
+**Governance:** every write is evaluated by `MotebitRuntime.storePeerMemory` under a fixed peer floor (secret rejection on, the default persistence threshold), never the owner's governance config. Secret-bearing or prompt-injection content is refused with nothing written; at the Secret session tier every write is refused; a `sensitivity` that is not a sensitivity level (including `""`) is refused. The stored node's provenance is always `peer_agent`.
+
+**Refusal:** `isError: true` with no reason. Any non-owner caller gets `Refused: this motebit cannot serve this request right now.` for every cause, including an infrastructure error. The owner's stdio session gets `Denied: memory rejected by governance`, `Denied: invalid sensitivity`, or `Memory write failed: <error>`. A refused call is logged without its arguments.
 
 ### `motebit_recall`
 

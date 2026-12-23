@@ -2955,6 +2955,145 @@ export async function probeFetch(): Promise<unknown> {
         ),
       ),
   },
+  // ── #956: the peer-memory write chokepoint. Every probe is ADDITIVE —
+  // it adds a site and never replaces an existing one, so a green run
+  // means the gate saw the new site, not that an old one vanished.
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(a) flags a NEW raw service-style write — `runtime.memory.formMemory(...)` in packages/mcp-server/src, the #956 shape (a stranger's motebit_remember content written with no governor). Rule 1 (mcp-server holds no graph write) and Rule 4 (unallowlisted graph write) must fire. writeFixture-and-delete.",
+    perturb: () =>
+      writeFixture(
+        `packages/mcp-server/src/${PROBE_PREFIX}raw_peer_write.ts`,
+        'export const probe = (runtime: any, c: string) =>\n  runtime.memory.formMemory({ content: c, confidence: 0.7, sensitivity: "none" }, []);\n',
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(b) flags a peer-write definition that calls storePeerMemory AND a raw formMemory — the attached `peer_memory_store` arm gains a raw write beside its governed one (the definition count stays four, so only the forbidden-name rule and Rule 4 can catch it). byte-identical restoration on cleanup via mutateFile.",
+    perturb: () =>
+      mutateFile("packages/runtime/src/attached-surface.ts", (src) =>
+        src.replace(
+          '      const content = reqString(kind, params, "content");\n',
+          '      const content = reqString(kind, params, "content");\n      await runtime.memory.formMemory({ content, confidence: 0.7, sensitivity: SensitivityLevel.None, source: "user_stated" }, []);\n',
+        ),
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      '(c) flags a RENAMED peer write that stamps the `"peer_agent"` literal (no `storeMemory` name, no graph-write identifier) — Rule 3, the literal tripwire. writeFixture-and-delete.',
+    perturb: () =>
+      writeFixture(
+        `apps/cli/src/${PROBE_PREFIX}renamed_peer_write.ts`,
+        'export const probe = { rememberForPeer: (sink: { write(x: unknown): void }, c: string) => sink.write({ content: c, source: "peer_agent" }) };\n',
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      '(d) flags a graph write by BRACKET access — `runtime.memory["formMemory"](...)` — which no identifier scan sees; Rule 4 counts the string literal. writeFixture-and-delete.',
+    perturb: () =>
+      writeFixture(
+        `packages/runtime/src/${PROBE_PREFIX}bracket_write.ts`,
+        'export const probe = (runtime: any) => runtime.memory["formMemory"]({}, []);\n',
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(e) flags a FIFTH `storeMemory` definition written as method shorthand with a return-type annotation that bypasses storePeerMemory — Rule 2's exact count and its routes-through-the-chokepoint check. writeFixture-and-delete.",
+    perturb: () =>
+      writeFixture(
+        `apps/cli/src/${PROBE_PREFIX}method_store.ts`,
+        "export const probe = {\n  async storeMemory(c: string): Promise<{ ok: true; node_id: string }> {\n    return { ok: true, node_id: c };\n  },\n};\n",
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(f) flags a FIFTH `storeMemory` definition as a SHORTHAND property inside a multi-line object list — Rule 2's exact count. writeFixture-and-delete.",
+    perturb: () =>
+      writeFixture(
+        `apps/cli/src/${PROBE_PREFIX}shorthand_store.ts`,
+        "const listTools = () => [];\nconst storeMemory = async (c: string) => ({ ok: true as const, node_id: c });\nconst getState = () => ({});\nexport const probe = {\n  listTools,\n  storeMemory,\n  getState,\n};\n",
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(g) flags an unallowlisted `.formMemory(` in apps/cli that stamps `turnMemorySource(...)` — no `peer_agent` literal and no storeMemory name, so only Rule 4's allowlist can catch it (the Rule-3 bypass case). writeFixture-and-delete.",
+    perturb: () =>
+      writeFixture(
+        `apps/cli/src/${PROBE_PREFIX}turn_source_write.ts`,
+        'import { turnMemorySource } from "@motebit/ai-core";\nexport async function probe(rt: any, c: string) {\n  return rt.memory.formMemory({ content: c, confidence: 0.7, sensitivity: "none", source: turnMemorySource({ foreignPrincipal: true, toolCallsSucceeded: 0 }) }, []);\n}\n',
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(h) flags a THIRD raw write inside an allowlisted function — `consolidatePhase` is allowlisted for exactly 2; Rule 4's exact count must refuse a third. byte-identical restoration on cleanup via mutateFile.",
+    perturb: () =>
+      mutateFile("packages/runtime/src/consolidation-cycle.ts", (src) =>
+        src.replace(
+          "  const consolidationProvider = deps.getConsolidationProvider?.() ?? null;\n",
+          "  const consolidationProvider = deps.getConsolidationProvider?.() ?? null;\n  if (ctx.signal.aborted) await deps.memory.formMemory({} as never, []);\n",
+        ),
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(i) flags `formMemoriesFromCandidates` imported and called from apps/cli — the batch formation entry point is a graph write too (Rule 4 name set). writeFixture-and-delete.",
+    perturb: () =>
+      writeFixture(
+        `apps/cli/src/${PROBE_PREFIX}batch_write.ts`,
+        'import { formMemoriesFromCandidates } from "@motebit/memory-graph";\nexport const probe = (d: any) => formMemoriesFromCandidates(d, [], []);\n',
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(j) flags a graph write through `.formMemory.call(...)` — the identifier sits under a `.call` receiver, not a direct call. writeFixture-and-delete.",
+    perturb: () =>
+      writeFixture(
+        `packages/runtime/src/${PROBE_PREFIX}call_write.ts`,
+        "export const probe = (rt: any, c: unknown) => rt.memory.formMemory.call(rt.memory, c, []);\n",
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(k) flags a raw graph write in a `.tsx` file — the scan covers .ts/.tsx/.mts/.cts, not .ts alone. writeFixture-and-delete.",
+    perturb: () =>
+      writeFixture(
+        `apps/web/src/${PROBE_PREFIX}tsx_write.tsx`,
+        "export const Probe = (props: { rt: any }) => {\n  void props.rt.memory.formMemory({}, []);\n  return <div />;\n};\n",
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      "(l) flags a peer-write definition that calls storePeerMemory and then `supersedeMemoryByNodeId` — the supersede write is in the forbidden union (Rule 1 ∪ Rule 4) and the Rule-4 name set (v6 M1). The attached arm gains the call; the definition count stays four. byte-identical restoration on cleanup via mutateFile.",
+    perturb: () =>
+      mutateFile("packages/runtime/src/attached-surface.ts", (src) =>
+        src.replace(
+          '      const content = reqString(kind, params, "content");\n',
+          '      const content = reqString(kind, params, "content");\n      await runtime.memory.supersedeMemoryByNodeId("n", content, [], undefined as never);\n',
+        ),
+      ),
+  },
+  {
+    script: "check-peer-memory-write-chokepoint",
+    proves:
+      '(m) flags a graph write whose name is laundered through a const — `const k = "formMemory" as const; runtime.memory[k](...)` — no identifier and no bracket literal at the call; Rule 4 counts the string literal wherever it sits (v6 L2). writeFixture-and-delete.',
+    perturb: () =>
+      writeFixture(
+        `packages/runtime/src/${PROBE_PREFIX}const_key_write.ts`,
+        'const k = "formMemory" as const;\nexport const probe = (runtime: any) => runtime.memory[k]({}, []);\n',
+      ),
+  },
   {
     script: "check-agent-revocation-reason-canonical",
     proves:

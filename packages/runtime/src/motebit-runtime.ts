@@ -47,6 +47,7 @@ import {
   SensitivityLevel,
   rankSensitivity,
   maxSensitivity,
+  isSensitivityLevel,
   RiskLevel,
   modelCapabilityTier,
 } from "@motebit/sdk";
@@ -295,6 +296,8 @@ import type { DeviceCapability } from "@motebit/sdk";
 import {
   PolicyGate,
   MemoryGovernor,
+  MemoryClass,
+  DEFAULT_MEMORY_GOVERNANCE,
   ChainedAuditSink,
   classifyTool,
   InMemoryGrantSpendStore,
@@ -672,6 +675,17 @@ export class MotebitRuntime {
     import("@motebit/protocol").TurnContext["verifiedGrant"]
   > | null = null;
   memoryGovernor: MemoryGovernor;
+  /**
+   * The FIXED peer floor (#956 D1): the governor every peer memory write
+   * (`storePeerMemory`) is evaluated under. Built from the defaults with
+   * secret rejection on, never from the owner's governance config, and
+   * never swapped by `updateMemoryGovernance` — a stranger's write must not
+   * inherit the owner's relaxations of their own memory.
+   */
+  private readonly peerMemoryGovernor = new MemoryGovernor({
+    ...DEFAULT_MEMORY_GOVERNANCE,
+    rejectSecrets: true,
+  });
 
   private renderer: RenderAdapter;
   private provider: StreamingProvider | null;
@@ -2828,6 +2842,75 @@ export class MotebitRuntime {
    */
   interiorWriteSensitivity(): SensitivityLevel {
     return derivedSensitivity(this.getEffectiveSessionSensitivity());
+  }
+
+  /**
+   * The ONE governed write a remote or peer caller's memory takes (#956):
+   * `motebit_remember` on every door — the in-process daemon, the attached
+   * frame (`peer_memory_store`) and `wireServerDeps` — calls this and holds
+   * no raw graph write of its own (`check-peer-memory-write-chokepoint`).
+   *
+   * In one body, in order:
+   *  1. a declared sensitivity that is not a sensitivity level (including
+   *     `""`) is refused as `input` — never silently floored (D4);
+   *  2. the stamp is the session's write tier, or the declared tier when
+   *     higher — never below `interiorWriteSensitivity()`;
+   *  3. the candidate is evaluated under the FIXED peer floor
+   *     (`peerMemoryGovernor`, D1), never the owner's governance config;
+   *  4. only a `PERSISTENT` decision is written (D2/D3): `EPHEMERAL`
+   *     (injection-capped, below threshold), `REJECTED`, a missing decision
+   *     or a throwing evaluation are all refused as `governance` — before
+   *     anything is embedded;
+   *  5. provenance is hard-coded `peer_agent`, never caller-derived.
+   *
+   * A refusal is a VALUE, and carries no reason: the governor's reason can
+   * name the owner's session tier, so it never leaves the runtime. Errors
+   * from `embed` or the graph write propagate (infrastructure, not policy).
+   */
+  async storePeerMemory(
+    content: string,
+    declaredSensitivity: unknown,
+    embed: (text: string, sensitivity: SensitivityLevel) => Promise<number[]>,
+  ): Promise<{ ok: true; node_id: string } | { ok: false; refusal: "governance" | "input" }> {
+    if (
+      declaredSensitivity !== undefined &&
+      (typeof declaredSensitivity !== "string" || !isSensitivityLevel(declaredSensitivity))
+    ) {
+      return { ok: false, refusal: "input" };
+    }
+    const writeTier = this.interiorWriteSensitivity();
+    const candidate = {
+      content,
+      confidence: 0.7,
+      sensitivity:
+        declaredSensitivity === undefined
+          ? writeTier
+          : maxSensitivity(writeTier, declaredSensitivity),
+    };
+    let decision: import("@motebit/policy").MemoryDecision | undefined;
+    try {
+      decision = this.peerMemoryGovernor.evaluate([candidate])[0];
+    } catch {
+      return { ok: false, refusal: "governance" };
+    }
+    if (decision === undefined || decision.memoryClass !== MemoryClass.PERSISTENT) {
+      return { ok: false, refusal: "governance" };
+    }
+    const governed = decision.candidate;
+    const embedding = await embed(governed.content, governed.sensitivity);
+    // Field by field, never a spread: only what the governor decided crosses
+    // into the graph, and the provenance is this line's, never the candidate's.
+    const node = await this.memory.formMemory(
+      {
+        content: governed.content,
+        confidence: governed.confidence,
+        sensitivity: governed.sensitivity,
+        ...(governed.memory_type !== undefined ? { memory_type: governed.memory_type } : {}),
+        source: "peer_agent",
+      },
+      embedding,
+    );
+    return { ok: true, node_id: node.node_id };
   }
 
   /** Return the execution manifest produced by the last `executePlan()` call. */

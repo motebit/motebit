@@ -1150,6 +1150,12 @@ const GATES: ReadonlyArray<Gate> = [
       "a CLI with no sync key builds no relay sync transport: every `HttpEventStoreAdapter`, `HttpPlanSyncAdapter`, `HttpConversationSyncAdapter` and `WebSocketEventStoreAdapter` in apps/cli/src is constructed inside the keyed factory (apps/cli/src/relay-sync-socket.ts), in an exported function that returns null when `opts.encKey` is absent. Until 2026-11-30 a keyless CLI (no passphrase, a failed decrypt) fell back to raw transports at seven sites — the event transport, plan sync, the REPL's event remote, the delegate push, the daemon's HTTP fallback and socket, serve, and the REPL's /sync — so everything it wrote reached the relay in plaintext. Now it prints `sync paused: unlock the identity to enable encrypted sync` and runs offline, and the daemon holds no socket. Nothing fails when a new door builds a raw adapter: the push succeeds and the tests pass. Invariant #184, added 2026-11-30",
     script: "check-cli-keyed-sync",
   },
+  {
+    name: "check-peer-memory-write-chokepoint",
+    defends:
+      'a remote or peer caller\'s memory write has ONE door, MotebitRuntime.storePeerMemory (fixed peer governance floor, PERSISTENT only, hard-coded peer_agent, reason-free refusal value): mcp-server holds no graph-mutating name, exactly four peer-write definitions exist (three call storePeerMemory, the attached forwarder calls client.act("peer_memory_store")), the "peer_agent" literal appears only in storePeerMemory / turnMemorySource / the registry declarations, and every formMemory / consolidateAndForm / formMemoriesFromCandidates / supersedeMemoryByNodeId use outside memory-graph sits under an exact-count file#enclosingDeclaration allowlist (TypeScript AST). Born from #956: the service path wrote a stranger\'s motebit_remember content into the owner\'s graph with no governor (an AWS key or an injection stored at 0.7). Invariant #185, added 2026-12-22',
+    script: "check-peer-memory-write-chokepoint",
+  },
 ];
 
 interface Result {

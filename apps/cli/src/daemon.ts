@@ -31,13 +31,14 @@ import {
   SensitivityLevel,
   AgentTaskStatus,
   DeviceCapability,
-  isSensitivityLevel,
-  maxSensitivity,
 } from "@motebit/sdk";
 import { mintAudienceToken, verifySignedToken, secureErase } from "@motebit/encryption";
 import { verify, identityVerifyOutcome, governanceToPolicyConfig } from "@motebit/identity-file";
-import { McpServerAdapter, assertOwnerPrincipal } from "@motebit/mcp-server";
-import { MemoryClass } from "@motebit/policy";
+import {
+  McpServerAdapter,
+  assertOwnerPrincipal,
+  isPeerMemoryWriteResult,
+} from "@motebit/mcp-server";
 import type { GrantSpendStore } from "@motebit/policy";
 import type {
   MotebitServerDeps,
@@ -888,6 +889,45 @@ export async function handleRun(config: CliConfig): Promise<void> {
 }
 
 /**
+ * `motebit_remember`'s backend on the in-process serve path (#956): the
+ * runtime's one governed peer write — fixed peer floor, tier stamp,
+ * hard-coded `peer_agent`, refusal returned as a value. No governance or
+ * graph write lives here (`check-peer-memory-write-chokepoint`).
+ */
+export function inProcessPeerMemoryDeps(
+  runtime: Pick<MotebitRuntime, "storePeerMemory">,
+): Pick<MotebitServerDeps, "storeMemory"> {
+  return {
+    storeMemory: async (content: string, sensitivity?: string) =>
+      runtime.storePeerMemory(content, sensitivity, embedText),
+  };
+}
+
+/**
+ * `motebit_remember`'s backend on the attached serve path (#956): forwards
+ * to the coordinator's `peer_memory_store` frame, which runs
+ * `storePeerMemory` there. The frame's answer is the result union; anything
+ * else (an old coordinator's "unknown attached act kind", a malformed
+ * answer) fails closed — the adapter maps the throw to a refusal.
+ */
+export function attachedPeerMemoryDeps(
+  client: Pick<import("@motebit/runtime-host").RuntimeHostClient, "act">,
+): Pick<MotebitServerDeps, "storeMemory"> {
+  return {
+    storeMemory: async (content: string, sensitivity?: string) => {
+      const result: unknown = await client.act("peer_memory_store", {
+        content,
+        ...(sensitivity !== undefined ? { sensitivity } : {}),
+      });
+      if (!isPeerMemoryWriteResult(result)) {
+        throw new Error("peer_memory_store: unrecognised result from the coordinator");
+      }
+      return result;
+    },
+  };
+}
+
+/**
  * `motebit serve` attached: an MCP frontend over the coordinator's
  * interior (daemon-desktop unification, attach-mode parity). No
  * database handle, no runtime construction, no relay registration, no
@@ -896,9 +936,9 @@ export async function handleRun(config: CliConfig): Promise<void> {
  * attached reads/acts. `motebit_task` is deliberately absent: signing
  * authority never proxies over the socket. Tool execution is
  * policy-gated on the coordinator regardless of this process's
- * pre-flight (`tool_execute` re-validates), and memory writes run the
- * coordinator's governance with hardcoded `peer_agent` provenance —
- * identical to the local serve path.
+ * pre-flight (`tool_execute` re-validates), and a memory write is the
+ * coordinator's `storePeerMemory` (its `peer_memory_store` frame) — the
+ * same governed peer write as the local serve path (#956).
  */
 async function runServeAttached(
   client: import("@motebit/runtime-host").RuntimeHostClient,
@@ -997,11 +1037,7 @@ async function runServeAttached(
       }));
     },
 
-    storeMemory: async (content: string, sensitivity?: string) =>
-      (await client.act("memory_store", {
-        content,
-        ...(sensitivity !== undefined ? { sensitivity } : {}),
-      })) as { node_id: string },
+    ...attachedPeerMemoryDeps(client),
 
     verifySignedToken: async (token: string, publicKey: Uint8Array) => {
       return verifySignedToken(token, publicKey);
@@ -1381,36 +1417,7 @@ export async function handleServe(config: CliConfig): Promise<void> {
       }));
     },
 
-    storeMemory: async (content: string, sensitivity?: string) => {
-      // Run through MemoryGovernor for injection defense — external callers
-      // must not bypass the same governance the agentic loop enforces.
-      // The caller's declared tier, never below the session's write tier;
-      // undeclared or malformed = the write tier, never a default `none`.
-      const writeTier = runtime.interiorWriteSensitivity();
-      const candidate = {
-        content,
-        confidence: 0.7,
-        sensitivity: isSensitivityLevel(sensitivity)
-          ? maxSensitivity(writeTier, sensitivity)
-          : writeTier,
-      };
-      const decisions = runtime.memoryGovernor.evaluate([candidate]);
-      const decision = decisions[0];
-      if (!decision || decision.memoryClass === MemoryClass.REJECTED) {
-        throw new Error(`Memory rejected by governance: ${decision?.reason ?? "unknown"}`);
-      }
-      // Use the (possibly confidence-capped) candidate from the decision.
-      // Provenance: an external caller's write is ALWAYS peer_agent —
-      // hard-coded after governance, never caller-derived
-      // (docs/doctrine/memory-provenance.md).
-      const governedCandidate = decision.candidate;
-      const embedding = await embedText(governedCandidate.content);
-      const node = await runtime.memory.formMemory(
-        { ...governedCandidate, source: "peer_agent" },
-        embedding,
-      );
-      return { node_id: node.node_id };
-    },
+    ...inProcessPeerMemoryDeps(runtime),
 
     // Mutual auth: inject verifySignedToken for motebit caller verification
     verifySignedToken: async (token: string, publicKey: Uint8Array) => {

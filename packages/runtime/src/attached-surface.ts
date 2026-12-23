@@ -21,14 +21,8 @@
  */
 
 import { embedText } from "@motebit/memory-graph";
-import { MemoryClass, FOREIGN_REFUSAL_MESSAGE } from "@motebit/policy";
-import {
-  AgentTrustLevel,
-  EventType,
-  SensitivityLevel,
-  isSensitivityLevel,
-  maxSensitivity,
-} from "@motebit/sdk";
+import { FOREIGN_REFUSAL_MESSAGE } from "@motebit/policy";
+import { AgentTrustLevel, EventType, SensitivityLevel, isSensitivityLevel } from "@motebit/sdk";
 import type { TurnContext } from "@motebit/sdk";
 import { COMMAND_DEFINITIONS, executeCommand } from "./commands/index.js";
 import type { MotebitRuntime } from "./motebit-runtime.js";
@@ -62,11 +56,12 @@ export const ATTACHED_ACT_KINDS = [
   "command_execute",
   // Attached `motebit serve`: tool execution is policy-gated HERE (the
   // coordinator never trusts that a frontend ran the pre-flight);
-  // memory writes run the same governance + hardcoded peer_agent
-  // provenance as the local serve path; usage logging is a narrow
-  // typed event, never a wire-supplied event row:
+  // a peer memory write runs `storePeerMemory` (the fixed peer floor,
+  // refusal returned as data — #956; the retired `memory_store` kind,
+  // whose result was `{ node_id }`, is now unknown and refused); usage
+  // logging is a narrow typed event, never a wire-supplied event row:
   "tool_execute",
-  "memory_store",
+  "peer_memory_store",
   "tool_used_log",
 ] as const;
 export type AttachedActKind = (typeof ATTACHED_ACT_KINDS)[number];
@@ -399,35 +394,14 @@ export async function resolveAttachedAct(
           runtime.servedToolCall(params["principal"] === "owner" ? "owner" : "other"),
         );
     }
-    case "memory_store": {
+    case "peer_memory_store": {
+      // #956: the coordinator's ONE governed peer write. The fixed peer
+      // floor, the tier stamp, the malformed-sensitivity refusal and the
+      // hard-coded `peer_agent` provenance all live in `storePeerMemory`;
+      // its refusal is returned AS DATA (`{ ok: false, refusal }`, no
+      // reason), so it survives the socket without the owner's state.
       const content = reqString(kind, params, "content");
-      const sensitivityRaw = params["sensitivity"];
-      // Stamped at the session's write tier, or the frontend's declared tier
-      // when higher — never below the session's, never a default `none`.
-      let sensitivity: SensitivityLevel = runtime.interiorWriteSensitivity();
-      if (sensitivityRaw !== undefined) {
-        if (typeof sensitivityRaw !== "string" || !isSensitivityLevel(sensitivityRaw)) {
-          throw bad(kind, 'param "sensitivity" is not a sensitivity level');
-        }
-        sensitivity = maxSensitivity(sensitivity, sensitivityRaw);
-      }
-      // Same governance choke point as the local serve path; provenance
-      // is HARDCODED peer_agent after governance — an external MCP
-      // caller's write is never user_stated, and never caller-derived
-      // (docs/doctrine/memory-provenance.md).
-      const candidate = { content, confidence: 0.7, sensitivity };
-      const decisions = runtime.memoryGovernor.evaluate([candidate]);
-      const decision = decisions[0];
-      if (!decision || decision.memoryClass === MemoryClass.REJECTED) {
-        throw bad(kind, `memory rejected by governance: ${decision?.reason ?? "unknown"}`);
-      }
-      const governed = decision.candidate;
-      const embedding = await embedText(governed.content, governed.sensitivity);
-      const node = await runtime.memory.formMemory(
-        { ...governed, source: "peer_agent" },
-        embedding,
-      );
-      return { node_id: node.node_id };
+      return runtime.storePeerMemory(content, params["sensitivity"], embedText);
     }
     case "tool_used_log": {
       const tool = reqString(kind, params, "tool");
