@@ -190,7 +190,7 @@ const TAMPERS: TamperEntry[] = [
     edits: [
       {
         file: ADAPTER,
-        from: "            return refuse(\n              `Memory write failed: ${err instanceof Error ? err.message : String(err)}`,\n            );",
+        from: "            return refuseRemember(\n              `Memory write failed: ${err instanceof Error ? err.message : String(err)}`,\n            );",
         to: "            throw err;",
       },
     ],
