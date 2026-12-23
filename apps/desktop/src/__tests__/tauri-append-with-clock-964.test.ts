@@ -20,6 +20,7 @@ import { EventType } from "@motebit/sdk";
 import type { EventLogEntry } from "@motebit/sdk";
 
 const MOTEBIT_ID = "motebit-964";
+const SECRET = "SECRET-DIAGNOSIS-964";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -137,5 +138,68 @@ describe("TauriEventStore appendWithClock (#964)", () => {
     expect(await store.appendWithClock(entry("a"))).toBe(1);
     expect(await store.appendWithClock({ ...entry("other"), motebit_id: "motebit-other" })).toBe(1);
     expect(await store.appendWithClock(entry("b"))).toBe(2);
+  });
+
+  // The clock path decides the stored payload in the same INSERT, as `append`
+  // does (storedPayloadSql), and keeps the tombstoned flag it was given.
+  it("an appendWithClock for a deleted node stores it redacted, with the tombstoned flag append stores", async () => {
+    const { invoke } = fileInvoke();
+    const adapter = new TauriEventStore(invoke);
+    const store = new EventStore(adapter);
+    await adapter.redactMemoryContent(MOTEBIT_ID, "n1");
+
+    const formed = (id: string, tombstoned: boolean) => ({
+      event_id: id,
+      motebit_id: MOTEBIT_ID,
+      timestamp: Date.now(),
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: SECRET },
+      tombstoned,
+    });
+    await store.appendWithClock(formed("clock-live", false));
+    await store.appendWithClock(formed("clock-tomb", true));
+    await store.append({ ...formed("append-live", false), version_clock: 50 });
+    await store.append({ ...formed("append-tomb", true), version_clock: 51 });
+
+    const rows = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(rows).toHaveLength(4);
+    expect(JSON.stringify(rows)).not.toContain(SECRET);
+    const byId = new Map(rows.map((e) => [e.event_id, e]));
+    for (const kind of ["live", "tomb"]) {
+      const viaClock = byId.get(`clock-${kind}`)!;
+      const viaAppend = byId.get(`append-${kind}`)!;
+      expect(viaClock.payload).toMatchObject({ content: "[REDACTED]", redacted_reason: "deleted" });
+      expect(viaClock.payload).toEqual(viaAppend.payload);
+      expect(viaClock.tombstoned).toBe(viaAppend.tombstoned);
+    }
+    expect(byId.get("clock-live")!.tombstoned).toBe(false);
+    expect(byId.get("clock-tomb")!.tombstoned).toBe(true);
+  });
+
+  // A desktop booting on a file without the tombstone table (the CLI's file,
+  // past the desktop's v11) relies on the store's own ensure. The constructor
+  // starts it in the background; appendWithClock must wait for it, not race it.
+  it("appendWithClock on a file with no tombstone table waits for the store's ensure", async () => {
+    const { invoke } = fileInvoke();
+    // IPC latency on the DDL only: the background ensure is still in flight
+    // when appendWithClock's INSERT (which reads deleted_memory_nodes) is sent.
+    const slowDdl: InvokeFn = async <T>(cmd: string, args?: Record<string, unknown>) => {
+      if (String(args?.sql).trimStart().startsWith("CREATE TABLE")) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return invoke<T>(cmd, args);
+    };
+    const store = new EventStore(new TauriEventStore(slowDdl));
+    const clock = await store.appendWithClock({
+      event_id: "first",
+      motebit_id: MOTEBIT_ID,
+      timestamp: Date.now(),
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: "kept" },
+      tombstoned: false,
+    });
+    expect(clock).toBe(1);
+    const rows = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(rows.map((e) => e.payload.content)).toEqual(["kept"]);
   });
 });

@@ -48,6 +48,7 @@ const requireFromPersistence = createRequire(
 const Database = requireFromPersistence("better-sqlite3") as new (path: string) => BetterDb;
 
 const MOTEBIT_ID = "motebit-964";
+const SECRET = "SECRET-DIAGNOSIS-964";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -87,6 +88,7 @@ function fileHandle() {
         after(db.prepare(sql).get(...params) ?? null),
     },
     afterNext: (fn: (raw: BetterDb) => void) => (hook = fn),
+    raw: db,
   };
 }
 
@@ -178,5 +180,64 @@ describe("ExpoSqliteEventStore appendWithClock (#964)", () => {
     expect(await store.appendWithClock(entry("a"))).toBe(1);
     expect(await store.appendWithClock({ ...entry("other"), motebit_id: "motebit-other" })).toBe(1);
     expect(await store.appendWithClock(entry("b"))).toBe(2);
+  });
+
+  // The clock path decides the stored payload in the same INSERT, as `append`
+  // does (storedPayloadSql), and keeps the tombstoned flag it was given.
+  it("an appendWithClock for a deleted node stores it redacted, with the tombstoned flag append stores", async () => {
+    const { handle, raw } = fileHandle();
+    const adapter = new ExpoSqliteEventStore(handle as never);
+    const store = new EventStore(adapter);
+    await adapter.redactMemoryContent(MOTEBIT_ID, "n1");
+
+    const formed = (id: string, tombstoned: boolean) => ({
+      event_id: id,
+      motebit_id: MOTEBIT_ID,
+      timestamp: Date.now(),
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: SECRET },
+      tombstoned,
+    });
+    await store.appendWithClock(formed("clock-live", false));
+    await store.appendWithClock(formed("clock-tomb", true));
+    await store.append({ ...formed("append-live", false), version_clock: 50 });
+    await store.append({ ...formed("append-tomb", true), version_clock: 51 });
+
+    const stored = raw
+      .prepare("SELECT event_id, payload, tombstoned FROM events WHERE motebit_id = ?")
+      .all(MOTEBIT_ID) as { event_id: string; payload: string; tombstoned: number }[];
+    expect(stored).toHaveLength(4);
+    expect(JSON.stringify(stored)).not.toContain(SECRET);
+    const byId = new Map(stored.map((r) => [r.event_id, r]));
+    for (const kind of ["live", "tomb"]) {
+      const viaClock = byId.get(`clock-${kind}`)!;
+      const viaAppend = byId.get(`append-${kind}`)!;
+      expect(JSON.parse(viaClock.payload)).toMatchObject({
+        content: "[REDACTED]",
+        redacted_reason: "deleted",
+      });
+      expect(viaClock.payload).toBe(viaAppend.payload);
+      expect(viaClock.tombstoned).toBe(viaAppend.tombstoned);
+    }
+    expect(byId.get("clock-live")!.tombstoned).toBe(0);
+    expect(byId.get("clock-tomb")!.tombstoned).toBe(1);
+  });
+
+  // No migration-created tombstone table: the store's own ensure must run
+  // before the INSERT that reads deleted_memory_nodes.
+  it("appendWithClock on a database with no tombstone table creates it first", async () => {
+    const { handle } = fileHandle();
+    const store = new EventStore(new ExpoSqliteEventStore(handle as never));
+    const clock = await store.appendWithClock({
+      event_id: "first",
+      motebit_id: MOTEBIT_ID,
+      timestamp: Date.now(),
+      event_type: EventType.MemoryFormed,
+      payload: { node_id: "n1", content: "kept" },
+      tombstoned: false,
+    });
+    expect(clock).toBe(1);
+    const rows = await store.query({ motebit_id: MOTEBIT_ID });
+    expect(rows.map((e) => e.payload.content)).toEqual(["kept"]);
   });
 });
