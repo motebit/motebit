@@ -224,6 +224,41 @@ export class TauriEventStore implements EventStoreAdapter {
     );
   }
 
+  async appendWithClock(entry: Omit<EventLogEntry, "version_clock">): Promise<number> {
+    // Atomic clock assignment (#964), mirroring SqliteEventStore: the clock is
+    // COALESCE(MAX(version_clock), 0) + 1 computed INSIDE the one INSERT (one
+    // IPC, one statement, which holds SQLite's write lock from its start), so
+    // no concurrent append or sync can land between reading the max and the
+    // write. Without this, EventStore.appendWithClock falls back to a
+    // separate read-max then append, and an event appended while a sync moves
+    // the push cursor can land at or below that cursor and is never pushed.
+    // The payload is decided in the same statement (see append).
+    const payload = storedPayloadSql(entry);
+    if (payload.expr !== "?") await this.ensureTombstoneTable();
+    await dbExecute(
+      this.invoke,
+      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
+       VALUES (?, ?, ?, ?, ${payload.expr}, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`,
+      [
+        entry.event_id,
+        entry.motebit_id,
+        entry.device_id ?? null,
+        entry.event_type,
+        ...payload.params,
+        entry.motebit_id, // for the subquery WHERE clause
+        entry.timestamp,
+        entry.tombstoned ? 1 : 0,
+      ],
+    );
+    // The assigned clock: the row just inserted, or the existing one if deduped.
+    const rows = await dbQuery<{ version_clock: number }>(
+      this.invoke,
+      "SELECT version_clock FROM events WHERE event_id = ?",
+      [entry.event_id],
+    );
+    return rows[0]?.version_clock ?? 0;
+  }
+
   async query(filter: EventFilter): Promise<EventLogEntry[]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
