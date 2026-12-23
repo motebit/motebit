@@ -140,10 +140,10 @@ importers:
     dependencies:
       '@hono/node-server':
         specifier: '>=1.19.19 <2.0.0'
-        version: 1.19.19(hono@4.13.13)
+        version: 1.19.19(hono@4.13.26)
       '@hono/node-ws':
         specifier: ^1.3.1
-        version: 1.3.1(@hono/node-server@1.19.19(hono@4.13.13))(bufferutil@4.1.0)(hono@4.13.13)(utf-8-validate@6.0.6)
+        version: 1.3.1(@hono/node-server@1.19.19(hono@4.13.26))(bufferutil@4.1.0)(hono@4.13.26)(utf-8-validate@6.0.6)
       '@modelcontextprotocol/sdk':
         specifier: ^1.31.0
         version: 1.32.1(zod@4.6.7)
@@ -176,13 +176,13 @@ importers:
         version: 2.22.0
       '@x402/hono':
         specifier: ^2.22.0
-        version: 2.22.0(bufferutil@4.1.0)(ethers@6.16.0(bufferutil@4.1.0)(utf-8-validate@6.0.6))(hono@4.13.13)(typescript@5.9.3)(utf-8-validate@6.0.6)
+        version: 2.22.0(bufferutil@4.1.0)(ethers@6.16.0(bufferutil@4.1.0)(utf-8-validate@6.0.6))(hono@4.13.26)(typescript@5.9.3)(utf-8-validate@6.0.6)
       better-sqlite3:
         specifier: ^12.11.1
         version: 12.11.1
       hono:
         specifier: '>=4.13.5 <5.0.0'
-        version: 4.13.13
+        version: 4.13.26
       sql.js:
         specifier: ^1.14.2
         version: 1.14.2
@@ -439,7 +439,7 @@ importers:
     devDependencies:
       '@hono/node-server':
         specifier: '>=1.19.19 <2.0.0'
-        version: 1.19.19(hono@4.13.13)
+        version: 1.19.19(hono@4.13.26)
       '@motebit/relay':
         specifier: workspace:*
         version: link:../../services/relay
@@ -787,7 +787,7 @@ importers:
         version: 7.29.7(@babel/core@7.29.7)
       '@hono/node-server':
         specifier: '>=1.19.19 <2.0.0'
-        version: 1.19.19(hono@4.13.13)
+        version: 1.19.19(hono@4.13.26)
       '@motebit/crypto':
         specifier: workspace:*
         version: link:../../packages/crypto
@@ -924,7 +924,7 @@ importers:
     devDependencies:
       '@hono/node-server':
         specifier: '>=1.19.19 <2.0.0'
-        version: 1.19.19(hono@4.13.13)
+        version: 1.19.19(hono@4.13.26)
       '@motebit/relay':
         specifier: workspace:*
         version: link:../../services/relay
@@ -1077,7 +1077,7 @@ importers:
     devDependencies:
       '@hono/node-server':
         specifier: '>=1.19.19 <2.0.0'
-        version: 1.19.19(hono@4.13.13)
+        version: 1.19.19(hono@4.13.26)
       '@motebit/relay':
         specifier: workspace:*
         version: link:../../services/relay
@@ -2495,7 +2495,7 @@ importers:
     dependencies:
       '@hono/node-server':
         specifier: '>=1.19.19 <2.0.0'
-        version: 1.19.19(hono@4.13.13)
+        version: 1.19.19(hono@4.13.26)
       '@motebit/crypto':
         specifier: workspace:*
         version: link:../../packages/crypto
@@ -2507,7 +2507,7 @@ importers:
         version: link:../../packages/sdk
       hono:
         specifier: '>=4.13.5 <5.0.0'
-        version: 4.13.13
+        version: 4.13.26
       playwright-core:
         specifier: ^1.62.1
         version: 1.62.1
@@ -2717,10 +2717,10 @@ importers:
         version: 2.1.0(bufferutil@4.1.0)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@6.0.6)
       '@hono/node-server':
         specifier: '>=1.19.19 <2.0.0'
-        version: 1.19.19(hono@4.13.13)
+        version: 1.19.19(hono@4.13.26)
       '@hono/node-ws':
         specifier: ^1.3.1
-        version: 1.3.1(@hono/node-server@1.19.19(hono@4.13.13))(bufferutil@4.1.0)(hono@4.13.13)(utf-8-validate@6.0.6)
+        version: 1.3.1(@hono/node-server@1.19.19(hono@4.13.26))(bufferutil@4.1.0)(hono@4.13.26)(utf-8-validate@6.0.6)
       '@motebit/circuit-breaker':
         specifier: workspace:*
         version: link:../../packages/circuit-breaker
@@ -2777,13 +2777,13 @@ importers:
         version: 2.22.0(bufferutil@4.1.0)(typescript@5.9.3)(utf-8-validate@6.0.6)
       '@x402/hono':
         specifier: ^2.22.0
-        version: 2.22.0(bufferutil@4.1.0)(ethers@6.16.0(bufferutil@4.1.0)(utf-8-validate@6.0.6))(hono@4.13.13)(typescript@5.9.3)(utf-8-validate@6.0.6)
+        version: 2.22.0(bufferutil@4.1.0)(ethers@6.16.0(bufferutil@4.1.0)(utf-8-validate@6.0.6))(hono@4.13.26)(typescript@5.9.3)(utf-8-validate@6.0.6)
       better-sqlite3:
         specifier: ^12.11.1
         version: 12.11.1
       hono:
         specifier: '>=4.13.5 <5.0.0'
-        version: 4.13.13
+        version: 4.13.26
       stripe:
         specifier: ^22.5.0
         version: 22.5.0(@types/node@22.20.5)
@@ -8541,6 +8541,7 @@ packages:
 
   fontfaceobserver@2.3.0:
     resolution: {integrity: sha512-6FPvD/IVyT4ZlNe7Wcn5Fb/4ChigpucKYSvD6a+0iMoLn2inpo711eyIcKjmDtE5XNcgAkSH9uN/nfAeZzHEfg==}
+    deprecated: No longer maintained. All modern browsers support the CSS Font Loading API (document.fonts and FontFace); use that instead.
 
   for-each@0.3.5:
     resolution: {integrity: sha512-dKx12eRCVIzqCxFGplyFKJMPvLEWgmNtUrpTiJIR5u97zEhRG8ySrtboPHZXx7daLxQVrl643cTzbab2tkQjxg==}
@@ -8947,8 +8948,8 @@ packages:
   highlight.js@10.7.3:
     resolution: {integrity: sha512-tzcUFauisWKNHaRkN4Wjl/ZA07gENAjFl3J/c480dprkGTg5EQstgaNFqBfUqCq54kZRIEcreTsAgF/m2quD7A==}
 
-  hono@4.13.13:
-    resolution: {integrity: sha512-CQ46U0ZkAGmbT/4UxdzzGJpacP2IeKgY4a5/tOI9AABbpOMfK739wfDXmv1usCk+3RkKj1hQy4/fjhiwa2xlrA==}
+  hono@4.13.26:
+    resolution: {integrity: sha512-VHFrQfA69ha3J0bpxZ0P0GgoKVv6vMH6kmhYC5jmWfRrDt3z5GspR7UrCSyDAc63reI9VvsfdWvPUXjzNU3xYQ==}
     engines: {node: '>=16.9.0'}
 
   hosted-git-info@7.0.2:
@@ -12051,8 +12052,8 @@ packages:
       utf-8-validate:
         optional: true
 
-  ws@8.23.3:
-    resolution: {integrity: sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -13682,14 +13683,14 @@ snapshots:
 
   '@fumari/image-size@0.1.0': {}
 
-  '@hono/node-server@1.19.19(hono@4.13.13)':
+  '@hono/node-server@1.19.19(hono@4.13.26)':
     dependencies:
-      hono: 4.13.13
+      hono: 4.13.26
 
-  '@hono/node-ws@1.3.1(@hono/node-server@1.19.19(hono@4.13.13))(bufferutil@4.1.0)(hono@4.13.13)(utf-8-validate@6.0.6)':
+  '@hono/node-ws@1.3.1(@hono/node-server@1.19.19(hono@4.13.26))(bufferutil@4.1.0)(hono@4.13.26)(utf-8-validate@6.0.6)':
     dependencies:
-      '@hono/node-server': 1.19.19(hono@4.13.13)
-      hono: 4.13.13
+      '@hono/node-server': 1.19.19(hono@4.13.26)
+      hono: 4.13.26
       ws: 8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)
     transitivePeerDependencies:
       - bufferutil
@@ -14035,7 +14036,7 @@ snapshots:
 
   '@modelcontextprotocol/sdk@1.32.1(zod@4.6.7)':
     dependencies:
-      '@hono/node-server': 1.19.19(hono@4.13.13)
+      '@hono/node-server': 1.19.19(hono@4.13.26)
       ajv: 8.20.0
       ajv-formats: 3.0.1(ajv@8.20.0)
       content-type: 1.0.5
@@ -14045,7 +14046,7 @@ snapshots:
       eventsource-parser: 3.1.1
       express: 5.2.1
       express-rate-limit: 8.6.2(express@5.2.1)
-      hono: 4.13.13
+      hono: 4.13.26
       jose: 6.2.10
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
@@ -16664,11 +16665,11 @@ snapshots:
     dependencies:
       '@x402/core': 2.22.0
 
-  '@x402/hono@2.22.0(bufferutil@4.1.0)(ethers@6.16.0(bufferutil@4.1.0)(utf-8-validate@6.0.6))(hono@4.13.13)(typescript@5.9.3)(utf-8-validate@6.0.6)':
+  '@x402/hono@2.22.0(bufferutil@4.1.0)(ethers@6.16.0(bufferutil@4.1.0)(utf-8-validate@6.0.6))(hono@4.13.26)(typescript@5.9.3)(utf-8-validate@6.0.6)':
     dependencies:
       '@x402/core': 2.22.0
       '@x402/extensions': 2.22.0(bufferutil@4.1.0)(ethers@6.16.0(bufferutil@4.1.0)(utf-8-validate@6.0.6))(typescript@5.9.3)(utf-8-validate@6.0.6)
-      hono: 4.13.13
+      hono: 4.13.26
     transitivePeerDependencies:
       - bufferutil
       - ethers
@@ -18128,7 +18129,7 @@ snapshots:
       '@types/node': 22.7.5
       aes-js: 4.0.0-beta.5
       tslib: 2.7.0
-      ws: 8.23.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)
+      ws: 8.23.4(bufferutil@4.1.0)(utf-8-validate@6.0.6)
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -19064,7 +19065,7 @@ snapshots:
 
   highlight.js@10.7.3: {}
 
-  hono@4.13.13: {}
+  hono@4.13.26: {}
 
   hosted-git-info@7.0.2:
     dependencies:
@@ -22959,7 +22960,7 @@ snapshots:
       bufferutil: 4.1.0
       utf-8-validate: 6.0.6
 
-  ws@8.23.3(bufferutil@4.1.0)(utf-8-validate@6.0.6):
+  ws@8.23.4(bufferutil@4.1.0)(utf-8-validate@6.0.6):
     optionalDependencies:
       bufferutil: 4.1.0
       utf-8-validate: 6.0.6
