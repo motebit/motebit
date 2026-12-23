@@ -37,6 +37,7 @@ export {
 } from "./audit.js";
 export type { AuditLogSink, AuditStatsSince, ChainedAuditSinkOptions } from "./audit.js";
 export { PolicyGate, DEFAULT_POLICY, OUTBOUND_REFUSED_LEDGER_REASON } from "./policy-gate.js";
+export { FOREIGN_REFUSAL_MESSAGE } from "./foreign-refusal.js";
 export type { PolicyConfig, ValidateOptions } from "./policy-gate.js";
 export { MemoryGovernor, MemoryClass, DEFAULT_MEMORY_GOVERNANCE } from "./memory-governance.js";
 export type { MemoryGovernanceConfig, MemoryDecision } from "./memory-governance.js";

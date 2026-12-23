@@ -27,6 +27,7 @@ import {
   NullRenderer,
   createInMemoryStorage,
   verifyGrantForTurn,
+  FOREIGN_REFUSAL_MESSAGE,
 } from "@motebit/runtime";
 import { RiskLevel } from "@motebit/sdk";
 import type { ToolDefinition } from "@motebit/sdk";
@@ -1279,7 +1280,9 @@ describe("revocation pull: serve --direct --grant inherits it", () => {
     const { moved, receipt, notice } = await directTask(networkError());
     expect(moved).toHaveBeenCalledTimes(0);
     expect(receipt.status).toBe("failed");
-    expect(String(receipt.result)).toMatch(/approval/i);
+    // #970: a foreign task's refusal is the fixed text, never the gate's
+    // reason (which named the owner's approval band).
+    expect(String(receipt.result)).toBe(FOREIGN_REFUSAL_MESSAGE);
     expect(notice).toHaveBeenCalledTimes(1);
   });
 

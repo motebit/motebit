@@ -21,7 +21,7 @@
  */
 
 import { embedText } from "@motebit/memory-graph";
-import { MemoryClass } from "@motebit/policy";
+import { MemoryClass, FOREIGN_REFUSAL_MESSAGE } from "@motebit/policy";
 import {
   AgentTrustLevel,
   EventType,
@@ -366,14 +366,25 @@ export async function resolveAttachedAct(
         args,
         attachedCallContext(runtime, kind, params),
       );
+      // #970: only an explicit `principal: "owner"` reads the gate's reason
+      // (it names the owner's governance configuration — operator mode, the
+      // allowed domains, the denylist, the approval band). Absent or anything
+      // else is FOREIGN (fail closed) and gets the fixed refusal.
+      const ownerCall = params["principal"] === "owner";
       if (!decision.allowed) {
-        return { ok: false, error: `denied by policy: ${decision.reason ?? "denied"}` };
+        return {
+          ok: false,
+          error: ownerCall
+            ? `denied by policy: ${decision.reason ?? "denied"}`
+            : FOREIGN_REFUSAL_MESSAGE,
+        };
       }
       if (decision.requiresApproval) {
         return {
           ok: false,
-          error:
-            "requires human approval — the attached read/act surface carries no approval channel; approve via a chat-connected surface",
+          error: ownerCall
+            ? "requires human approval — the attached read/act surface carries no approval channel; approve via a chat-connected surface"
+            : FOREIGN_REFUSAL_MESSAGE,
         };
       }
       // Whose call this is rides the frame (the serving frontend's
