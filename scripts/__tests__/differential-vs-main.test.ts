@@ -30,8 +30,12 @@
  *     ← protocol), and through `@fx/hoisted` itself, declared only by the root
  *     package.json (surface-kit ← semiring). The working tree's packages are
  *     never built; the cases plant wrong `dist` output there instead.
- *     In `pnpm test:gates`: the new-package and dependency-change refusals and the decoy test (which
- *     also asserts the bundle + root-hoisted DIFF). Every case with
+ *     In `pnpm test:gates`: the new-package and dependency-change refusals, the
+ *     fail-closed cases (#851, #974: a failed run or zero observations on either
+ *     side exits 1, including a failed pretest, a missing or non-JSON
+ *     observation file), a genuine SAME, a genuine DIFF read through the
+ *     host's own built entry (the host is always built) and the decoy test (which also asserts the
+ *     bundle + root-hoisted DIFF). Every case with
  *     MOTEBIT_DIFFERENTIAL_FIXTURE=1 (`pnpm test:differential`).
  *   - Real-repo smoke (opt-in, `MOTEBIT_DIFFERENTIAL_SMOKE=1`; minutes): a
  *     planted protocol change observed through mobile's creature bundle and
@@ -61,14 +65,19 @@ import { fileURLToPath } from "node:url";
 import {
   READ_ONLY_GIT,
   baseBuildCommand,
+  buildOrder,
   cleanEnv,
   dependencyClosure,
+  firstErrorLine,
   installLevelDifferences,
   mirrorNodeModules,
   packageDirOf,
   readGit,
+  runPretest,
   shimLeaks,
+  stripAnsi,
   topoOrder,
+  treeEnv,
   type WorkspacePackage,
 } from "../lib/differential-tree.js";
 
@@ -304,6 +313,22 @@ describe("differential-tree units", () => {
     );
   });
 
+  it("always builds the probe's host when it has a build script, imported or not (#974)", () => {
+    const byDir = new Map<string, WorkspacePackage>([
+      [
+        "services/host",
+        { dir: "services/host", name: "@m/host", deps: ["@m/core"], scripts: { build: "tsc" } },
+      ],
+      [
+        "packages/core",
+        { dir: "packages/core", name: "@m/core", deps: [], scripts: { build: "tsc" } },
+      ],
+      ["apps/nobuild", { dir: "apps/nobuild", name: "@m/nobuild", deps: ["@m/core"], scripts: {} }],
+    ]);
+    expect(buildOrder("services/host", byDir, [])).toEqual(["packages/core", "services/host"]);
+    expect(buildOrder("apps/nobuild", byDir, [])).toEqual(["packages/core"]);
+  });
+
   it("rewrites tsc build mode to a single-project build", () => {
     expect(baseBuildCommand("tsc -b")).toBe("tsc -p tsconfig.json");
     expect(baseBuildCommand("tsc -b && pnpm run build:browser")).toBe(
@@ -352,6 +377,68 @@ describe("differential-tree units", () => {
       rmSync(t, { recursive: true, force: true });
     }
   });
+
+  /** vitest 4's failure summary as CI prints it (coloured: no agent, `CI` set), byte for byte. */
+  const COLOURED_FAILURE = [
+    "\x1b[31m⎯⎯⎯⎯⎯⎯⎯\x1b[39m\x1b[1m\x1b[41m Failed Tests 1 \x1b[49m\x1b[22m\x1b[31m⎯⎯⎯⎯⎯⎯⎯\x1b[39m",
+    "",
+    "\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m src/__tests__/zz-differential.test.ts\x1b[2m > \x1b[22mobserves",
+    "\x1b[31m\x1b[1mError\x1b[22m: fx-probe-boom on head\x1b[39m",
+    '    \x1b[90m  9|\x1b[39m   \x1b[35mif\x1b[39m (on(process\x1b[33m.\x1b[39menv\x1b[33m.\x1b[39m\x1b[33mFX_FAIL\x1b[39m)) \x1b[35mthrow\x1b[39m \x1b[35mnew\x1b[39m \x1b[33mError\x1b[39m(\x1b[32m"fx-probe-boom on "\x1b[39m)',
+  ].join("\n");
+
+  it("the first error line of coloured vitest output is the thrown error's message, de-coloured", () => {
+    expect(stripAnsi(COLOURED_FAILURE)).not.toContain("\x1b");
+    expect(stripAnsi("\x1b]8;;https://x\x07link\x1b]8;;\x07 \x9b31mred")).toBe("link red");
+    const line = firstErrorLine(COLOURED_FAILURE);
+    expect(line).toBe("Error: fx-probe-boom on head");
+    // Uncoloured output reads the same.
+    expect(firstErrorLine(stripAnsi(COLOURED_FAILURE))).toBe(line);
+  });
+
+  it("every child in a tree runs with colour off, whatever the caller's FORCE_COLOR", () => {
+    const saved = { FORCE_COLOR: process.env.FORCE_COLOR, NO_COLOR: process.env.NO_COLOR };
+    process.env.FORCE_COLOR = "1";
+    delete process.env.NO_COLOR;
+    try {
+      const env = treeEnv("/tree", ["/tree/node_modules/.bin"], { EXTRA: "x" });
+      expect(env.NO_COLOR).toBe("1");
+      expect("FORCE_COLOR" in env).toBe(false);
+      expect(env.EXTRA).toBe("x");
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v == null) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it("a failed tree command's error carries its output de-coloured", async () => {
+    const t = realpathSync(mkdtempSync(join(tmpdir(), "diff-pretest-colour-")));
+    try {
+      mkdirSync(join(t, "pkg"));
+      const pkg: WorkspacePackage = {
+        dir: "pkg",
+        name: "pkg",
+        deps: [],
+        scripts: {
+          pretest:
+            "printf '\\033[31m\\033[1mError\\033[22m: pretest-colour-boom\\033[39m\\n'; exit 3",
+        },
+      };
+      const err = await runPretest(t, pkg).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).toContain("Error: pretest-colour-boom");
+      expect(msg).not.toContain("\x1b");
+      expect(firstErrorLine(msg)).toBe("Error: pretest-colour-boom");
+    } finally {
+      rmSync(t, { recursive: true, force: true });
+    }
+  });
 });
 
 // ── Behavioural fixture ────────────────────────────────────────────────
@@ -383,6 +470,12 @@ writeFileSync(
   "dist/index.js",
   "export const BUNDLED = " + JSON.stringify(VALUE) + ";\\nexport const UNDECLARED = " + JSON.stringify(UNDECLARED) + ";\\n",
 );
+`;
+/** The relay's server entry, built: it serves proto's VALUE (a host whose dist a probe boots). */
+const RELAY_BUILD = `import { VALUE } from "@fx/proto";
+import { mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("dist", { recursive: true });
+writeFileSync("dist/server.js", "export const SERVED = " + JSON.stringify(VALUE) + ";\\n");
 `;
 const TSCONFIG_BASE = json({
   compilerOptions: {
@@ -478,7 +571,22 @@ writeFileSync("src/bundle.generated.txt", BUNDLED);
   );
   write(join(mobile, "src", "__tests__", ".gitkeep"), "");
   const relay = join(root, "services", "relay");
-  write(join(relay, "package.json"), json({ name: "@fx/relay", type: "module" }));
+  // A server whose BUILT entry carries proto's value (#974: a probe that boots dist/server.js).
+  write(
+    join(relay, "package.json"),
+    json({
+      name: "@fx/relay",
+      type: "module",
+      main: "dist/server.js",
+      scripts: { build: "node build.mjs", pretest: "node pretest.mjs" },
+      dependencies: { "@fx/proto": "workspace:*" },
+    }),
+  );
+  write(join(relay, "build.mjs"), RELAY_BUILD);
+  write(
+    join(relay, "pretest.mjs"),
+    'if (process.env.FX_PRETEST_FAIL === "1") { console.error("fx-pretest-boom"); process.exit(3); }\n',
+  );
   write(join(relay, "src", "__tests__", ".gitkeep"), "");
 
   // pnpm's node_modules shape, with the real repo's vitest and typescript.
@@ -512,6 +620,7 @@ writeFileSync("src/bundle.generated.txt", BUNDLED);
   link("packages/hoisted", "proto", "../../../proto");
   link("packages/bundler", "hoisted", "../../../hoisted");
   link("apps/mobile", "bundler", "../../../../packages/bundler");
+  link("services/relay", "proto", "../../../../packages/proto");
 
   const git = (...args: string[]) => fxGit(jail, root, args, { baseEnv }).trim();
   git("init", "-q", "-b", "main");
@@ -570,6 +679,72 @@ it("observes", async () => {
 afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
 `;
 
+/**
+ * A probe for the fail-closed cases (#851): FX_FAIL names the side(s) whose
+ * test throws AFTER recording an observation; FX_EMPTY names the side(s) that
+ * record nothing (\`{}\`), FX_ARRAY the side(s) that write a JSON array,
+ * FX_BADJSON the side(s) that write invalid JSON, FX_NOWRITE the side(s) that
+ * write no observation file at all, FX_DECOY the side(s) that LOG a line that
+ * reads like an error before the real one is thrown.
+ */
+const GATE_PROBE = `import { afterAll, it } from "vitest";
+import { writeFileSync } from "node:fs";
+const side = process.env.DIFFERENTIAL_SIDE!;
+const on = (v: string | undefined) => v === "both" || v === side;
+const obs: Record<string, unknown> = {};
+it("observes", () => {
+  if (!on(process.env.FX_EMPTY)) obs.recorded = "value";
+  if (on(process.env.FX_DECOY)) console.log("Error: fx-decoy-log on " + side);
+  if (on(process.env.FX_FAIL)) throw new Error("fx-probe-boom on " + side);
+});
+afterAll(() => {
+  if (on(process.env.FX_NOWRITE)) return;
+  const text = on(process.env.FX_ARRAY) ? "[1]" : on(process.env.FX_BADJSON) ? "{not json" : JSON.stringify(obs);
+  writeFileSync(process.env.PROBE_OUT!, text);
+});
+`;
+
+/**
+ * Boots the host's BUILT entry (#974), as a probe of dist/server.js does — by a
+ * COMPUTED path, so no text scan of the probe could tell it reads a build.
+ */
+const DIST_PROBE = `import { afterAll, it } from "vitest";
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+const obs: Record<string, unknown> = {};
+it("observes", async () => {
+  obs.served = ((await import(pathToFileURL(resolve(["di", "st"].join(""), "server.js")).href)) as { SERVED: string }).SERVED;
+});
+afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
+`;
+
+/** A passing check beside a SKIPPED real check: vitest exits 0, but the real check never ran. */
+const SKIP_PROBE = `import { afterAll, it } from "vitest";
+import { writeFileSync } from "node:fs";
+const obs: Record<string, unknown> = {};
+it("records", () => { obs.recorded = "value"; });
+it.skip("the real check", () => { obs.real = "never"; });
+afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
+`;
+
+/** Every test skipped; the observations are written at MODULE scope, so a file still appears. */
+const ALL_SKIPPED_PROBE = `import { it } from "vitest";
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.PROBE_OUT!, JSON.stringify({ recorded: "module-scope" }));
+it.skipIf(true)("the real check", () => {});
+it.skip("another check", () => {});
+`;
+
+/** A passing check beside a TODO: vitest exits 0. */
+const TODO_PROBE = `import { afterAll, it } from "vitest";
+import { writeFileSync } from "node:fs";
+const obs: Record<string, unknown> = {};
+it("records", () => { obs.recorded = "value"; });
+it.todo("the real check");
+afterAll(() => { writeFileSync(process.env.PROBE_OUT!, JSON.stringify(obs)); });
+`;
+
 interface Report {
   pkg: string;
   pkgReason: string;
@@ -610,6 +785,37 @@ function mobileArgs(fx: Fixture, out: string, fromMain = "packages/proto"): stri
 const fxEnv = (extra: Record<string, string> = {}) => cleanEnv(process.env, extra);
 
 /**
+ * The variables std-env reads to decide `isAgent` (std-env 4: claude, replit,
+ * gemini, codex, opencode, pi, auggie, goose, devin, cursor, kiro). Under an
+ * agent vitest 4 calls tinyrainbow's `disableDefaultColors()`, so a run from a
+ * coding agent never sees the coloured output CI sees (PR #1359's CI failure).
+ */
+const AGENT_ENV_KEYS = [
+  "AI_AGENT",
+  "CLAUDECODE",
+  "CLAUDE_CODE",
+  "REPL_ID",
+  "GEMINI_CLI",
+  "CODEX_SANDBOX",
+  "CODEX_THREAD_ID",
+  "OPENCODE",
+  "AUGMENT_AGENT",
+  "GOOSE_PROVIDER",
+  "CURSOR_AGENT",
+  "EDITOR",
+  "TERM_PROGRAM",
+];
+
+/** CI's colour conditions: no agent, no NO_COLOR, FORCE_COLOR and CI set — vitest colours its output. */
+function ciColourEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env = fxEnv({ ...extra, FORCE_COLOR: "1", CI: "true", TERM: "xterm-256color" });
+  for (const k of [...AGENT_ENV_KEYS, "NO_COLOR", "NODE_DISABLE_COLORS"]) delete env[k];
+  return env;
+}
+
+const ESC = "\x1b";
+
+/**
  * The slower fixture cases run only with MOTEBIT_DIFFERENTIAL_FIXTURE=1
  * (`pnpm test:differential`), so every pre-push `pnpm test:gates` pays only for
  * the units, the new-package refusal and the decoy test (which also asserts the
@@ -624,8 +830,249 @@ describe("differential-vs-main behaviour (fixture)", () => {
     const jail = realpathSync(mkdtempSync(join(tmpdir(), "diff-fixture-")));
     fx = buildFixture(jail);
     writeFileSync(join(jail, "fixture.probe.ts"), FIXTURE_PROBE); // outside the workspace
+    writeFileSync(join(jail, "gate.probe.ts"), GATE_PROBE);
+    writeFileSync(join(jail, "dist.probe.ts"), DIST_PROBE);
+    writeFileSync(join(jail, "skip.probe.ts"), SKIP_PROBE);
+    writeFileSync(join(jail, "allskip.probe.ts"), ALL_SKIPPED_PROBE);
+    writeFileSync(join(jail, "todo.probe.ts"), TODO_PROBE);
   }, 60_000);
   afterAll(() => rmSync(fx.jail, { recursive: true, force: true }));
+
+  /** The probe in services/relay (outside the workspace, no --pkg), everything else from the working tree. */
+  const relayArgs = (probeFile: string, out: string, fromMain = "host") => [
+    "--probe",
+    join(fx.jail, probeFile),
+    "--base",
+    fx.mainSha,
+    "--from-main",
+    fromMain,
+    "--out",
+    out,
+  ];
+
+  // ── Fail closed: a side that failed or observed nothing is never a result (#851, #974) ──
+
+  it("a probe whose test fails on both sides exits 1, names each side and the first error, and prints no ✓", () => {
+    const out = join(fx.jail, "fail-both.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_FAIL: "both" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: the probe run failed[^\n]*fx-probe-boom on head/,
+    );
+    expect(r.stderr).toMatch(
+      /FAILED on the base side[^\n]*the probe run failed[^\n]*fx-probe-boom on base/,
+    );
+    expect(r.stdout).not.toContain("✓");
+    expect(existsSync(out)).toBe(false);
+  }, 120_000);
+
+  it("a probe whose test fails on the base side only exits 1 and names the base side", () => {
+    const out = join(fx.jail, "fail-base.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_FAIL: "base" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*fx-probe-boom on base/);
+    expect(r.stderr).not.toContain("FAILED on the head side");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("under CI's colour conditions a failed probe still names the thrown error on each side, and nothing printed carries an ANSI escape", () => {
+    // Precondition: this environment really does make vitest colour its output
+    // (no agent variables, FORCE_COLOR and CI set), so the case is not vacuous.
+    const pre = join(fx.jail, "colour-precondition");
+    mkdirSync(pre, { recursive: true });
+    writeFileSync(join(pre, "vitest.config.mjs"), "export default {};\n");
+    writeFileSync(
+      join(pre, "c.test.ts"),
+      'import { it } from "vitest";\nit("x", () => { throw new Error("colour-check"); });\n',
+    );
+    const v = spawnSync(resolve(ROOT, "node_modules", ".bin", "vitest"), ["run", "c.test.ts"], {
+      cwd: pre,
+      encoding: "utf8",
+      env: ciColourEnv(),
+    });
+    expect(`${v.stdout}${v.stderr}`, "the CI-colour env must make vitest colour").toContain(ESC);
+
+    const out = join(fx.jail, "fail-colour.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), ciColourEnv({ FX_FAIL: "both" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: the probe run failed[^\n]*first error: Error: fx-probe-boom on head/,
+    );
+    expect(r.stderr).toMatch(
+      /FAILED on the base side \([0-9a-f]{40}\): the probe run failed[^\n]*first error: Error: fx-probe-boom on base/,
+    );
+    expect(r.stderr, show(r)).not.toContain(ESC);
+    expect(r.stdout).not.toContain(ESC);
+    expect(r.stdout).not.toContain("✓");
+    expect(existsSync(out)).toBe(false);
+  }, 120_000);
+
+  it("the first error is the thrown error's message, never an earlier logged line that reads like one", () => {
+    const out = join(fx.jail, "fail-decoy.json");
+    const r = runScript(
+      fx.root,
+      relayArgs("gate.probe.ts", out),
+      fxEnv({ FX_FAIL: "both", FX_DECOY: "both" }),
+    );
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: the probe run failed[^\n]*first error: Error: fx-probe-boom on head/,
+    );
+    expect(r.stderr).toMatch(
+      /FAILED on the base side \([0-9a-f]{40}\): the probe run failed[^\n]*first error: Error: fx-probe-boom on base/,
+    );
+    expect(r.stderr).not.toMatch(/FAILED on [^\n]*fx-decoy-log/);
+  }, 120_000);
+
+  it("zero observations ({}) on both sides exits 1 instead of reporting 0 DIFF", () => {
+    const out = join(fx.jail, "empty-both.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_EMPTY: "both" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toContain("FAILED on the head side: the probe recorded zero observations");
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*zero observations/);
+    expect(r.stdout).not.toContain("✓");
+    expect(r.stdout).not.toContain("0 DIFF");
+    expect(existsSync(out)).toBe(false);
+  }, 120_000);
+
+  it("zero observations on the head side only exits 1 and names the head side", () => {
+    const out = join(fx.jail, "empty-head.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_EMPTY: "head" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toContain("FAILED on the head side: the probe recorded zero observations");
+    expect(r.stderr).not.toContain("FAILED on the base side");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("an observation file that is not a JSON object exits 1", () => {
+    const out = join(fx.jail, "array.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_ARRAY: "head" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toContain(
+      "FAILED on the head side: the observation file is not a JSON object",
+    );
+  }, 120_000);
+
+  it("a failed pretest on either side exits 1, names the side and the pretest's error", () => {
+    const out = join(fx.jail, "pretest.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_PRETEST_FAIL: "1" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(/FAILED on the head side: the pretest failed[^\n]*/);
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*the pretest failed/);
+    expect(r.stderr).toContain("fx-pretest-boom");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("no observation file on one side exits 1 and says the probe wrote none", () => {
+    const out = join(fx.jail, "nowrite.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_NOWRITE: "base" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*the probe wrote no observation file/);
+    expect(r.stderr).not.toContain("FAILED on the head side");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("an observation file that is not JSON exits 1 and says so", () => {
+    const out = join(fx.jail, "badjson.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv({ FX_BADJSON: "head" }));
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toContain("FAILED on the head side: the observation file is not JSON");
+    expect(r.stderr).not.toContain("could not build the trees");
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("a skipped real check beside a passing one exits 1 on both sides: vitest's exit 0 is not every check run", () => {
+    const out = join(fx.jail, "skip.json");
+    const r = runScript(fx.root, relayArgs("skip.probe.ts", out), fxEnv());
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: not every probe test ran and passed: 1 skipped test\(s\)/,
+    );
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*1 skipped test\(s\)/);
+    expect(r.stdout).not.toContain("✓");
+    expect(existsSync(out)).toBe(false);
+  }, 120_000);
+
+  it("every test skipped, with observations written at module scope, exits 1: no test passed", () => {
+    const out = join(fx.jail, "allskip.json");
+    const r = runScript(fx.root, relayArgs("allskip.probe.ts", out), fxEnv());
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: not every probe test ran and passed:[^\n]*no test passed/,
+    );
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*no test passed/);
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("a todo beside a passing check exits 1 on both sides", () => {
+    const out = join(fx.jail, "todo.json");
+    const r = runScript(fx.root, relayArgs("todo.probe.ts", out), fxEnv());
+    expect(r.status, show(r)).toBe(1);
+    expect(r.stderr).toMatch(
+      /FAILED on the head side: not every probe test ran and passed: 1 todo test\(s\)/,
+    );
+    expect(r.stderr).toMatch(/FAILED on the base side[^\n]*1 todo test\(s\)/);
+    expect(r.stdout).not.toContain("✓");
+  }, 120_000);
+
+  it("the aperture names the side whose probe package has no build script", () => {
+    const pkgJson = join(fx.root, "services", "relay", "package.json");
+    const original = readFileSync(pkgJson, "utf-8");
+    try {
+      // Head drops the build script; the base (main) keeps it.
+      const head = JSON.parse(original) as { scripts: Record<string, string> };
+      delete head.scripts.build;
+      write(pkgJson, json(head));
+      const out = join(fx.jail, "nobuild-head.json");
+      const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv());
+      expect(r.status, show(r)).toBe(0);
+      expect(r.stdout).toContain(
+        "services/relay (the probe's package) has no build script on the head side",
+      );
+      expect(r.stdout).not.toContain("on either side (neither base nor head)");
+    } finally {
+      write(pkgJson, original);
+    }
+    // apps/mobile has no build script on either side.
+    const out = join(fx.jail, "nobuild-mobile.json");
+    const m = runScript(fx.root, mobileArgs(fx, out), fxEnv({ FX_MODE: "mobile" }));
+    expect(m.status, show(m)).toBe(0);
+    expect(m.stdout).toContain(
+      "apps/mobile (the probe's package) has no build script on either side (neither base nor head)",
+    );
+  }, 180_000);
+
+  it("a genuine SAME still passes: both sides observe, exit 0, ✓ with the count", () => {
+    const out = join(fx.jail, "same.json");
+    const r = runScript(fx.root, relayArgs("gate.probe.ts", out), fxEnv());
+    expect(r.status, show(r)).toBe(0);
+    expect(r.stdout).toContain("== recorded [SAME]");
+    expect(r.stdout).toContain("✓ differential-vs-main: 1 observation(s), 0 DIFF");
+    const rep = JSON.parse(readFileSync(out, "utf-8")) as Report;
+    expect(rep.head).toEqual({ recorded: "value" });
+    expect(rep.baseObs).toEqual({ recorded: "value" });
+  }, 120_000);
+
+  it("a probe that boots its host's built entry by a computed path gets the host built in each tree, so a genuine DIFF reads DIFF (#974)", () => {
+    const out = join(fx.jail, "dist-diff.json");
+    const r = runScript(fx.root, relayArgs("dist.probe.ts", out, "packages/proto"), fxEnv());
+    expect(r.status, show(r)).toBe(0);
+    const rep = JSON.parse(readFileSync(out, "utf-8")) as Report;
+    expect(rep.head).toEqual({ served: "head" });
+    expect(rep.baseObs).toEqual({ served: "main" });
+    expect(rep.aperture.builtBase).toEqual([
+      "packages/proto",
+      "packages/hoisted",
+      "services/relay",
+    ]);
+    expect(rep.aperture.builtHead).toEqual([
+      "packages/proto",
+      "packages/hoisted",
+      "services/relay",
+    ]);
+    expect(r.stdout).toContain("== served [DIFF]");
+    expect(r.stdout).toContain("✓ differential-vs-main: 1 observation(s), 1 DIFF");
+  }, 120_000);
 
   it("a probe package that is new on this branch refuses: nothing on the base to compare", () => {
     const d = join(fx.root, "apps", "newhost");

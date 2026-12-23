@@ -543,19 +543,62 @@ function mirrorPnpmStore(src: string, dst: string, rehome: Rehome): void {
 
 /**
  * The environment every child in a tree runs with: GIT_* scrubbed, the tree's
- * `.bin` dirs first on PATH, and NODE_PATH set to the TREE's own
- * `.pnpm/node_modules` (never the working tree's).
+ * `.bin` dirs first on PATH, NODE_PATH set to the TREE's own
+ * `.pnpm/node_modules` (never the working tree's), and colour OFF.
+ *
+ * Colour off makes the children's output the same text on every machine: CI
+ * (no coding agent, `CI` set) gets coloured vitest output while a run under a
+ * coding agent does not (vitest 4 disables colour when std-env's `isAgent`),
+ * and PR #1359 passed locally and failed in CI on exactly that. tinyrainbow
+ * treats FORCE_COLOR as "force" whatever its value, so it is removed, and
+ * NO_COLOR (which beats every force) is set. The output is still parsed as if
+ * it were coloured (stripAnsi): this is determinism, not the defence.
  */
 export function treeEnv(
   treeDir: string,
   extraPath: string[],
   extra: Record<string, string> = {},
 ): NodeJS.ProcessEnv {
-  return cleanEnv(process.env, {
+  const env = cleanEnv(process.env, {
     PATH: [...extraPath, process.env.PATH ?? ""].join(":"),
     NODE_PATH: join(treeDir, "node_modules", ".pnpm", "node_modules"),
     ...extra,
   });
+  delete env.FORCE_COLOR;
+  env.NO_COLOR = "1";
+  return env;
+}
+
+// ── Child output: parsed and printed as plain text ────────────────────
+
+/** ANSI escape sequences: CSI (`ESC [ … final`), OSC (`ESC ] …` ended by BEL or ESC backslash), two-byte ESC sequences, and 8-bit CSI. */
+const ANSI =
+  // eslint-disable-next-line no-control-regex
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]/g;
+
+/** `text` with every ANSI escape sequence removed. */
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI, "");
+}
+
+/**
+ * The first error line in a child's output, for a refusal message: the
+ * output is de-coloured FIRST, then the first line that starts like an error
+ * message (`Error: …`, `TypeError: …`, `AssertionError …`) wins over a
+ * `FAIL file > test` header. Prefer a structured message when the caller has
+ * one (the probe run's reporter records the thrown error's own message): a
+ * logged line that reads like an error comes before the real one in the text.
+ */
+export function firstErrorLine(text: string): string {
+  const lines = stripAnsi(text)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const hit = lines.find((l) => /^(?:\w*Error|AssertionError)\b[:]?/.test(l));
+  return (hit ?? lines.find((l) => /FAIL|Error/.test(l)) ?? lines.at(-1) ?? "(no output)").slice(
+    0,
+    300,
+  );
 }
 
 // ── Builds ───────────────────────────────────────────────────────────
@@ -594,7 +637,7 @@ export function binPath(treeDir: string, dir: string): string[] {
 }
 
 function explain(what: string, cmd: string, cwd: string, out: string, err?: unknown): Error {
-  const tail = out.split("\n").filter(Boolean).slice(-30).join("\n");
+  const tail = stripAnsi(out).split("\n").filter(Boolean).slice(-30).join("\n");
   return new Error(
     `${what} failed (\`${cmd}\` in ${cwd}):\n${tail}\n` +
       "Fix: the command must succeed on this side's source (it runs in a temp tree built from source).",
@@ -765,21 +808,22 @@ function wireNodeModules(root: string, tree: string, dirs: string[]): void {
   }
 }
 
-/** The probe's reach in `graph`, as the buildable packages to build, dependencies first. */
-function buildOrder(
+/**
+ * The probe's reach in `graph`, as the buildable packages to build,
+ * dependencies first. The host is ALWAYS among them when it has a build
+ * (#974): a probe may read the host's own dist (boot `dist/server.js`, import
+ * the host by its package name, or reach it by a computed path), and a host
+ * left unbuilt gives neither side a dist — a false SAME. One build per run is
+ * the price of a review tool that fails closed.
+ */
+export function buildOrder(
   host: string,
   graph: Map<string, WorkspacePackage>,
   implicit: string[],
 ): string[] {
   const reach = dependencyClosure(host, graph, implicit);
-  // The host is imported by relative path; build it only if something else it reaches imports it.
-  const hostImported = [...reach].some(
-    (d) => d !== host && dependencyClosure(d, graph, implicit).has(host),
-  );
   return topoOrder(
-    [...reach].filter(
-      (d) => (d !== host || hostImported) && baseBuildCommand(graph.get(d)?.scripts.build) != null,
-    ),
+    [...reach].filter((d) => baseBuildCommand(graph.get(d)?.scripts.build) != null),
     graph,
   );
 }

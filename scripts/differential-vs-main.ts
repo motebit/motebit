@@ -53,9 +53,20 @@
  * so CommonJS `require` never falls back to the working tree (#840). A
  * default run writes nothing to the working tree; --head-from-working-tree
  * writes the probe file there (always removed), the package's `pretest`
- * output and vitest's `node_modules/.vite` cache. Exit 0 when both runs produced observations; exit 1
- * when either did not, or when the run was REFUSED — "unknown" is not a
- * result. A DIFF is information, not failure: the reviewer decides.
+ * output and vitest's `node_modules/.vite` cache. Exit 0 only when both runs
+ * PASSED and each recorded at least one observation; exit 1 when either side's
+ * pretest or probe run failed (any failed test, even if afterAll still wrote
+ * observations — #851), when any probe test was skipped or todo or none passed
+ * (vitest exits 0 then; a reporter named by path counts the tests), when either side wrote no observation file, an
+ * unparsable or non-object one, or an EMPTY object (`{}` — #851, #974), or
+ * when the run was REFUSED. Each failure names the side and its first error.
+ * "Unknown" is not a result: `✓` is never printed over zero observations. A
+ * DIFF is information, not failure: the reviewer decides.
+ *
+ * The probe's own package is ALWAYS built in each tree when it has a build
+ * script (#974): a probe may read its dist (boot `dist/server.js`, import the
+ * package by name, or reach it by a computed path), and an unbuilt host gave
+ * neither side a dist — a false SAME. The aperture says when it has no build.
  *
  * Refusals (exit 1, naming the cause and the fix):
  *   - the probe's package is new on this branch: nothing on the base to compare;
@@ -86,8 +97,10 @@
  * (rev-parse, archive, ls-files) are allowed — a git hook's GIT_DIR can never
  * point this script at a repository it did not mean (#835).
  *
- * Tests: `pnpm test:gates` runs the units, the decoy-repository safety test
- * (which also asserts the bundle + root-hoisted DIFF); `pnpm test:differential`
+ * Tests: `pnpm test:gates` runs the units, the fail-closed and built-host cases,
+ * the decoy-repository safety test (which also asserts the bundle +
+ * root-hoisted DIFF); `node scripts/tampers/differential-fail-closed.ts`
+ * reverts each fail-closed and #974 fix and requires its case to go red; `pnpm test:differential`
  * runs every fixture case. The real-repo smoke is opt-in:
  *   MOTEBIT_DIFFERENTIAL_SMOKE=1 npx vitest run --dir scripts/__tests__ differential-vs-main
  */
@@ -107,11 +120,13 @@ import {
   buildTrees,
   binPath,
   DifferentialRefusal,
+  firstErrorLine,
   packageDirOf,
   readGit,
   readPackage,
   runPretest,
   cleanEnv,
+  stripAnsi,
   treeEnv,
   workspaceRoots,
 } from "./lib/differential-tree.js";
@@ -178,24 +193,121 @@ for (const d of fromMain === "diff" ? [] : fromMain) {
   }
 }
 const out = arg("out", join(tmpdir(), `differential-${Date.now()}.json`))!;
-
 const work = realpathSync(mkdtempSync(join(tmpdir(), "motebit-differential-")));
 const PROBE_NAME = "src/__tests__/zz-differential.test.ts";
 
-async function runProbe(
-  treeDir: string,
-  label: "head" | "base",
-): Promise<Record<string, unknown> | null> {
+/**
+ * One side's outcome. `failure` is set whenever the side cannot be compared:
+ * the pretest failed, the probe run failed (any failed test — #851), or the
+ * observation file is missing, unparsable, not a JSON object, or EMPTY
+ * (#851, #974). "Unknown is not a result": a failed side never yields
+ * observations, so a comparison is never printed over one.
+ */
+type ProbeOutcome = { obs: Record<string, unknown> } | { failure: string };
+
+/**
+ * The probe run's OWN test counts, written by this reporter (named by path, so
+ * no package config can redirect it: a config's `["json", { outputFile }]`
+ * beats `--outputFile.json` — see META_REPORTER in scripts/lib/tamper-runner.ts).
+ * vitest exits 0 when tests are skipped or todo, so its exit code alone cannot
+ * say the probe's checks ran. It also records the run's first failure as the
+ * thrown error's own `name: message` (a failed test's, else a module's, else
+ * an unhandled one): structured, so neither colour nor a logged line that
+ * reads like an error can stand in for it the way they can in scraped text.
+ */
+const COUNT_REPORTER = `import { writeFileSync } from "node:fs";
+const describe = (e) => (e == null ? null : (e.name ?? "Error") + ": " + (e.message ?? String(e)));
+export default class DifferentialCounts {
+  onTestRunEnd(modules, unhandledErrors) {
+    const c = { passed: 0, failed: 0, skipped: 0, todo: 0, other: 0, firstFailure: null };
+    const moduleErrors = [];
+    for (const m of modules ?? []) {
+      moduleErrors.push(...(m.errors?.() ?? []));
+      for (const t of m.children.allTests()) {
+        const r = t.result();
+        const state = r.state;
+        if (t.task?.mode === "todo" || t.options?.mode === "todo") c.todo++;
+        else if (state === "passed") c.passed++;
+        else if (state === "failed") c.failed++;
+        else if (state === "skipped") c.skipped++;
+        else c.other++;
+        if (state === "failed" && c.firstFailure == null) c.firstFailure = describe(r.errors?.[0]);
+      }
+    }
+    c.firstFailure ??= describe(moduleErrors[0]) ?? describe(unhandledErrors?.[0]);
+    writeFileSync(process.env.DIFFERENTIAL_VITEST_COUNTS, JSON.stringify(c));
+  }
+}
+`;
+
+interface TestCounts {
+  passed: number;
+  failed: number;
+  skipped: number;
+  todo: number;
+  other: number;
+  /** The run's first failure as `name: message`, or null when nothing failed. */
+  firstFailure?: string | null;
+}
+
+/**
+ * Why a run that exited 0 is still not a result: any skipped or todo test (a
+ * skipped real check, or a stray `.only` skipping the rest), or no test that
+ * passed. Null when every test in the probe ran and passed.
+ */
+function countsFailure(countsFile: string): string | null {
+  if (!existsSync(countsFile)) return "vitest wrote no test counts (the probe's tests never ran)";
+  let c: TestCounts;
+  try {
+    c = JSON.parse(readFileSync(countsFile, "utf-8")) as TestCounts;
+  } catch (err) {
+    return `the test counts are unreadable: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  const why: string[] = [];
+  if (c.skipped > 0) why.push(`${c.skipped} skipped test(s)`);
+  if (c.todo > 0) why.push(`${c.todo} todo test(s)`);
+  if (c.failed > 0 || c.other > 0) why.push(`${c.failed + c.other} test(s) not passed`);
+  if (c.passed === 0) why.push("no test passed");
+  return why.length === 0
+    ? null
+    : `not every probe test ran and passed: ${why.join(", ")} (every test must run: no skip, skipIf, todo or stray only)`;
+}
+
+/**
+ * The failed probe run's first error, for the refusal message: the reporter's
+ * structured record of the thrown error when there is one, else the first
+ * error line scraped from the de-coloured output. Plain text either way.
+ */
+function probeFirstError(countsFile: string, output: string): string {
+  let recorded: string | null | undefined;
+  try {
+    recorded = (JSON.parse(readFileSync(countsFile, "utf-8")) as TestCounts).firstFailure;
+  } catch {
+    recorded = null; // no or unreadable counts: the run died before the reporter wrote
+  }
+  const line =
+    typeof recorded === "string"
+      ? stripAnsi(recorded)
+          .split("\n")
+          .map((l) => l.trim())
+          .find(Boolean)
+      : undefined;
+  return (line ?? firstErrorLine(output)).slice(0, 300);
+}
+
+async function runProbe(treeDir: string, label: "head" | "base"): Promise<ProbeOutcome> {
   const pkgDir = join(treeDir, host);
   const target = join(pkgDir, PROBE_NAME);
   const obsFile = join(work, `obs-${label}.json`);
+  const countsFile = join(work, `counts-${label}.json`);
+  const reporterFile = join(work, "differential-counts-reporter.mjs");
+  writeFileSync(reporterFile, COUNT_REPORTER);
   try {
     await runPretest(treeDir, readPackage(treeDir, host));
   } catch (err) {
-    console.error(
-      `▸ pretest FAILED on ${label}: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return null;
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`▸ pretest FAILED on ${label}: ${msg}`);
+    return { failure: `the pretest failed: ${firstErrorLine(msg)}` };
   }
   copyFileSync(probe, target);
   try {
@@ -206,7 +318,7 @@ async function runProbe(
       join(treeDir, "node_modules", ".bin", "vitest"),
     ].find((f) => existsSync(f));
     if (shim == null) throw new Error(`no vitest in ${host}'s or the root node_modules/.bin`);
-    execFileSync(shim, ["run", PROBE_NAME], {
+    execFileSync(shim, ["run", PROBE_NAME, "--reporter=default", `--reporter=${reporterFile}`], {
       cwd: pkgDir,
       // treeEnv is already scrubbed; the outer cleanEnv states it at the spawn
       // (check-fixture-git-env reads one file at a time).
@@ -214,32 +326,72 @@ async function runProbe(
         treeEnv(treeDir, binPath(treeDir, host), {
           PROBE_OUT: obsFile,
           DIFFERENTIAL_SIDE: label,
+          DIFFERENTIAL_VITEST_COUNTS: countsFile,
         }),
       ),
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 64 * 1024 * 1024,
     });
   } catch (err) {
-    const e = err as { stdout?: Buffer; stderr?: Buffer };
+    const e = err as { stdout?: Buffer; stderr?: Buffer; status?: number | null; message?: string };
+    const stdout = String(e.stdout ?? "");
+    const stderr = String(e.stderr ?? "");
+    // Echoed as plain text; the first-error parse below de-colours on its own.
     console.error(`▸ probe run FAILED on ${label}:`);
-    console.error(
-      String(e.stdout ?? "")
-        .split("\n")
-        .slice(-25)
-        .join("\n"),
-    );
-    console.error(
-      String(e.stderr ?? "")
-        .split("\n")
-        .slice(-10)
-        .join("\n"),
-    );
+    console.error(stripAnsi(stdout).split("\n").slice(-25).join("\n"));
+    console.error(stripAnsi(stderr).split("\n").slice(-10).join("\n"));
+    // A failed run is never a result, even when afterAll still wrote observations (#851).
+    return {
+      failure: `the probe run failed (vitest exit ${e.status ?? "?"}); first error: ${probeFirstError(countsFile, `${stdout}\n${stderr}\n${e.message ?? ""}`)}`,
+    };
   } finally {
     rmSync(target, { force: true });
   }
-  return existsSync(obsFile)
-    ? (JSON.parse(readFileSync(obsFile, "utf-8")) as Record<string, unknown>)
-    : null;
+  // Exit 0 is not "every check ran": a skipped or todo test, or none passing, fails the side.
+  const notRun = countsFailure(countsFile);
+  if (notRun != null) return { failure: notRun };
+  if (!existsSync(obsFile)) {
+    return { failure: "the probe wrote no observation file to process.env.PROBE_OUT" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(obsFile, "utf-8"));
+  } catch (err) {
+    return {
+      failure: `the observation file is not JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (parsed == null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { failure: "the observation file is not a JSON object of named observations" };
+  }
+  // Zero observations is "observed nothing", never "nothing differs" (#851, #974).
+  if (Object.keys(parsed).length === 0) {
+    return { failure: "the probe recorded zero observations ({})" };
+  }
+  return { obs: parsed as Record<string, unknown> };
+}
+
+/**
+ * The aperture line for a probe package that one or both trees did not build
+ * (no build script on that side), naming the side; empty when both built it.
+ * With --head-from-working-tree the head side reads the working tree's own
+ * builds, so only the base side is stated.
+ */
+function hostBuildLine(a: {
+  builtBase: string[];
+  builtHead: string[];
+  headFromWorkingTree: boolean;
+}): string {
+  const baseLacks = !a.builtBase.includes(host);
+  const headLacks = !a.headFromWorkingTree && !a.builtHead.includes(host);
+  const what = `${host} (the probe's package) has no build script`;
+  if (baseLacks && headLacks)
+    return `    ${what} on either side (neither base nor head): neither tree has a dist of it.`;
+  if (baseLacks)
+    return `    ${what} on the base side (${base}): the base tree has no dist of it${a.headFromWorkingTree ? "" : "; the head tree does"}.`;
+  if (headLacks)
+    return `    ${what} on the head side: the head tree has no dist of it; the base tree (${base}) does.`;
+  return "";
 }
 
 let exitCode = 0;
@@ -264,8 +416,8 @@ async function main(): Promise<void> {
   });
   console.log(`  trees built from source in ${((Date.now() - started) / 1000).toFixed(1)}s`);
 
-  const head = await runProbe(headTree, "head");
-  const baseObs = await runProbe(baseTree, "base");
+  const headRun = await runProbe(headTree, "head");
+  const baseRun = await runProbe(baseTree, "base");
 
   const list = (xs: string[]) => (xs.length > 0 ? xs.join(", ") : "none");
   const apertureLines = [
@@ -275,6 +427,7 @@ async function main(): Promise<void> {
     aperture.fromMainUnbuilt.length > 0
       ? `    from ${base}, NOT built (outside the probe's declared reach — a require of it will fail on both sides): ${list(aperture.fromMainUnbuilt)}.`
       : "",
+    hostBuildLine(aperture),
     aperture.headFromWorkingTree
       ? "    head side: the WORKING TREE's own builds (--head-from-working-tree) — NOT freshness-checked."
       : `    built from source in the head tree: ${list(aperture.builtHead)}.`,
@@ -289,17 +442,25 @@ async function main(): Promise<void> {
     "    Third-party dependencies: the working tree's install on both sides.",
   ].filter(Boolean);
 
-  if (head == null || baseObs == null) {
+  if ("failure" in headRun || "failure" in baseRun) {
     for (const l of apertureLines) console.error(l);
+    for (const [side, r] of [
+      ["the head side", headRun],
+      [`the base side (${base})`, baseRun],
+    ] as const) {
+      if ("failure" in r) console.error(`differential-vs-main: FAILED on ${side}: ${r.failure}.`);
+    }
     console.error(
-      `differential-vs-main: ${head == null ? "the head side" : base} produced no observations — no comparison is possible.`,
+      "differential-vs-main: no comparison is possible — a side that failed or observed nothing is not a result, never a SAME.",
     );
     console.error(
-      "Fix: the probe must write a JSON object to process.env.PROBE_OUT in afterAll, and must use only surfaces that exist on both trees (the run output above names the failure).",
+      "Fix: the probe's tests must pass on both trees, write a non-empty JSON object of named observations to process.env.PROBE_OUT in afterAll, and use only surfaces that exist on both trees (the run output above names the failure).",
     );
     exitCode = 1;
     return;
   }
+  const head = headRun.obs;
+  const baseObs = baseRun.obs;
   const keys = [...new Set([...Object.keys(baseObs), ...Object.keys(head)])].sort();
   let diffs = 0;
   for (const k of keys) {
