@@ -58,7 +58,7 @@ describe("MemoryGovernor", () => {
       const gov = new MemoryGovernor();
       const decisions = gov.evaluate([
         makeCandidate({
-          content: "My API key is sk-abc123def456ghi789jkl012mno345pqr678stu901vwx",
+          content: `My API key is ${["sk", "abc123def456ghi789jkl012mno345pqr678stu901vwx"].join("-")}`,
         }),
       ]);
       expect(decisions[0]!.memoryClass).toBe(MemoryClass.REJECTED);

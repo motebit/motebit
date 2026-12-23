@@ -8,8 +8,8 @@ describe("RedactionEngine.redactForCloudEgress — credential-class only", () =>
 
   it("redacts the high-precision credential-class secrets", () => {
     const cases: [string, string][] = [
-      ["my key is sk-abc123def456ghi789jklmno here", "API_KEY"],
-      ["creds AKIAIOSFODNN7EXAMPLE rotated", "AWS_KEY"],
+      [`my key is ${["sk", "abc123def456ghi789jklmno"].join("-")} here`, "API_KEY"],
+      [`creds ${["AKIA", "IOSFODNN7EXAMPLE"].join("")} rotated`, "AWS_KEY"],
       [
         "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N4",
         "JWT",

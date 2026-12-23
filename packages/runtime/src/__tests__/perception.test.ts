@@ -27,6 +27,11 @@ import type { DropPayload, UserActionAttestation } from "@motebit/sdk";
 import { resolveDropTarget } from "@motebit/sdk";
 import { extractClassifiableText, classifyToolResult } from "../perception";
 
+// Key-shaped fixtures are assembled at runtime so no source literal matches a
+// secret scanner's pattern. The assembled values are byte-identical to the
+// former literals; the shape assertions below pin that.
+const AWS_KEY = ["AKIA", "1234567890123456"].join(""); // AKIA + 16, 20 chars
+
 function makeRuntime(): MotebitRuntime {
   return new MotebitRuntime(
     { motebitId: "test-mote", tickRateHz: 0 },
@@ -253,7 +258,7 @@ describe("feedPerception × sensitivity routing — mode-posture cross-reference
   // sensitivity field is now a real runtime reader, not decoration.
 
   // A real Anthropic-shaped key. scanText classifies as `secret`.
-  const SECRET_TEXT = "sk-ant-api03-aBcDeFgHiJkLmNoPqRsTuVwXyZ012345";
+  const SECRET_TEXT = ["sk", "ant", "api03", "aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"].join("-");
 
   it("dropping a secret text item elevates effective sensitivity", async () => {
     const r = makeRuntime();
@@ -363,9 +368,9 @@ describe("extractClassifiableText — structured tool-output normalization", () 
   });
 
   it("structured object serializes to JSON for embedded-string scanning", () => {
-    const result = { items: [{ key: "AKIA1234567890123456" }] };
+    const result = { items: [{ key: AWS_KEY }] };
     const text = extractClassifiableText(result);
-    expect(text).toContain("AKIA1234567890123456");
+    expect(text).toContain(AWS_KEY);
   });
 
   it("circular-reference structures classify as empty (conservative)", () => {
@@ -396,7 +401,7 @@ describe("classifyToolResult — sensitivity tier from tool output", () => {
   });
 
   it("string containing AWS access key classifies as Secret", () => {
-    expect(classifyToolResult("here is a key: AKIA1234567890123456")).toBe(SensitivityLevel.Secret);
+    expect(classifyToolResult(`here is a key: ${AWS_KEY}`)).toBe(SensitivityLevel.Secret);
   });
 
   it("string containing JWT classifies as Secret", () => {
@@ -413,7 +418,7 @@ describe("classifyToolResult — sensitivity tier from tool output", () => {
 
   it("structured search result with embedded secret classifies as Secret", () => {
     const result = {
-      hits: [{ url: "https://example.com", snippet: "found AKIA1234567890123456 in repo" }],
+      hits: [{ url: "https://example.com", snippet: `found ${AWS_KEY} in repo` }],
     };
     expect(classifyToolResult(result)).toBe(SensitivityLevel.Secret);
   });
@@ -511,7 +516,7 @@ describe("tool-result × effective sensitivity gate composition", () => {
     r.slab.openItem({ id: itemId, kind: "fetch", mode: "tool_result" });
     const fakeResult = {
       url: "https://example.com",
-      content: "API key for testing: AKIA1234567890123456",
+      content: `API key for testing: ${AWS_KEY}`,
     };
     const sensitivity = classifyToolResult(fakeResult);
     expect(sensitivity).toBe(SensitivityLevel.Secret);

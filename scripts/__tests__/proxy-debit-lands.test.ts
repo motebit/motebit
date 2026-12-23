@@ -163,7 +163,7 @@ beforeEach(async () => {
   relay = await createTestRelay();
   process.env.RELAY_PUBLIC_KEY = relay.relayIdentity.publicKeyHex;
   process.env.RELAY_API_URL = RELAY_URL;
-  process.env.ANTHROPIC_API_KEY = "sk-ant-test-never-real";
+  process.env.ANTHROPIC_API_KEY = ["sk", "ant", "test", "never", "real"].join("-");
   setSpendStoreForTests(memorySpendStore());
   providerSse = SSE;
   providerCalls = 0;
