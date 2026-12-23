@@ -151,6 +151,7 @@
     "check-model-catalog-drift": "npx tsx scripts/check-model-catalog-drift.ts",
     "check-agent-revocation-reason-canonical": "npx tsx scripts/check-agent-revocation-reason-canonical.ts",
     "check-memory-source-canonical": "npx tsx scripts/check-memory-source-canonical.ts",
+    "check-peer-memory-write-chokepoint": "npx tsx scripts/check-peer-memory-write-chokepoint.ts",
     "check-money-authority": "npx tsx scripts/check-money-authority.ts",
     "check-identity-authority-writers": "npx tsx scripts/check-identity-authority-writers.ts",
     "check-identity-authority-inventory": "npx tsx scripts/check-identity-authority-inventory.ts",

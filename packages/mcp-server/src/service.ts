@@ -13,7 +13,12 @@
 
 import { McpServerAdapter, assertOwnerPrincipal } from "./index.js";
 import { isServableTool } from "./serve-exposure.js";
-import type { MotebitServerDeps, ServedPrincipal, TaskAdmissionConfig } from "./index.js";
+import type {
+  MotebitServerDeps,
+  PeerMemoryWriteResult,
+  ServedPrincipal,
+  TaskAdmissionConfig,
+} from "./index.js";
 import type {
   ToolDefinition,
   ToolResult,
@@ -21,13 +26,7 @@ import type {
   EventLogEntry,
   TurnContext,
 } from "@motebit/sdk";
-import {
-  EventType,
-  SensitivityLevel,
-  AgentTrustLevel,
-  isSensitivityLevel,
-  maxSensitivity,
-} from "@motebit/sdk";
+import { EventType, SensitivityLevel, AgentTrustLevel } from "@motebit/sdk";
 import { verifySignedToken as defaultVerifySignedToken } from "@motebit/encryption";
 import type { TokenAudience } from "@motebit/sdk";
 
@@ -77,16 +76,6 @@ export interface ServiceMemoryGraph {
       created_at: number;
     }>
   >;
-  formMemory(
-    data: {
-      content: string;
-      confidence: number;
-      sensitivity: string;
-      /** Provenance — the MCP server always passes the literal "peer_agent". */
-      source: string | undefined;
-    },
-    embedding: number[],
-  ): Promise<{ node_id: string }>;
 }
 
 /** Minimal event store interface. */
@@ -115,6 +104,17 @@ export interface ServiceRuntime {
    * stores is never stamped below it.
    */
   interiorWriteSensitivity(): SensitivityLevel;
+  /**
+   * The ONE governed peer memory write (`MotebitRuntime.storePeerMemory`,
+   * #956): fixed peer floor, tier stamp, hard-coded `peer_agent`, refusal
+   * returned as a value. `ServiceMemoryGraph` carries no graph write, so
+   * this is the server's only way to write memory.
+   */
+  storePeerMemory(
+    content: string,
+    declaredSensitivity: string | undefined,
+    embed: (text: string, sensitivity: SensitivityLevel) => Promise<number[]>,
+  ): Promise<PeerMemoryWriteResult>;
 
   /** Optional: look up trust record for a remote motebit. */
   getAgentTrust?(
@@ -316,28 +316,10 @@ export function wireServerDeps(
       }));
     };
 
-    deps.storeMemory = async (content: string, sensitivity?: string) => {
-      const embedding = await embedText(content);
-      const node = await runtime.memory.formMemory(
-        {
-          content,
-          confidence: 0.7,
-          // The caller's declared tier, never below the session's write
-          // tier (`interiorWriteSensitivity`); undeclared or malformed =
-          // the write tier, never a default `none`.
-          sensitivity: isSensitivityLevel(sensitivity)
-            ? maxSensitivity(runtime.interiorWriteSensitivity(), sensitivity)
-            : runtime.interiorWriteSensitivity(),
-          // Provenance: a remote caller's write is ALWAYS peer_agent —
-          // hard-coded, never caller-derived. A peer that could
-          // self-declare user_stated would mint trusted memories
-          // remotely. Gate-enforced by check-memory-source-canonical.
-          source: "peer_agent",
-        },
-        embedding,
-      );
-      return { node_id: node.node_id };
-    };
+    // #956: a remote caller's write takes the runtime's one governed peer
+    // write — never a raw graph write from here.
+    deps.storeMemory = async (content: string, sensitivity?: string) =>
+      runtime.storePeerMemory(content, sensitivity, (text) => embedText(text));
   }
 
   // Signed token verification: default to the canonical implementation from

@@ -942,7 +942,7 @@ describe("McpServerAdapter — synthetic tools", () => {
 
   it("registers motebit_remember when storeMemory is provided", async () => {
     const deps = makeDeps({
-      storeMemory: async () => ({ node_id: "n1" }),
+      storeMemory: async () => ({ ok: true as const, node_id: "n1" }),
     });
     const adapter = new McpServerAdapter(makeConfig(), deps);
     await adapter.start();
@@ -1011,7 +1011,7 @@ describe("McpServerAdapter — synthetic tool execution", () => {
   });
 
   it("motebit_remember stores memory and returns node_id", async () => {
-    const storeMemory = vi.fn(async () => ({ node_id: "mem-123" }));
+    const storeMemory = vi.fn(async () => ({ ok: true as const, node_id: "mem-123" }));
     const deps = makeDeps({ storeMemory });
     const adapter = new McpServerAdapter(makeConfig(), deps);
     await adapter.start();
@@ -1026,7 +1026,7 @@ describe("McpServerAdapter — synthetic tool execution", () => {
   });
 
   it("motebit_remember rejects medical sensitivity", async () => {
-    const storeMemory = vi.fn(async () => ({ node_id: "x" }));
+    const storeMemory = vi.fn(async () => ({ ok: true as const, node_id: "x" }));
     const deps = makeDeps({ storeMemory });
     const adapter = new McpServerAdapter(makeConfig(), deps);
     await adapter.start();
@@ -1043,7 +1043,7 @@ describe("McpServerAdapter — synthetic tool execution", () => {
   });
 
   it("motebit_remember rejects financial sensitivity", async () => {
-    const storeMemory = vi.fn(async () => ({ node_id: "x" }));
+    const storeMemory = vi.fn(async () => ({ ok: true as const, node_id: "x" }));
     const deps = makeDeps({ storeMemory });
     const adapter = new McpServerAdapter(makeConfig(), deps);
     await adapter.start();
@@ -1059,7 +1059,7 @@ describe("McpServerAdapter — synthetic tool execution", () => {
   });
 
   it("motebit_remember rejects secret sensitivity", async () => {
-    const storeMemory = vi.fn(async () => ({ node_id: "x" }));
+    const storeMemory = vi.fn(async () => ({ ok: true as const, node_id: "x" }));
     const deps = makeDeps({ storeMemory });
     const adapter = new McpServerAdapter(makeConfig(), deps);
     await adapter.start();
@@ -1074,7 +1074,7 @@ describe("McpServerAdapter — synthetic tool execution", () => {
   });
 
   it("motebit_remember rejects personal sensitivity from external callers", async () => {
-    const storeMemory = vi.fn(async () => ({ node_id: "ok-1" }));
+    const storeMemory = vi.fn(async () => ({ ok: true as const, node_id: "ok-1" }));
     const deps = makeDeps({ storeMemory });
     const adapter = new McpServerAdapter(makeConfig(), deps);
     await adapter.start();

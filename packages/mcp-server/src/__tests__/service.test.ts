@@ -37,13 +37,13 @@ function makeRuntime(overrides: Partial<ServiceRuntime> = {}): ServiceRuntime {
         ],
       }),
       recallRelevant: vi.fn().mockResolvedValue([{ content: "retrieved", confidence: 0.8 }]),
-      formMemory: vi.fn().mockResolvedValue({ node_id: "mem-123" }),
     },
     events: {
       append: vi.fn().mockResolvedValue(undefined),
     },
     interiorWriteSensitivity: () => SensitivityLevel.Personal,
     servedToolCall: (principal) => ({ principal }),
+    storePeerMemory: vi.fn().mockResolvedValue({ ok: true, node_id: "mem-123" }),
     ...overrides,
   };
 }
@@ -143,39 +143,27 @@ describe("wireServerDeps", () => {
     expect(results[0]!.content).toBe("retrieved");
 
     const stored = await deps.storeMemory!("new memory");
-    expect(stored.node_id).toBe("mem-123");
+    expect(stored).toEqual({ ok: true, node_id: "mem-123" });
   });
 
-  it("storeMemory stamps at the session's write tier — never a default none", async () => {
-    const formMemory = vi.fn().mockResolvedValue({ node_id: "mem-1" });
-    const runtime = makeRuntime({ interiorWriteSensitivity: () => SensitivityLevel.Secret });
-    runtime.memory.formMemory = formMemory;
-    const deps = wireServerDeps(runtime, {
-      motebitId: "test-id",
-      embedText: vi.fn().mockResolvedValue([0.1]),
-    });
-    await deps.storeMemory!("undeclared");
-    await deps.storeMemory!("declared low", "none");
-    await deps.storeMemory!("malformed", "bogus");
-    const tiers = formMemory.mock.calls.map((c) => (c[0] as { sensitivity: string }).sensitivity);
-    expect(tiers).toEqual([
-      SensitivityLevel.Secret,
-      SensitivityLevel.Secret,
-      SensitivityLevel.Secret,
-    ]);
+  it("#956: storeMemory is the runtime's governed peer write — declared tier and embedder passed through, result returned as-is", async () => {
+    const refusal = { ok: false as const, refusal: "governance" as const };
+    const storePeerMemory = vi.fn().mockResolvedValue(refusal);
+    const runtime = makeRuntime({ storePeerMemory });
+    const embed = vi.fn().mockResolvedValue([0.4]);
+    const deps = wireServerDeps(runtime, { motebitId: "test-id", embedText: embed });
 
-    const calm = makeRuntime();
-    calm.memory.formMemory = formMemory;
-    formMemory.mockClear();
-    const calmDeps = wireServerDeps(calm, {
-      motebitId: "test-id",
-      embedText: vi.fn().mockResolvedValue([0.1]),
-    });
-    await calmDeps.storeMemory!("undeclared");
-    await calmDeps.storeMemory!("declared high", "medical");
-    expect(formMemory.mock.calls.map((c) => (c[0] as { sensitivity: string }).sensitivity)).toEqual(
-      [SensitivityLevel.Personal, SensitivityLevel.Medical],
-    );
+    // The refusal is a value: returned, never thrown, never translated here.
+    expect(await deps.storeMemory!("AKIAIOSFODNN7EXAMPLE", "none")).toEqual(refusal);
+    await deps.storeMemory!("undeclared");
+    expect(storePeerMemory.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      ["AKIAIOSFODNN7EXAMPLE", "none"],
+      ["undeclared", undefined],
+    ]);
+    // The embedder handed to the runtime is the service's own.
+    const passed = storePeerMemory.mock.calls[0]![2] as (t: string) => Promise<number[]>;
+    expect(await passed("text")).toEqual([0.4]);
+    expect(embed).toHaveBeenCalledWith("text");
   });
 
   it("wires identityFileContent when provided", () => {

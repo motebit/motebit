@@ -63,7 +63,7 @@ describe("resolveAttachedRead", () => {
       session_sensitivity_set: { level: "none" },
       command_execute: { command: "state" },
       tool_execute: { name: "no_such_tool" },
-      memory_store: { content: "drift probe" },
+      peer_memory_store: { content: "drift probe" },
       tool_used_log: { tool: "probe", ok: true },
     };
     for (const kind of ATTACHED_ACT_KINDS) {
@@ -197,17 +197,35 @@ describe("serve-and-slash kinds", () => {
     expect(result.error).toMatch(/Unknown tool/);
   });
 
-  it("memory_store hardcodes peer_agent provenance after governance", async () => {
+  it("#956: peer_memory_store runs storePeerMemory — peer_agent on success, the refusal as DATA", async () => {
     const runtime = makeRuntime();
-    const stored = (await runtime.resolveAttachedAct("memory_store", {
+    const stored = (await runtime.resolveAttachedAct("peer_memory_store", {
       content: "the relay's staging peer is motebit-sync-stg-b",
-    })) as { node_id: string };
-    expect(stored.node_id).toBeTruthy();
+    })) as { ok: boolean; node_id: string };
+    expect(stored.ok).toBe(true);
     const exported = (await runtime.resolveAttachedRead("memory_export")) as {
       nodes: Array<{ node_id: string; source?: string }>;
     };
     const node = exported.nodes.find((n) => n.node_id === stored.node_id);
     expect(node?.source).toBe("peer_agent");
+
+    // A refusal crosses as a value with no reason — never a thrown
+    // "rejected by governance: <reason>" (the reason can name the tier).
+    await expect(
+      runtime.resolveAttachedAct("peer_memory_store", { content: "AKIAIOSFODNN7EXAMPLE" }),
+    ).resolves.toEqual({ ok: false, refusal: "governance" });
+    // A malformed declared sensitivity is an input refusal, not a throw (D4).
+    for (const sensitivity of ["bogus", "", 7]) {
+      await expect(
+        runtime.resolveAttachedAct("peer_memory_store", { content: "x", sensitivity }),
+      ).resolves.toEqual({ ok: false, refusal: "input" });
+    }
+  });
+
+  it("#956: the retired memory_store kind is refused as unknown (fail closed across version skew)", async () => {
+    await expect(
+      makeRuntime().resolveAttachedAct("memory_store", { content: "old frontend" }),
+    ).rejects.toThrow(/unknown attached act kind "memory_store"/);
   });
 
   it("memory_recall validates the embedding and applies the fixed sensitivity floor", async () => {

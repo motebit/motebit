@@ -101,6 +101,7 @@
   "check-archetype-slate": 1476,
   "check-home-seed-basis": 1490,
   "check-memory-source-canonical": 2198,
+  "check-peer-memory-write-chokepoint": 1500,
   "check-identity-authority-writers": 2401,
   "check-money-authority": 1695,
   "check-ceiling-from-grant": 1675,
