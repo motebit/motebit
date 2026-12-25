@@ -237,7 +237,7 @@ const CASES: Case[] = [
     expected: false,
   },
   {
-    name: "duplicate keys: both read the same rows the relay writes (JSON.stringify output)",
+    name: "a JSON.stringify-written receipt row matches on both paths",
     rows: [{ mid: A, payload: JSON.stringify({ receipt: { task_id: "t", signature: "dk" } }) }],
     probe: { mid: A, sig: "dk" },
     expected: true,

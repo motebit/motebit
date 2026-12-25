@@ -22,6 +22,13 @@
  * raw NUL (SQLite stops at it and accepts, V8 throws) — are read by the old
  * JS check, FIRST, so a malformed row throws exactly as `rowToEvent` did,
  * even when another row would match.
+ *
+ * Accepted divergence (rows no relay writer can produce): every writer to
+ * `events`, current and historical, stores `JSON.stringify` output. Two
+ * shapes outside that set would read differently — a payload with DUPLICATE
+ * keys (`json_extract` reads the first, `JSON.parse` the last) and a payload
+ * holding a RAW lone surrogate as WTF-8 bytes (SQLite compares the bytes, the
+ * old JS read decoded them to U+FFFD). Neither is reachable through any door.
  */
 import type { DatabaseDriver } from "@motebit/persistence";
 
