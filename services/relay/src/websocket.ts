@@ -30,6 +30,7 @@ import type { RelayIdentity } from "./federation.js";
 import { recoverableOnReconnect } from "./task-presentation.js";
 import { pinRefusesClaim } from "./task-pin.js";
 import { TaskClaims } from "./task-claim.js";
+import { hasStoredReceiptSignature } from "./receipt-dedup.js";
 import {
   appendBoundEvent,
   bindSocketEntries,
@@ -969,12 +970,8 @@ export function registerWebSocketRoutes(deps: WebSocketDeps): void {
                 // Receipt idempotency: skip events with duplicate receipt signatures
                 const receipt = entry.payload?.receipt as Record<string, unknown> | undefined;
                 if (receipt && typeof receipt.signature === "string" && receipt.signature !== "") {
-                  const existing = await eventStore.query({ motebit_id: entry.motebit_id });
-                  const isDuplicate = existing.some((e) => {
-                    const r = e.payload?.receipt as Record<string, unknown> | undefined;
-                    return r && r.signature === receipt.signature;
-                  });
-                  if (isDuplicate) continue;
+                  // #984: indexed, same verdict and throw outcome as the old full scan.
+                  if (hasStoredReceiptSignature(db, entry.motebit_id, receipt.signature)) continue;
                 }
                 // The redactor returns an entry it left alone by identity; the
                 // flag is stored with the row (the hold receipt reads it back).
