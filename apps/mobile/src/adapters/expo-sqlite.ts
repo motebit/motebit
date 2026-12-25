@@ -465,6 +465,39 @@ export class ExpoSqliteEventStore implements EventStoreAdapter {
     );
   }
 
+  async appendWithClock(entry: Omit<EventLogEntry, "version_clock">): Promise<number> {
+    // Atomic clock assignment (#964), mirroring SqliteEventStore: the clock is
+    // COALESCE(MAX(version_clock), 0) + 1 computed INSIDE the one INSERT, so
+    // no concurrent append or sync can land between reading the max and the
+    // write. Without this, EventStore.appendWithClock falls back to a
+    // separate read-max then append across an await, and an event appended
+    // while a sync moves the push cursor can land at or below that cursor
+    // and is never pushed. The payload is decided in the same statement
+    // (see append).
+    const payload = storedPayloadSql(entry);
+    if (payload.expr !== "?") this.ensureTombstoneTable();
+    this.db.runSync(
+      `INSERT OR IGNORE INTO events (event_id, motebit_id, device_id, event_type, payload, version_clock, timestamp, tombstoned)
+       VALUES (?, ?, ?, ?, ${payload.expr}, (SELECT COALESCE(MAX(version_clock), 0) + 1 FROM events WHERE motebit_id = ?), ?, ?)`,
+      [
+        entry.event_id,
+        entry.motebit_id,
+        entry.device_id ?? null,
+        entry.event_type,
+        ...(payload.params as (string | number | null)[]),
+        entry.motebit_id, // for the subquery WHERE clause
+        entry.timestamp,
+        entry.tombstoned ? 1 : 0,
+      ],
+    );
+    // The assigned clock: the row just inserted, or the existing one if deduped.
+    const row = this.db.getFirstSync<{ version_clock: number }>(
+      "SELECT version_clock FROM events WHERE event_id = ?",
+      [entry.event_id],
+    );
+    return row?.version_clock ?? 0;
+  }
+
   async query(filter: EventFilter): Promise<EventLogEntry[]> {
     const conditions: string[] = [];
     const params: (string | number)[] = [];
