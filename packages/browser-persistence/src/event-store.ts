@@ -70,10 +70,18 @@ export class IdbEventStore implements EventStoreAdapter {
   }
 
   async appendWithClock(entry: Omit<EventLogEntry, "version_clock">): Promise<number> {
-    // IDB transactions are serialized per store, so read-then-write within
-    // a single readwrite transaction is atomic.
+    // IDB readwrite transactions over one store are serialized, so the
+    // lookup, the max read and the add below are atomic in this one. Await
+    // only IDB requests in between, or the transaction commits early.
     const tx = this.db.transaction(["events", DELETED_NODES], "readwrite");
     const store = tx.objectStore("events");
+
+    // An event_id already held (store-wide key, any motebit_id) keeps its row
+    // and returns the clock that row holds. Looked up before the add: a failed
+    // add aborts the transaction.
+    const existing = (await idbRequest(store.get(entry.event_id))) as EventLogEntry | undefined;
+    if (existing !== undefined) return existing.version_clock;
+
     const index = store.index("motebit_clock");
     const range = IDBKeyRange.bound([entry.motebit_id, -Infinity], [entry.motebit_id, Infinity]);
 
@@ -88,12 +96,9 @@ export class IdbEventStore implements EventStoreAdapter {
 
     const clock = latestClock + 1;
     const fullEntry = await this.storedEntry(tx, { ...entry, version_clock: clock });
-    try {
-      await idbRequest(store.add(fullEntry));
-    } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === "ConstraintError") return latestClock;
-      throw err;
-    }
+    // No ConstraintError catch: the lookup above rules a duplicate out, and
+    // the events indexes are not unique, so any failure here is a real one.
+    await idbRequest(store.add(fullEntry));
     return clock;
   }
 
