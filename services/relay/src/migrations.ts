@@ -19,6 +19,7 @@ import { IDENTITY_KEYS_BACKFILL_SQL } from "./identity-keys.js";
 import { DISPUTE_FUND_ACTIONS_DDL, backfillDisputeFundActions } from "./dispute-fund-ledger.js";
 import { backfillAllocationEscrow, installAllocationEscrowGuards } from "./allocation-escrow.js";
 import { createAnchorBroadcastsTable } from "./anchor-broadcasts.js";
+import { RECEIPT_DEDUP_INDEX_DDL } from "./receipt-dedup.js";
 
 const logger = createLogger({ service: "migrations" });
 
@@ -2898,6 +2899,28 @@ export const relayMigrations: Migration[] = [
       };
       addColumn("agent_registry", "settlement_address_by_holder");
       addColumn("relay_service_listings", "pay_to_by_holder");
+    },
+  },
+  {
+    version: 64,
+    name: "relay_receipt_signature_index",
+    up: (db) => {
+      // #984: the sync push doors' receipt-duplicate check read the whole
+      // event log per receipt-bearing event. Two derived partial indexes
+      // answer it instead (receipt-dedup.ts): one over the stored receipt
+      // signature when it is a JSON string, one over the rows SQLite's JSON
+      // parser cannot judge (read by the old JS check). No new state; the
+      // expression is the single exported RECEIPT_SIG_EXPR the query uses.
+      // `json_valid` never throws on text, so the build cannot fail on a
+      // malformed row.
+      //
+      // The events table belongs to @motebit/persistence's schema, created at
+      // boot before relay migrations run (index.ts).
+      const hasEvents = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'events'")
+        .get() as { name: string } | undefined;
+      if (!hasEvents) return;
+      for (const ddl of RECEIPT_DEDUP_INDEX_DDL) db.exec(ddl);
     },
   },
 ];

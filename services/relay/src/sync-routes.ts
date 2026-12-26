@@ -35,6 +35,7 @@ import type { AuthEvent } from "./auth-events.js";
 import { appendBoundEvent, bindSyncEntries } from "./identity-binding.js";
 import { parseSeqCursor, readEventsAfterSeq } from "./event-seq.js";
 import { heldOnPage, readHeldEvents, tryHoldReceipt } from "./sync-hold-receipt.js";
+import { hasStoredReceiptSignature } from "./receipt-dedup.js";
 import type { RelayIdentity } from "./federation.js";
 
 const logger = createLogger({ service: "sync-routes" });
@@ -96,12 +97,8 @@ export function registerSyncRoutes(deps: SyncRoutesDeps): void {
       // Receipt idempotency: if this event carries a receipt, check for replay
       const receipt = event.payload?.receipt as Record<string, unknown> | undefined;
       if (receipt && typeof receipt.signature === "string" && receipt.signature !== "") {
-        const existing = await eventStore.query({ motebit_id: event.motebit_id });
-        const isDuplicate = existing.some((e) => {
-          const r = e.payload?.receipt as Record<string, unknown> | undefined;
-          return r && r.signature === receipt.signature;
-        });
-        if (isDuplicate) {
+        // #984: indexed, same verdict and throw outcome as the old full scan.
+        if (hasStoredReceiptSignature(deps.moteDb.db, event.motebit_id, receipt.signature)) {
           duplicates++;
           continue;
         }
