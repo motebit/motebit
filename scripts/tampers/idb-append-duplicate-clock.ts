@@ -11,6 +11,7 @@
  *    duplicate returns the motebit's max);
  *  - the lookup's transaction: it runs in its own, before the append's;
  *  - the lookup's store-wide scope: a row under another motebit_id is missed;
+ *  - the lookup's tombstoned rows: a tombstoned event is treated as absent;
  *  - the duplicate's no-write: it overwrites the held row;
  *  - the throw on a failed add: a ConstraintError returns a clock again;
  *  - the max read's transaction: it runs apart from the add;
@@ -49,6 +50,8 @@ const ADD_CATCHING = [
 const ORIGINAL = "a duplicate after later events returns the original clock, not the max";
 const UNCHANGED =
   "a duplicate leaves the stored row and the count unchanged, and the next new event takes max+1";
+const TOMBSTONED =
+  "a duplicate of a tombstoned event returns its original clock and leaves the tombstone";
 const CONCURRENT =
   "concurrent appends with a duplicate among them: new events take distinct clocks, the duplicate its own";
 const SAME_ID = "concurrent appends of one new event_id store it once and agree on its clock";
@@ -97,6 +100,15 @@ const TAMPERS: TamperEntry[] = [
       to: RETURN_HELD.replace(
         "existing !== undefined",
         "existing !== undefined && existing.motebit_id === entry.motebit_id",
+      ),
+    },
+  ]),
+  entry("the lookup skips a tombstoned row", TOMBSTONED, [
+    {
+      from: RETURN_HELD,
+      to: RETURN_HELD.replace(
+        "existing !== undefined",
+        "existing !== undefined && !existing.tombstoned",
       ),
     },
   ]),

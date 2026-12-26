@@ -74,6 +74,17 @@ describe("IdbEventStore appendWithClock duplicate", () => {
     expect(clock).toBe(1);
   });
 
+  it("a duplicate of a tombstoned event returns its original clock and leaves the tombstone", async () => {
+    await store.appendWithClock(event("a"));
+    await store.appendWithClock(event("b"));
+    await store.tombstone("a", MOTE);
+    const before = await rows(MOTE);
+    expect(before[0]).toMatchObject({ event_id: "a", tombstoned: true });
+
+    expect(await store.appendWithClock(event("a"))).toBe(1);
+    expect(await rows(MOTE)).toEqual(before);
+  });
+
   it("concurrent appends with a duplicate among them: new events take distinct clocks, the duplicate its own", async () => {
     await store.appendWithClock(event("a"));
     await store.appendWithClock(event("b"));
